@@ -8,6 +8,13 @@
 //!   ... -- reproject / reproject-nodepth  (checks the window's reprojection)
 //!   ... -- depthtest  (quad A depth-tested, XR_FB_composition_layer_depth_test:
 //!          hidden behind the left eye's 1 m, shown in front of the right eye's 4 m)
+//!   ... -- passthrough / passthrough-additive  (frames end with ALPHA_BLEND or
+//!          ADDITIVE; a projection layer opaque red in each eye's left half and
+//!          alpha 0 in its right half: the right half must show the window's
+//!          backdrop, the left stay red (alpha blend) or red plus the backdrop
+//!          (additive). XRMIMIC_PASSTHROUGH_CAMERA=off for the simulated room.)
+//!   ... -- passthrough-inverted  (the same with XR_EXT_composition_layer_inverted_alpha:
+//!          the image's alphas are 1 - those, the picture must be the same)
 //!
 //! It talks to the runtime directly (negotiation and xrGetInstanceProcAddr, no
 //! loader), renders with its own D3D11 device, and submits a blue projection
@@ -78,8 +85,16 @@ unsafe fn run() -> i32 {
     // Both paint stripes on a wall and send depth saying where the wall is.
     let wall_mode = centre_mode || reproject_mode;
     let wall_depth = centre_depth || reproject_depth;
-    let colour_checks = !depth_mode && !wall_mode;
     let depth_test = std::env::args().any(|a| a == "depthtest");
+    let pt_additive = std::env::args().any(|a| a == "passthrough-additive");
+    let pt_inverted = std::env::args().any(|a| a == "passthrough-inverted");
+    let pt_mode = pt_additive || pt_inverted || std::env::args().any(|a| a == "passthrough");
+    let pt_room = std::env::var("XRMIMIC_PASSTHROUGH_CAMERA").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
+    if pt_mode && !pt_room && std::env::var_os("XRMIMIC_TEST_SNAPSHOT_DELAY").is_none() {
+        // A camera takes a moment to open and deliver its first picture.
+        std::env::set_var("XRMIMIC_TEST_SNAPSHOT_DELAY", "4");
+    }
+    let colour_checks = !depth_mode && !wall_mode && !pt_mode;
     if centre_mode {
         std::env::set_var("XRMIMIC_TEST_CENTRE_VIEW", "1");
     }
@@ -141,14 +156,16 @@ unsafe fn run() -> i32 {
 
     // ------------------------------------------------ instance, system, device
     let create_instance = func!(xr::Instance::NULL, "xrCreateInstance", xr::pfn::CreateInstance);
-    let exts = [
+    let mut exts = vec![
         c"XR_KHR_D3D11_enable".as_ptr(),
         c"XR_KHR_composition_layer_cylinder".as_ptr(),
         c"XR_KHR_composition_layer_equirect2".as_ptr(),
         c"XR_KHR_composition_layer_cube".as_ptr(),
         c"XR_KHR_composition_layer_depth".as_ptr(),
-        c"XR_FB_composition_layer_depth_test".as_ptr(),
     ];
+    if pt_inverted {
+        exts.push(c"XR_EXT_composition_layer_inverted_alpha".as_ptr());
+    }
     let mut app = xr::ApplicationInfo {
         application_name: [0; xr::MAX_APPLICATION_NAME_SIZE],
         application_version: 1,
@@ -166,7 +183,7 @@ unsafe fn run() -> i32 {
         application_info: app,
         enabled_api_layer_count: 0,
         enabled_api_layer_names: std::ptr::null(),
-        enabled_extension_count: 5,
+        enabled_extension_count: exts.len() as u32,
         enabled_extension_names: exts.as_ptr(),
     };
     let mut instance = xr::Instance::NULL;
@@ -192,6 +209,7 @@ unsafe fn run() -> i32 {
     let begin_frame = func!(inst, "xrBeginFrame", xr::pfn::BeginFrame);
     let end_frame = func!(inst, "xrEndFrame", xr::pfn::EndFrame);
     let locate_views = func!(inst, "xrLocateViews", xr::pfn::LocateViews);
+    let enum_blend = func!(inst, "xrEnumerateEnvironmentBlendModes", xr::pfn::EnumerateEnvironmentBlendModes);
 
     let sgi = xr::SystemGetInfo {
         ty: xr::SystemGetInfo::TYPE,
@@ -200,6 +218,12 @@ unsafe fn run() -> i32 {
     };
     let mut system = xr::SystemId::NULL;
     check!(get_system(inst, &sgi, &mut system));
+    // The blend modes offered: opaque first, then the passthrough ones.
+    let mut modes = [xr::EnvironmentBlendMode::from_raw(0); 8];
+    let mut n_modes = 0;
+    check!(enum_blend(inst, system, xr::ViewConfigurationType::PRIMARY_STEREO, 8, &mut n_modes, modes.as_mut_ptr()));
+    let modes_ok = modes[..n_modes as usize]
+        == [xr::EnvironmentBlendMode::OPAQUE, xr::EnvironmentBlendMode::ALPHA_BLEND, xr::EnvironmentBlendMode::ADDITIVE];
     let mut gr: xr::GraphicsRequirementsD3D11KHR = std::mem::zeroed();
     gr.ty = xr::GraphicsRequirementsD3D11KHR::TYPE;
     check!(reqs(inst, system, &mut gr));
@@ -414,6 +438,7 @@ unsafe fn run() -> i32 {
     // Tests: run until the window has photographed itself (it starts later
     // on a busy machine) and a few frames more; at least 400, at most a minute.
     let mut shot_seen: Option<u32> = None;
+    let mut bad_mode_refused = false;
     for frame in 0u32.. {
         if let Some(path) = &snapshot {
             if path.exists() {
@@ -451,6 +476,18 @@ unsafe fn run() -> i32 {
             v.pose.position.x -= stale;
         }
         fill(proj_sc, &proj_rtvs, &|rtv| {
+            if pt_mode {
+                // Each eye: opaque red on the left, nothing (alpha 0) on the
+                // right; inverted alpha stores 1 - those alphas.
+                let (opaque, clear) = if pt_inverted { (0.0, 1.0) } else { (1.0, 0.0) };
+                context.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, clear]);
+                for e in 0..2 {
+                    let l = (e * eye_w) as i32;
+                    let r = RECT { left: l, top: 0, right: l + eye_w as i32 / 2, bottom: eye_h as i32 };
+                    context.ClearView(rtv, &[1.0, 0.0, 0.0, opaque], Some(&[r]));
+                }
+                return;
+            }
             context.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0]);
             if wall_mode {
                 // Each stripe where this frame's eye sees it on the wall.
@@ -563,7 +600,13 @@ unsafe fn run() -> i32 {
         let proj = xr::CompositionLayerProjection {
             ty: xr::CompositionLayerProjection::TYPE,
             next: std::ptr::null(),
-            layer_flags: xr::CompositionLayerFlags::EMPTY,
+            layer_flags: if pt_inverted {
+                xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA | xr::CompositionLayerFlags::INVERTED_ALPHA
+            } else if pt_mode {
+                xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+            } else {
+                xr::CompositionLayerFlags::EMPTY
+            },
             space: local,
             view_count: 2,
             views: pviews.as_ptr(),
@@ -654,14 +697,23 @@ unsafe fn run() -> i32 {
             &qa as *const _ as *const _,
             &qb as *const _ as *const _,
         ];
-        let fei = xr::FrameEndInfo {
+        let mut fei = xr::FrameEndInfo {
             ty: xr::FrameEndInfo::TYPE,
             next: std::ptr::null(),
             display_time: fs.predicted_display_time,
-            environment_blend_mode: xr::EnvironmentBlendMode::OPAQUE,
-            // The centre and reproject modes check the projection layer alone.
-            layer_count: if wall_mode { 1 } else { 6 },
+            environment_blend_mode: xr::EnvironmentBlendMode::from_raw(99),
+            // The centre, reproject and passthrough modes check the projection layer alone.
+            layer_count: if wall_mode || pt_mode { 1 } else { 6 },
             layers: layers.as_ptr(),
+        };
+        if frame == 0 {
+            // A blend mode the runtime does not offer is refused.
+            bad_mode_refused = end_frame(session, &fei) == xr::Result::ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED;
+        }
+        fei.environment_blend_mode = match (pt_mode, pt_additive) {
+            (false, _) => xr::EnvironmentBlendMode::OPAQUE,
+            (true, false) => xr::EnvironmentBlendMode::ALPHA_BLEND,
+            (true, true) => xr::EnvironmentBlendMode::ADDITIVE,
         };
         check!(end_frame(session, &fei));
     }
@@ -836,6 +888,57 @@ unsafe fn run() -> i32 {
         expect("left eye, quad B", at(0, &quad_b, 0.3, 0.0, 0.0), [0, 255, 0]);
         // B is left-eye only: in the right eye the cylinder behind it shows there.
         expect("right eye, where quad B would be", at(1, &quad_b, 0.3, 0.0, 0.0), [0, 255, 255]);
+    }
+    if pt_mode {
+        println!(
+            "{} blend modes offered: {:?}",
+            if modes_ok { "ok  " } else { "FAIL" },
+            &modes[..n_modes as usize]
+        );
+        println!("{} xrEndFrame refuses blend mode 99", if bad_mode_refused { "ok  " } else { "FAIL" });
+        ok &= modes_ok && bad_mode_refused;
+        let spot = |e: usize, fx: f32, fy: f32| {
+            ((x0 + e as f32 * vw * 0.5 + fx * vw * 0.5).round() as i32, (y0 + fy * vh).round() as i32)
+        };
+        let mut right_px = Vec::new();
+        for e in 0..2 {
+            let eye = if e == 0 { "left" } else { "right" };
+            for &fy in &[0.3f32, 0.5, 0.7] {
+                for &fx in &[0.15f32, 0.35] {
+                    let (x, y) = spot(e, fx, fy);
+                    let c = px(x, y);
+                    let good = if pt_additive {
+                        // Red plus the backdrop: red saturated, the backdrop's green and blue on top.
+                        c[0] > 220 && (c[1] > 25 || c[2] > 25)
+                    } else {
+                        near(c, [255, 0, 0])
+                    };
+                    let want = if pt_additive { "red + backdrop" } else { "red" };
+                    println!("{} {eye} eye, layer's left half at ({x}, {y}): rgb {c:?}, want {want}", if good { "ok  " } else { "FAIL" });
+                    ok &= good;
+                }
+                for &fx in &[0.65f32, 0.8, 0.95] {
+                    let (x, y) = spot(e, fx, fy);
+                    let c = px(x, y);
+                    let red = near(c, [255, 0, 0]);
+                    let black = c.iter().all(|v| *v < 25);
+                    // The simulated room is soft and neutral; a camera can be anything.
+                    let neutral = !pt_room || c.iter().max().unwrap() - c.iter().min().unwrap() < 70;
+                    let good = !red && !black && neutral;
+                    println!(
+                        "{} {eye} eye, layer's right half (alpha 0) at ({x}, {y}): rgb {c:?}, want the backdrop",
+                        if good { "ok  " } else { "FAIL" }
+                    );
+                    ok &= good;
+                    right_px.push(c);
+                }
+            }
+        }
+        let sum = |c: &[u8; 3]| c.iter().map(|v| *v as i32).sum::<i32>();
+        let spread = right_px.iter().map(sum).max().unwrap() - right_px.iter().map(sum).min().unwrap();
+        let varied = spread > 15;
+        println!("{} backdrop is not flat (brightness spread {spread})", if varied { "ok  " } else { "FAIL" });
+        ok &= varied;
     }
     println!("{}", if ok { "PASS" } else { "FAIL" });
     if ok {

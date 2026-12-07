@@ -24,6 +24,8 @@ pub const EXTENSIONS: &[(&str, u32)] = &[
     ("XR_KHR_vulkan_enable", 8),
     ("XR_KHR_vulkan_enable2", 2),
     ("XR_KHR_win32_convert_performance_counter_time", 1),
+    // Layers whose alpha says how transparent rather than how opaque (Unreal).
+    ("XR_EXT_composition_layer_inverted_alpha", 1),
 ];
 
 /// Entry points of this backend's extensions.
@@ -166,6 +168,8 @@ pub struct Slot {
     pub quads: Vec<QuadSlot>,
     /// The newest frame's depth buffers, one per eye that has one.
     pub depth: Vec<DepthSlot>,
+    /// The newest frame's environment blend mode and projection-layer alpha.
+    pub blend: crate::shared::FrameBlend,
 }
 
 /// One eye's depth buffer as the window sees it: a ring of shared textures
@@ -927,6 +931,7 @@ impl SessionGfx {
         views: &[(xrmimic_core::math::Pose, xrmimic_core::math::Fov)],
         quads: &[(EyeSource, crate::shared::QuadMeta)],
         depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
+        blend: crate::shared::FrameBlend,
         frame: u64,
     ) {
         // A Vulkan or D3D12 app: its images go into their proxies first (on
@@ -936,7 +941,7 @@ impl SessionGfx {
             eyes.iter().chain(quads.iter().map(|q| &q.0)).chain(depths.iter().map(|d| &d.1)).collect();
         let read = self.vk.as_mut().and_then(|b| b.copy(&all));
         let read12 = self.d12.as_mut().and_then(|b| b.copy(&all));
-        self.submit_frame(eyes, views, quads, depths, frame);
+        self.submit_frame(eyes, views, quads, depths, blend, frame);
         if let (Some(v), Some(b)) = (read, self.vk.as_mut()) {
             b.read_done(v);
         }
@@ -951,6 +956,7 @@ impl SessionGfx {
         views: &[(xrmimic_core::math::Pose, xrmimic_core::math::Fov)],
         quads: &[(EyeSource, crate::shared::QuadMeta)],
         depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
+        blend: crate::shared::FrameBlend,
         frame: u64,
     ) {
         if eyes.is_empty() {
@@ -1100,6 +1106,7 @@ impl SessionGfx {
         slot.latest_value = c.value;
         slot.frames += 1;
         slot.views = views.to_vec();
+        slot.blend = blend;
         slot.quads = quads
             .iter()
             .enumerate()
