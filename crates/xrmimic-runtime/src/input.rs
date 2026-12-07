@@ -14,6 +14,37 @@ use xrmimic_core::sim::{ControllerInput, SimState, LEFT, RIGHT};
 
 const HANDS: [&str; 2] = ["/user/hand/left", "/user/hand/right"];
 
+/// XR_EXT_eye_gaze_interaction: its profile, top-level path and one input.
+pub const EYE_GAZE_EXT: &str = "XR_EXT_eye_gaze_interaction";
+pub const EYE_GAZE_PROFILE: &str = "/interaction_profiles/ext/eye_gaze_interaction";
+const EYES: &str = "/user/eyes_ext";
+const GAZE_POSE: &str = "/user/eyes_ext/input/gaze_ext/pose";
+
+/// The instance enabled XR_EXT_eye_gaze_interaction.
+pub fn has_eye_gaze(rt: &Runtime, instance: u64) -> bool {
+    rt.instances.get(&instance).is_some_and(|i| i.extensions.iter().any(|e| e == EYE_GAZE_EXT))
+}
+
+/// The eye gaze profile is in use: the instance enabled the extension and
+/// the app suggested bindings for it. It sits beside the hands' profile.
+fn eye_profile(rt: &Runtime, instance: u64) -> u64 {
+    let id = rt.path_id(EYE_GAZE_PROFILE);
+    let suggested = rt.instances.get(&instance).is_some_and(|i| i.suggested.contains_key(&id));
+    if id != 0 && suggested && has_eye_gaze(rt, instance) {
+        id
+    } else {
+        0
+    }
+}
+
+/// `action` is bound to the gaze pose in the eye gaze profile.
+fn gaze_bound(rt: &Runtime, s: &SessionData, action: u64) -> bool {
+    let profile = eye_profile(rt, s.instance);
+    let gaze = rt.path_id(GAZE_POSE);
+    profile != 0
+        && rt.instances[&s.instance].suggested.get(&profile).is_some_and(|l| l.iter().any(|(a, b)| *a == action && *b == gaze))
+}
+
 fn valid_path(s: &str) -> bool {
     s.starts_with('/')
         && !s.ends_with('/')
@@ -136,6 +167,10 @@ pub unsafe extern "system" fn suggest_bindings(
         let info = &*info;
         let profile = info.interaction_profile.into_raw();
         let pname = rt.path_str(profile).unwrap_or("?").to_string();
+        if pname == EYE_GAZE_PROFILE && !has_eye_gaze(&rt, instance.into_raw()) {
+            xlog!("suggested {pname} without {EYE_GAZE_EXT} enabled: refused");
+            return xr::Result::ERROR_PATH_UNSUPPORTED;
+        }
         let mut list = Vec::new();
         let mut names = Vec::new();
         for i in 0..info.count_suggested_bindings as usize {
@@ -144,6 +179,10 @@ pub unsafe extern "system" fn suggest_bindings(
             let aname = rt.actions.get(&b.action.into_raw()).map(|a| a.name.clone()).unwrap_or_default();
             if CONTROLLERS.iter().any(|(p, _, _)| *p == pname) && bindings::resolve(&pname, &path).is_none() {
                 xlog!("  unresolved binding {aname} -> {path}");
+            }
+            if pname == EYE_GAZE_PROFILE && path != GAZE_POSE {
+                xlog!("  {path} is not in {pname} (only {GAZE_POSE}): refused");
+                return xr::Result::ERROR_PATH_UNSUPPORTED;
             }
             names.push(format!("{aname}={path}"));
             list.push((b.action.into_raw(), b.binding.into_raw()));
@@ -244,7 +283,8 @@ pub fn refresh_profile(rt: &mut Runtime, h: u64, initial: bool) {
     s.hands = hands;
     s.profile = profile;
     s.headset.report_profile(&name, bound);
-    if changed || (initial && profile != 0) {
+    let eyes = initial && eye_profile(rt, instance) != 0;
+    if changed || (initial && profile != 0) || eyes {
         rt.push_event(instance, Event::ProfileChanged { session: h });
     }
 }
@@ -263,7 +303,13 @@ pub unsafe extern "system" fn current_interaction_profile(
             return xr::Result::ERROR_ACTIONSET_NOT_ATTACHED;
         }
         let user = rt.path_str(top.into_raw()).unwrap_or("");
-        let p = if HANDS.contains(&user) { s.profile } else { 0 };
+        let p = if HANDS.contains(&user) {
+            s.profile
+        } else if user == EYES && has_eye_gaze(&rt, s.instance) {
+            eye_profile(&rt, s.instance)
+        } else {
+            0
+        };
         (*out).interaction_profile = xr::Path::from_raw(p);
         xr::Result::SUCCESS
     })
@@ -317,6 +363,8 @@ struct Lookup {
     action: u64,
     subaction: u64,
     hand: Option<usize>,
+    /// The subaction path is /user/eyes_ext: no hand's sources.
+    eyes: bool,
     active: bool,
 }
 
@@ -333,20 +381,28 @@ fn lookup(rt: &Runtime, s: &SessionData, info: &xr::ActionStateGetInfo, ty: &[xr
         return Err(xr::Result::ERROR_ACTIONSET_NOT_ATTACHED);
     }
     let sub = info.subaction_path.into_raw();
+    let eyes = sub != 0 && rt.path_str(sub) == Some(EYES);
     let hand = if sub == 0 {
         None
     } else {
         if !a.subactions.contains(&sub) {
             return Err(xr::Result::ERROR_PATH_UNSUPPORTED);
         }
-        Some(hand_of(rt, sub).ok_or(xr::Result::ERROR_PATH_UNSUPPORTED)?)
+        if eyes {
+            None
+        } else {
+            Some(hand_of(rt, sub).ok_or(xr::Result::ERROR_PATH_UNSUPPORTED)?)
+        }
     };
     let active = s.active_sets.contains(&a.set) && s.state == xr::SessionState::FOCUSED;
-    Ok(Lookup { action, subaction: sub, hand, active })
+    Ok(Lookup { action, subaction: sub, hand, eyes, active })
 }
 
 /// Current and previous value, combined over all bound sources.
 fn values(rt: &Runtime, s: &SessionData, l: &Lookup, combine: fn(Value, Value) -> Value) -> Option<(Value, Value)> {
+    if l.eyes {
+        return None;
+    }
     let src = sources(rt, s, l.action, l.hand);
     let read = |c: &[ControllerInput; 2]| {
         src.iter().filter(|(_, s)| !s.is_pose()).map(|(h, s)| bindings::read(&c[*h], *s)).reduce(combine)
@@ -487,24 +543,52 @@ pub unsafe extern "system" fn action_state_pose(
 ) -> xr::Result {
     state_query!("xrGetActionStatePose", session, info, out, &[xr::ActionType::POSE_INPUT], |rt, h, l| {
         let s = &rt.sessions[&h];
-        let bound = sources(rt, s, l.action, l.hand).iter().any(|(_, src)| src.is_pose());
+        let bound = if l.eyes {
+            gaze_bound(rt, s, l.action)
+        } else {
+            sources(rt, s, l.action, l.hand).iter().any(|(_, src)| src.is_pose())
+                || (l.hand.is_none() && gaze_bound(rt, s, l.action))
+        };
         (*out).is_active = (l.active && bound).into();
         xr::Result::SUCCESS
     })
 }
 
-/// Pose (in STAGE space) of a pose action for its subaction hand.
-pub fn action_pose(rt: &Runtime, s: &SessionData, sim: &SimState, action: u64, subaction: u64) -> Option<Pose> {
+/// What a pose action's space follows.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PoseSource {
+    Hand(usize, Source),
+    /// XR_EXT_eye_gaze_interaction's gaze pose.
+    Gaze,
+}
+
+/// What a pose action follows for its subaction path (0: a hand's pose
+/// first, else the gaze), if bound and its set is active.
+pub fn pose_source(rt: &Runtime, s: &SessionData, action: u64, subaction: u64) -> Option<PoseSource> {
     if !s.active_sets.iter().any(|set| rt.actions.get(&action).is_some_and(|a| a.set == *set)) {
         return None;
     }
-    let hand = if subaction == 0 { None } else { Some(hand_of(rt, subaction)?) };
-    let (h, src) = sources(rt, s, action, hand).into_iter().find(|(_, src)| src.is_pose())?;
-    Some(match src {
-        Source::GripPose => sim.grip_pose(h),
-        Source::PinchPose => crate::handtrack::pinch_and_poke(sim, h).0,
-        Source::PokePose => crate::handtrack::pinch_and_poke(sim, h).1,
-        _ => sim.aim_pose(h),
+    let eyes = subaction != 0 && rt.path_str(subaction) == Some(EYES);
+    if !eyes {
+        let hand = if subaction == 0 { None } else { Some(hand_of(rt, subaction)?) };
+        if let Some((h, src)) = sources(rt, s, action, hand).into_iter().find(|(_, src)| src.is_pose()) {
+            return Some(PoseSource::Hand(h, src));
+        }
+        if hand.is_some() {
+            return None;
+        }
+    }
+    gaze_bound(rt, s, action).then_some(PoseSource::Gaze)
+}
+
+/// Pose (in STAGE space) of a pose action for its subaction path.
+pub fn action_pose(rt: &Runtime, s: &SessionData, sim: &SimState, action: u64, subaction: u64) -> Option<Pose> {
+    Some(match pose_source(rt, s, action, subaction)? {
+        PoseSource::Gaze => sim.gaze_pose(),
+        PoseSource::Hand(h, Source::GripPose) => sim.grip_pose(h),
+        PoseSource::Hand(h, Source::PinchPose) => crate::handtrack::pinch_and_poke(sim, h).0,
+        PoseSource::Hand(h, Source::PokePose) => crate::handtrack::pinch_and_poke(sim, h).1,
+        PoseSource::Hand(h, _) => sim.aim_pose(h),
     })
 }
 
@@ -553,12 +637,15 @@ pub unsafe extern "system" fn enumerate_bound_sources(
             return xr::Result::ERROR_HANDLE_INVALID;
         };
         let action = (*info).action.into_raw();
-        let paths: Vec<xr::Path> = rt
+        let mut paths: Vec<xr::Path> = rt
             .instances
             .get(&s.instance)
             .and_then(|i| i.suggested.get(&s.profile))
             .map(|l| l.iter().filter(|(a, _)| *a == action).map(|(_, b)| xr::Path::from_raw(*b)).collect())
             .unwrap_or_default();
+        if gaze_bound(&rt, s, action) {
+            paths.push(xr::Path::from_raw(rt.path_id(GAZE_POSE)));
+        }
         fill(capacity, count, out, &paths)
     })
 }

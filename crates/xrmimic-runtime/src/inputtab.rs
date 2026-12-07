@@ -70,6 +70,8 @@ struct Controls {
     /// Each hand's haptics: what plays, or the last one and how many.
     haptic: [HWND; 2],
     note: HWND,
+    /// Where the eyes look (XR_EXT_eye_gaze_interaction; POST /v1/eyes).
+    gaze: HWND,
     rows: Vec<Row>,
     /// The profile the rows were built for, whether the app had attached,
     /// and whether they are for tracked hands.
@@ -221,6 +223,7 @@ pub unsafe fn create(frame: HWND, hinst: HINSTANCE, font: HFONT, shared: Arc<Sha
         release: [HWND::default(); 2],
         haptic: [HWND::default(); 2],
         note: HWND::default(),
+        gaze: HWND::default(),
         rows: Vec::new(),
         profile: String::new(),
         attached: false,
@@ -246,6 +249,7 @@ pub unsafe fn create(frame: HWND, hinst: HINSTANCE, font: HFONT, shared: Arc<Sha
         0,
         0,
     )?;
+    c.gaze = make(&c, w!("STATIC"), "Gaze: straight ahead", 0, 0)?;
     UI.with(|u| *u.borrow_mut() = Some(c));
     Ok(())
 }
@@ -439,7 +443,8 @@ pub unsafe fn layout(x0: i32, w: i32, h: i32, toolbar: i32) {
             }
             ry += row_h;
         }
-        let _ = MoveWindow(c.note, x0 + 10, (ry + 6).min(h - 40), (w - 20).max(50), 36, true);
+        let _ = MoveWindow(c.note, x0 + 10, (ry + 6).min(h - 62), (w - 20).max(50), 36, true);
+        let _ = MoveWindow(c.gaze, x0 + 10, (ry + 44).min(h - 24), (w - 20).max(50), 18, true);
     });
 }
 
@@ -450,7 +455,7 @@ pub unsafe fn show(on: bool) {
         c.visible = on;
         let cmd = if on { SW_SHOW } else { SW_HIDE };
         let mut all =
-            vec![c.title, c.hands_box, c.heads[0], c.heads[1], c.release[0], c.release[1], c.haptic[0], c.haptic[1], c.note];
+            vec![c.title, c.hands_box, c.heads[0], c.heads[1], c.release[0], c.release[1], c.haptic[0], c.haptic[1], c.note, c.gaze];
         for r in &c.rows {
             all.extend([r.label, r.actions]);
             for cell in r.cells.iter().flatten() {
@@ -606,15 +611,23 @@ pub unsafe fn tick(sim: &Mutex<SimState>) {
         return;
     }
     VALUES_AT.with(|v| *v.borrow_mut() = Some(Instant::now()));
-    let (controllers, placed) = {
+    let (controllers, placed, gaze) = {
         let s = sim.lock().unwrap();
-        (s.controllers, s.placed.map(|p| p.is_some()))
+        (s.controllers, s.placed.map(|p| p.is_some()), (s.gaze_yaw, s.gaze_pitch))
     };
     let haptics = SHARED.with(|s| s.borrow().as_ref().map(|s| *s.haptics.lock().unwrap()));
     let now = crate::time::now_ns();
     UI.with(|u| {
         let u = u.borrow();
         let Some(c) = u.as_ref() else { return };
+        set_text(
+            c.gaze,
+            &if gaze == (0.0, 0.0) {
+                "Gaze: straight ahead".to_string()
+            } else {
+                format!("Gaze: yaw {:+.1} deg, pitch {:+.1} deg from the head", gaze.0.to_degrees(), gaze.1.to_degrees())
+            },
+        );
         for hand in [LEFT, RIGHT] {
             let name = if hand == LEFT { "Left" } else { "Right" };
             set_text(c.heads[hand], &if placed[hand] { format!("{name} (put down; R)") } else { name.to_string() });

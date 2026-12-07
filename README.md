@@ -287,6 +287,22 @@ hand and closes the left through the Input tab and checks the profile, the
 actions (pinch -> trigger 1.00, grasp -> squeeze 1.00) and the joints (thumb and
 index tips 7 mm apart, the fist's middle fingertip 3 cm from the palm).
 
+### Eye gaze
+
+`XR_EXT_eye_gaze_interaction` (spec version 2; the Quest Pro preset offers it,
+the Device tab can tick it for the others) is what Unreal's OpenXREyeTracker
+plugin and Unity's eye gaze feature use. With it enabled,
+`XrSystemEyeGazeInteractionPropertiesEXT` says eye gaze is supported, and a
+pose action bound to `/user/eyes_ext/input/gaze_ext/pose` in
+`/interaction_profiles/ext/eye_gaze_interaction` gives an action space between
+the eyes (the head pose), turned from the head's orientation by the gaze.
+`xrGetCurrentInteractionProfile` reports the profile for `/user/eyes_ext`, and
+`xrLocateSpace` fills a chained `XrEyeGazeSampleTimeEXT` with the time asked
+for. The simulated eyes look straight ahead until the control API turns them
+(`POST /v1/eyes {"yaw": 0.3, "pitch": -0.1}`: radians from the head's forward
+direction, yaw positive to the left, each within 60 degrees); the Input tab
+shows where they look.
+
 ### Device tab
 
 Sets what the runtime reports about the headset: start from a preset (Quest 2,
@@ -305,7 +321,9 @@ on): `XR_EXT_local_floor`, `XR_MSFT_unbounded_reference_space` (an
 and no bounds), the Quest 3 / Quest Pro / Reverb G2 controller
 extensions, the cylinder, equirect and cube layer extensions (drawn), the
 depth layer extension (shown by the Depth checkbox, used by Centre and
-Reproject) and depth-tested layers. Each preset ticks the
+Reproject), depth-tested layers, hand tracking and the hand profiles, the
+headset's audio devices and eye gaze (`XR_EXT_eye_gaze_interaction`, ticked
+for the Quest Pro). Each preset ticks the
 floor and unbounded spaces, the three layer shapes, depth and its own controllers' extension. Chrome reads the list once per OpenXR instance, which on Windows
 lives as long as Chrome, so extension changes apply after restarting Chrome.
 Chrome enables what it knows of the list, and WebXR features follow from that
@@ -454,8 +472,9 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 
 | Request | Does |
 | --- | --- |
-| `GET /v1/state` | the device; the newest session's state, frame number, app, interaction profile and bindings, the user (head, eyes, each controller's aim and grip poses, inputs, whether it is put down), haptics, the clock |
+| `GET /v1/state` | the device; the newest session's state, frame number, app, interaction profile and bindings, the user (head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim and grip poses, inputs, whether it is put down), haptics, the clock |
 | `POST /v1/head` `{"position": [x, y, z], "yaw": r, "pitch": r}` | move and turn the head (STAGE, metres, radians; any subset) |
+| `POST /v1/eyes` `{"yaw": r, "pitch": r}` | where the eyes look, relative to the head (radians, either or both; 0/0 is straight ahead; `XR_EXT_eye_gaze_interaction`) |
 | `POST /v1/controller/left` or `/right` `{"input": {...}, "replace": false, "put": {...}}` | hold inputs (`trigger`, `squeeze`, `thumbstick: [x, y]`, `button_lower` (A/X), `button_upper` (B/Y), `menu`, touches, `trackpad`, `curls: [5]`, `hand_hidden`), added to what is held unless `replace`; `put`: an aim pose `{"position": [...], "orientation": [x, y, z, w]}` to put the controller down at, `null` to give it back to the head |
 | `POST /v1/hands` `{"on": true}` | put the controllers down (tracked hands) or pick them up |
 | `POST /v1/device` `{"preset": "index"}` or `{"settings": "play_area_m=3x3"}` | change the device as the Device tab does |

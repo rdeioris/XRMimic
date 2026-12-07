@@ -11,8 +11,9 @@
 //!
 //! | Request | Does |
 //! | --- | --- |
-//! | `GET /v1/state` | device, session state and frame, app, interaction profile and bindings, the user (head, eyes, controllers with their inputs), haptics, the clock |
+//! | `GET /v1/state` | device, session state and frame, app, interaction profile and bindings, the user (head, eyes, gaze, controllers with their inputs), haptics, the clock |
 //! | `POST /v1/head` `{position?, yaw?, pitch?}` | move and turn the head (STAGE, metres and radians) |
+//! | `POST /v1/eyes` `{yaw?, pitch?}` | where the eyes look, relative to the head (radians; XR_EXT_eye_gaze_interaction) |
 //! | `POST /v1/controller/{left,right}` `{input?, replace?, put?}` | hold inputs on a controller (merged into what is held unless `replace`); `put`: an aim pose `{position, orientation?}` to put it down at, or `null` to give it back to the head |
 //! | `POST /v1/hands` `{on}` | put the controllers down (tracked hands) or pick them up |
 //! | `POST /v1/device` `{preset?, settings?}` | a device preset, or settings lines as the Device tab saves them |
@@ -126,6 +127,15 @@ fn handle(request: &mut tiny_http::Request, token: Option<&str>) -> Reply {
         ("POST", "/v1/head") => with_headset(|c| {
             c.set_head(vec3(&body["position"]), f32_of(&body["yaw"]), f32_of(&body["pitch"]));
             Ok(json!({ "ok": true }))
+        }),
+        ("POST", "/v1/eyes") => with_headset(|c| {
+            let (yaw, pitch) = (&body["yaw"], &body["pitch"]);
+            if (!yaw.is_null() && !yaw.is_number()) || (!pitch.is_null() && !pitch.is_number()) {
+                return Err("eyes: {\"yaw\": radians, \"pitch\": radians}".into());
+            }
+            c.set_gaze(f32_of(yaw), f32_of(pitch));
+            let user = c.user();
+            Ok(json!({ "ok": true, "gaze": gaze_json(&user) }))
         }),
         ("POST", p) if p.starts_with("/v1/controller/") => {
             let hand = match &p["/v1/controller/".len()..] {
@@ -268,6 +278,11 @@ fn vec3(v: &Value) -> Option<[f32; 3]> {
 fn pose_json(p: &Pose) -> Value {
     let (o, q) = (p.position, p.orientation);
     json!({ "position": [o.x, o.y, o.z], "orientation": [q.x, q.y, q.z, q.w] })
+}
+
+/// The gaze: yaw and pitch from the head's forward direction, and its pose in STAGE.
+fn gaze_json(user: &xrmimic_core::sim::SimState) -> Value {
+    json!({ "yaw": user.gaze_yaw, "pitch": user.gaze_pitch, "pose": pose_json(&user.gaze_pose()) })
 }
 
 /// `{position: [x, y, z], orientation?: [x, y, z, w]}`.
@@ -479,6 +494,7 @@ fn state() -> Value {
                 "head": pose_json(&user.head_pose()),
                 "yaw": user.yaw, "pitch": user.pitch,
                 "eyes": [pose_json(&user.eye_pose(0)), pose_json(&user.eye_pose(1))],
+                "gaze": gaze_json(&user),
                 "controllers": controllers,
             },
             "haptics": haptics,
