@@ -3,8 +3,8 @@
 #   .\tools\package.ps1 [-NoBuild]
 #
 # The package is a flat folder that works where it is unzipped: the runtime and
-# its manifest, the helper and the server, the two launch scripts, the WebXR test
-# page, a small native demo, the README and the licences.
+# its manifest, the runtime selector, the helper and the server, the two launch
+# scripts, the WebXR test page, a small native demo, the README and the licences.
 param([switch]$NoBuild)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -25,6 +25,7 @@ try {
 
     $rel = Join-Path $root "target\release"
     Copy-Item (Join-Path $rel "xrmimic_runtime.dll") $stage
+    Copy-Item (Join-Path $rel "xrmimic-select.exe") $stage
     Copy-Item (Join-Path $rel "xrmimic-launch.exe") $stage
     Copy-Item (Join-Path $rel "xrmimic-server.exe") $stage
     Copy-Item (Join-Path $rel "examples\scene.exe") (Join-Path $stage "xrmimic-demo.exe")
@@ -42,13 +43,20 @@ try {
     @"
 XRMimic $version for Windows x64: an OpenXR runtime that simulates a headset.
 
+1. Run xrmimic-select.exe, pick XRMimic, click Use (Windows asks once).
+2. Start any OpenXR app or open a WebXR page in Chrome: it runs on XRMimic.
+3. Run xrmimic-select.exe again to switch back.
+
+  xrmimic-select.exe       makes XRMimic (or any installed runtime) the system's runtime
   xrmimic-demo.exe         a small native VR scene: run it to see the headset window
-  xrmimic-run.ps1 <app>    run any OpenXR app (Unreal, Unity, Godot, ...) on XRMimic
-  xrmimic-chrome.ps1       Chrome with WebXR on XRMimic (the test page, or -Url <page>)
-  xrmimic.json             the runtime's manifest, for XR_RUNTIME_JSON
+  xrmimic.json             the runtime's manifest
   xrmimic-server.exe       the headset in a process of its own (XRMIMIC_SERVER=local)
 
-PowerShell may need: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+Optional, for one app only (nothing system-wide changes):
+  xrmimic-run.ps1 <app>    run one OpenXR app (Unreal, Unity, Godot, ...) on XRMimic
+  xrmimic-chrome.ps1       a separate Chrome with WebXR on XRMimic (the test page, or -Url <page>)
+  PowerShell may need: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+
 Everything else is in README.md.
 "@ | Set-Content -Encoding utf8 (Join-Path $stage "READ ME FIRST.txt")
 
