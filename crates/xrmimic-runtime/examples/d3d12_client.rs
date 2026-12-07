@@ -7,6 +7,8 @@
 //!   ... -- depth16    (the same with D16_UNORM)
 //!   ... -- depth32s8  (D32_FLOAT_S8X24_UINT, the right eye with finite reversed
 //!                      Z: 4000 m at depth 0, 0.05 m at 1)
+//!   ... -- depth-srgb (`depth` with sRGB eyes: the depth view's greys must
+//!                      still be the plain values, not sRGB-encoded)
 //!
 //! The D3D12 twin of vk_client: it talks to the runtime directly (no loader)
 //! and makes its device on the adapter xrGetD3D12GraphicsRequirementsKHR
@@ -50,7 +52,8 @@ unsafe fn run() -> i32 {
     let msaa = args.iter().any(|a| a == "msaa");
     let depth16 = args.iter().any(|a| a == "depth16");
     let d32s8 = args.iter().any(|a| a == "depth32s8");
-    let depth_mode = depth16 || d32s8 || args.iter().any(|a| a == "depth");
+    let depth_srgb = args.iter().any(|a| a == "depth-srgb");
+    let depth_mode = depth16 || d32s8 || depth_srgb || args.iter().any(|a| a == "depth");
     if depth_mode {
         std::env::set_var("XRMIMIC_TEST_DEPTH_VIEW", "1");
     }
@@ -256,7 +259,9 @@ unsafe fn run() -> i32 {
     check!(enum_formats(session, 0, &mut n, std::ptr::null_mut()));
     let mut formats = vec![0i64; n as usize];
     check!(enum_formats(session, n, &mut n, formats.as_mut_ptr()));
-    let colour = DXGI_FORMAT_R8G8B8A8_UNORM;
+    // The window draws the depth view into a frame of the eyes' format: sRGB
+    // eyes (`depth-srgb`) check that its greys are not encoded on the way.
+    let colour = if depth_srgb { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB } else { DXGI_FORMAT_R8G8B8A8_UNORM };
     let depth_format = if depth16 {
         DXGI_FORMAT_D16_UNORM
     } else if d32s8 {
@@ -642,7 +647,9 @@ unsafe fn run() -> i32 {
     let at = |e: usize, fx: f32, fy: f32| {
         ((x0 + e as f32 * vw * 0.5 + fx * vw * 0.5).round() as i32, (y0 + fy * vh).round() as i32)
     };
-    let near = |c: [u8; 3], want: [u8; 3]| c.iter().zip(want).all(|(a, b)| (*a as i32 - b as i32).abs() < 40);
+    // Depth greys are exact values (an sRGB-encoded grey of 138 shows as 194).
+    let tolerance = if depth_mode { 6 } else { 40 };
+    let near = |c: [u8; 3], want: [u8; 3]| c.iter().zip(want).all(|(a, b)| (*a as i32 - b as i32).abs() < tolerance);
     let mut ok = true;
     let mut expect = |what: String, (x, y): (i32, i32), want: [u8; 3]| {
         let c = px(x, y);

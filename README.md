@@ -112,7 +112,10 @@ picture, when the app sends one with its projection layer
 at the eye, mid grey at 2 m, darker further away. Ordinary, reversed and
 infinite depth ranges are read as the app declares them. Neither Chrome 157
 (Windows) nor Chrome 158 (Linux) enables the extension, so only native OpenXR
-apps fill it.
+apps fill it. The greys are the same whatever the eyes' format: what the
+window computes itself (the Depth view, the mask's dimming, the boundary, the
+passthrough room, the haptics bars, the background) is drawn through a plain
+UNORM view of its frame, so sRGB eyes no longer turn a grey of 138 into 194.
 
 **Depth the wrong way up.** Some apps send depth upside down relative to
 their colour: Unity's URP does on D3D11 whenever it renders through an
@@ -708,7 +711,9 @@ requirements, at feature level 11_0. Formats: the D3D11 colour formats, and
 for depth `D32_FLOAT`, `D16_UNORM` and `D32_FLOAT_S8X24_UINT`.
 `D24_UNORM_S8_UINT` (its depth plane would need unpacking) and MSAA depth
 swapchains are not offered. `--example d3d12_client` is the D3D12 twin of
-`vk_client`, with the same modes and checks. `XRMIMIC_D3D12_DEBUG=1` turns
+`vk_client`, with the same modes and checks, and `depth-srgb`: `depth` with
+sRGB eyes, whose depth greys must come out as plain values (within 6 of
+1 / (1 + d/2), as in every depth mode). `XRMIMIC_D3D12_DEBUG=1` turns
 on the D3D12 debug layer and prints its messages.
 
 ## OpenGL apps on Windows

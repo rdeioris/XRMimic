@@ -1389,9 +1389,10 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
         )?;
         let centre_cb = centre_cb.unwrap();
         // The centre view's off-screen picture: both eyes side by side, with
-        // their layers, at eye resolution. (width, height, sRGB, target, read)
+        // their layers, at eye resolution. (width, height, sRGB, target, read),
+        // and a plain (UNORM) target on it for what the window computes itself.
         type Comp = (u32, u32, bool, ID3D11RenderTargetView, ID3D11ShaderResourceView);
-        let make_comp = |w: u32, h: u32, srgb: bool| -> windows::core::Result<Comp> {
+        let make_comp = |w: u32, h: u32, srgb: bool| -> windows::core::Result<(Comp, ID3D11RenderTargetView)> {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
@@ -1424,9 +1425,13 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             };
             let mut srv = None;
             device.CreateShaderResourceView(&tex, Some(&sd), Some(&mut srv))?;
-            Ok((w, h, srgb, rtv.unwrap(), srv.unwrap()))
+            let pd = D3D11_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT_B8G8R8A8_UNORM, ..rd };
+            let mut plain = None;
+            device.CreateRenderTargetView(&tex, Some(&pd), Some(&mut plain))?;
+            Ok(((w, h, srgb, rtv.unwrap(), srv.unwrap()), plain.unwrap()))
         };
         let mut comp: Option<Comp> = None;
+        let mut comp_plain: Option<ID3D11RenderTargetView> = None;
         let mut dps = None;
         device.CreatePixelShader(&dps_code, None, Some(&mut dps))?;
         let mut depth_cb = None;
@@ -1789,7 +1794,19 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             let mut rtv = None;
             device.CreateRenderTargetView(&back, Some(&rtv_desc), Some(&mut rtv))?;
             let rtv = rtv.unwrap();
-            context.ClearRenderTargetView(&rtv, &[0.06, 0.07, 0.09, 1.0]);
+            // What the window computes itself (the background, the Depth view,
+            // the mask, the boundary, the backdrop, the haptics bars) goes
+            // through a plain UNORM view: its values land as they are, whatever
+            // the eyes' format (an sRGB view would encode them).
+            let rtv_plain = if srgb {
+                let d = D3D11_RENDER_TARGET_VIEW_DESC { Format: DXGI_FORMAT_B8G8R8A8_UNORM, ..rtv_desc };
+                let mut p = None;
+                device.CreateRenderTargetView(&back, Some(&d), Some(&mut p))?;
+                p.unwrap()
+            } else {
+                rtv.clone()
+            };
+            context.ClearRenderTargetView(&rtv_plain, &[0.06, 0.07, 0.09, 1.0]);
             if let Some(o) = &opened {
                 let (cw, ch) = (size.0 as f32, size.1 as f32);
                 let (mut vw, mut vh) = (cw, cw / o.aspect);
@@ -1814,7 +1831,10 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                 let centre_on = centre_on || reproject_on;
                 if centre_on && comp.as_ref().map(|c| (c.0, c.1, c.2)) != Some((eye_w * 2, eye_h, o.srgb_out)) {
                     comp = match make_comp(eye_w * 2, eye_h, o.srgb_out) {
-                        Ok(c) => Some(c),
+                        Ok((c, plain)) => {
+                            comp_plain = Some(plain);
+                            Some(c)
+                        }
                         Err(e) => {
                             xlog!("centre view texture failed: {e:?}");
                             None
@@ -1846,6 +1866,10 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                         },
                     ),
                     _ => (rtv.clone(), vp),
+                };
+                let draw_plain = match (&comp_plain, centre) {
+                    (Some(p), true) => p.clone(),
+                    _ => rtv_plain.clone(),
                 };
                 if latest_value > 0 {
                     // GPU-side wait for the app's copy into this slot; the CPU
@@ -1898,16 +1922,18 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     // eye from its pose, then the projection layer over it.
                     let backdrop = blend.passthrough() && !centre && views.len() == 2;
                     if backdrop {
+                        // Drawn as plain values (the camera's bytes, the room's colours).
+                        context.OMSetRenderTargets(Some(&[Some(draw_plain.clone())]), None);
                         context.PSSetShader(bps.as_ref(), None);
                         context.PSSetConstantBuffers(5, Some(&[Some(backdrop_cb.clone())]));
-                        context.PSSetShaderResources(4, Some(&[passthrough.srv(o.srgb_out)]));
+                        context.PSSetShaderResources(4, Some(&[passthrough.srv(false)]));
                         for (e, (eye, fov)) in views.iter().enumerate() {
                             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                                 TopLeftX: vp.TopLeftX + e as f32 * vp.Width * 0.5,
                                 Width: vp.Width * 0.5,
                                 ..vp
                             }]));
-                            let values = passthrough.constants(eye, *fov, o.srgb_out);
+                            let values = passthrough.constants(eye, *fov, false);
                             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                             if context.Map(&backdrop_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_ok() {
                                 std::ptr::copy_nonoverlapping(values.as_ptr(), mapped.pData as *mut f32, values.len());
@@ -1916,6 +1942,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                             context.Draw(3, 0);
                         }
                         context.PSSetShaderResources(4, Some(&[None]));
+                        context.OMSetRenderTargets(Some(&[Some(draw_rtv.clone())]), None);
                         context.RSSetViewports(Some(&[vp]));
                         context.PSSetShader(pps.as_ref(), None);
                         let state = if blend.env == crate::shared::FrameBlend::ADDITIVE { &additive } else { &premultiplied };
@@ -2045,6 +2072,8 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     let [pw, pd] = crate::devstore::current().play_area;
                     let head = sim.lock().unwrap().head_pose().position;
                     let gap = (pw * 0.5 - head.x.abs()).min(pd * 0.5 - head.z.abs());
+                    // From here on the window draws its own values (see rtv_plain).
+                    context.OMSetRenderTargets(Some(&[Some(draw_plain.clone())]), None);
                     if views.len() == 2 && pw > 0.0 && pd > 0.0 && gap < 1.2 {
                         context.VSSetShader(gvs.as_ref(), None);
                         context.PSSetShader(gps.as_ref(), None);
@@ -2188,7 +2217,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                         let bw = 4.0 + 14.0 * a;
                         let left = if hand == LEFT { x0 } else { x0 + vw - bw };
                         let r = RECT { left: left as i32, top: y0 as i32, right: (left + bw) as i32, bottom: (y0 + vh) as i32 };
-                        context4.ClearView(&rtv, &[1.0, 0.45 + 0.3 * (1.0 - a), 0.05, 1.0], Some(&[r]));
+                        context4.ClearView(&rtv_plain, &[1.0, 0.45 + 0.3 * (1.0 - a), 0.05, 1.0], Some(&[r]));
                     }
                 }
             }
