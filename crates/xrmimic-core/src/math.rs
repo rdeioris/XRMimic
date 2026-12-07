@@ -277,6 +277,54 @@ pub fn equirect_point(radius: f32, h_angle: f32, upper: f32, lower: f32, u: f32,
     Vec3::new(radius * phi.cos() * theta.sin(), radius * phi.sin(), -radius * phi.cos() * theta.cos())
 }
 
+/// An XR_KHR_composition_layer_equirect (v1) layer as the equirect2 band
+/// the window draws. v1 maps the whole sphere to (U, V) (U = 0.5 at -Z,
+/// growing to the right over 360 degrees; V = 0 straight up, 1 straight down)
+/// and samples the texture at (U, V) * scale + bias. Only the part of the
+/// sphere whose texture coordinates fall inside the image shows: that is the
+/// band, `h_angle` wide from `upper` to `lower`, turned `yaw` radians about +Y
+/// (to the left) from -Z. Within it the band's own (u, v) (0..1 across it, as
+/// [`equirect_point`]) reads the texture at (u * uv[0] + uv[2], v * uv[1] + uv[3]):
+/// (1, 1, 0, 0) when scale and bias are plain angles. None: nothing shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EquirectBand {
+    pub yaw: f32,
+    pub h_angle: f32,
+    pub upper: f32,
+    pub lower: f32,
+    pub uv: [f32; 4],
+}
+
+pub fn equirect1_band(scale: [f32; 2], bias: [f32; 2]) -> Option<EquirectBand> {
+    use std::f32::consts::{FRAC_PI_2, PI, TAU};
+    // The part of 0..1 whose texture coordinate s * x + b is inside 0..1.
+    let range = |s: f32, b: f32| -> Option<(f32, f32)> {
+        if !s.is_finite() || !b.is_finite() {
+            return None;
+        }
+        let (lo, hi) = if s == 0.0 {
+            if !(0.0..=1.0).contains(&b) {
+                return None;
+            }
+            (0.0, 1.0)
+        } else {
+            let (a, c) = (-b / s, (1.0 - b) / s);
+            (a.min(c).max(0.0), a.max(c).min(1.0))
+        };
+        (hi > lo).then_some((lo, hi))
+    };
+    let (u0, u1) = range(scale[0], bias[0])?;
+    let (v0, v1) = range(scale[1], bias[1])?;
+    let (t0, t1) = ((u0 - 0.5) * TAU, (u1 - 0.5) * TAU);
+    Some(EquirectBand {
+        yaw: -(t0 + t1) * 0.5,
+        h_angle: t1 - t0,
+        upper: FRAC_PI_2 - v0 * PI,
+        lower: FRAC_PI_2 - v1 * PI,
+        uv: [scale[0] * (u1 - u0), scale[1] * (v1 - v0), scale[0] * u0 + bias[0], scale[1] * v0 + bias[1]],
+    })
+}
+
 /// Which face of an XR_KHR_composition_layer_cube cube map a direction (in the
 /// layer's own space) hits, and where on it: the standard Vulkan / D3D cube
 /// lookup. Faces are +X, -X, +Y, -Y, +Z, -Z (array slices 0..6); (u, v) has
@@ -377,6 +425,34 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-5
+    }
+
+    #[test]
+    fn equirect1_bands_read_the_texture_where_v1_does() {
+        use std::f32::consts::{PI, TAU};
+        let cases = [
+            ([1.0f32, 1.0], [0.0f32, 0.0]),
+            ([2.0, 3.0], [-0.3, -1.2]),
+            ([-1.5, 2.0], [1.2, -0.5]),
+            ([0.5, 0.5], [0.25, 0.25]),
+        ];
+        for (s, b) in cases {
+            let band = equirect1_band(s, b).unwrap();
+            let turn = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), band.yaw);
+            for (u, v) in [(0.1f32, 0.2f32), (0.5, 0.5), (0.9, 0.7)] {
+                let p = turn.rotate(equirect_point(1.0, band.h_angle, band.upper, band.lower, u, v));
+                // v1's sphere coordinates of that direction.
+                let lon = p.x.atan2(-p.z) / TAU + 0.5;
+                let lat = p.y.clamp(-1.0, 1.0).acos() / PI;
+                let tex = [u * band.uv[0] + band.uv[2], v * band.uv[1] + band.uv[3]];
+                let want = [s[0] * lon + b[0], s[1] * lat + b[1]];
+                assert!((tex[0] - want[0]).abs() < 1e-4 && (tex[1] - want[1]).abs() < 1e-4, "{s:?} {b:?}: {tex:?} {want:?}");
+                assert!(tex.iter().all(|t| (-1e-5..=1.0 + 1e-5).contains(t)), "{tex:?}");
+            }
+        }
+        let plain = equirect1_band([1.0, 1.0], [0.0, 0.0]).unwrap();
+        assert!((plain.h_angle - TAU).abs() < 1e-5 && plain.yaw.abs() < 1e-6 && plain.uv == [1.0, 1.0, 0.0, 0.0]);
+        assert!(equirect1_band([1.0, 1.0], [2.0, 0.0]).is_none(), "the texture is off the sphere");
     }
 
     #[test]

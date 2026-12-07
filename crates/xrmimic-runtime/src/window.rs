@@ -120,6 +120,11 @@ const ID_DEPTH: usize = 101;
 const ID_CENTRE: usize = 102;
 const ID_PANEL: usize = 103;
 const ID_REPROJECT: usize = 104;
+const ID_MASK: usize = 110;
+/// The visibility mask's hidden mesh as the window draws it: its triangles'
+/// corners (the shader's `mv` array) and how dark it leaves what it covers.
+const MASK_VERTICES: usize = xrmimic_core::mask::SEGMENTS * 6;
+const _: () = assert!(MASK_VERTICES == 384, "the shader's mv[384]");
 /// Width of the toolbar's blend-mode label.
 const BLEND_LABEL_W: i32 = 250;
 /// Width of the panel on the right that holds the Logs, Device and Input tabs.
@@ -146,6 +151,8 @@ struct Hwnds {
     depth: HWND,
     centre: HWND,
     reproject: HWND,
+    /// Dim what the visibility mask hides (XR_KHR_visibility_mask).
+    mask: HWND,
     panel: HWND,
     /// The frame's blend mode: "Opaque", or where passthrough comes from.
     blend_label: HWND,
@@ -180,8 +187,9 @@ unsafe fn layout_frame(w: i32, h: i32) {
     let panel_w = if on { PANEL_W.min(w - 240).max(0) } else { 0 };
     let view_w = (w - panel_w).max(1);
     let _ = MoveWindow(hw.view, 0, TOOLBAR, view_w, (h - TOOLBAR).max(1), true);
-    let _ = MoveWindow(hw.combo, 8, 6, (view_w - 8 - 336 - BLEND_LABEL_W).max(120), 320, true);
-    let _ = MoveWindow(hw.blend_label, view_w - 330 - BLEND_LABEL_W, 10, BLEND_LABEL_W, 18, true);
+    let _ = MoveWindow(hw.combo, 8, 6, (view_w - 8 - 404 - BLEND_LABEL_W).max(120), 320, true);
+    let _ = MoveWindow(hw.blend_label, view_w - 398 - BLEND_LABEL_W, 10, BLEND_LABEL_W, 18, true);
+    let _ = MoveWindow(hw.mask, view_w - 384, 8, 58, 20, true);
     let _ = MoveWindow(hw.reproject, view_w - 322, 8, 82, 20, true);
     let _ = MoveWindow(hw.depth, view_w - 236, 8, 64, 20, true);
     let _ = MoveWindow(hw.centre, view_w - 166, 8, 70, 20, true);
@@ -384,7 +392,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             focus_view();
             LRESULT(0)
         }
-        WM_COMMAND if matches!(wp.0 & 0xffff, ID_DEPTH | ID_CENTRE | ID_REPROJECT) => {
+        WM_COMMAND if matches!(wp.0 & 0xffff, ID_DEPTH | ID_CENTRE | ID_REPROJECT | ID_MASK) => {
             // The checkbox toggled itself; keys go back to the view (WASD).
             if let Some(h) = hwnds() {
                 let _ = SetFocus(Some(h.view));
@@ -440,7 +448,9 @@ V vs(uint id : SV_VertexID) {
     o.uv = uv;
     return o;
 }
-float4 ps(V i) : SV_Target { return float4(tex.Sample(smp, i.uv).rgb, 1); }
+// The projection layer (pb, psc, pbi: see Proj below).
+cbuffer Proj : register(b4) { float4 pb; float4 psc; float4 pbi; };
+float4 ps(V i) : SV_Target { return float4((tex.Sample(smp, i.uv) * psc + pbi).rgb, 1); }
 
 // Quad and cylinder layers, placed by mvp, the texture's top row at the top.
 // shape.x: 0 = quad (the unit square, sized by mvp), 1 = cylinder (shape.y =
@@ -451,7 +461,10 @@ float4 ps(V i) : SV_Target { return float4(tex.Sample(smp, i.uv).rgb, 1); }
 // the eye; the pixel shader looks the cube map up by direction.
 // Drawn as a grid of cells of 6 vertices: 1 x 1 for a quad, 64 x 1 for a
 // cylinder, 64 x 32 for an equirect, row by row.
-cbuffer Layer : register(b0) { float4x4 mvp; float4 shape; float4 shape2; };
+// uvt: where the layer's (u, v) reads the texture, uv * uvt.xy + uvt.zw (an
+// XR_KHR_composition_layer_equirect band; else (1, 1, 0, 0)). csc / cbi:
+// XR_KHR_composition_layer_color_scale_bias, colour * csc + cbi.
+cbuffer Layer : register(b0) { float4x4 mvp; float4 shape; float4 shape2; float4 uvt; float4 csc; float4 cbi; };
 // dir.w = 1 for a cube: dir.xyz is then the direction in the layer's space.
 // vz: the point's distance along the eye's view axis (clip w).
 struct VQ { float4 pos : SV_Position; float2 uv : TEXCOORD0; float4 dir : TEXCOORD1; float vz : TEXCOORD2; };
@@ -667,10 +680,10 @@ float4 cps(V i) : SV_Target {
     return float4(c, 1);
 }
 // shape2.w = 1: XR_EXT_composition_layer_inverted_alpha (alpha is 1 - a).
-float4 inv_alpha(float4 c) { return shape2.w > 0.5 ? float4(c.rgb, 1 - c.a) : c; }
+float4 inv_alpha(float4 c) { return (shape2.w > 0.5 ? float4(c.rgb, 1 - c.a) : c) * csc + cbi; }
 float4 qps(VQ i) : SV_Target {
     if (!depth_pass(i.pos, i.vz)) discard;
-    if (i.dir.w < 0.5) return inv_alpha(tex.Sample(smp, i.uv));
+    if (i.dir.w < 0.5) return inv_alpha(tex.Sample(smp, i.uv * uvt.xy + uvt.zw));
     float3 d = i.dir.xyz;
     float3 a = abs(d);
     float face, sc, tc, ma;
@@ -716,13 +729,16 @@ float4 gps(VG i) : SV_Target {
     return float4(0.35, 0.7, 1.0, fade * (0.12 + 0.88 * grid));
 }
 // Passthrough: the projection layer over the real world. pb.x = how its alpha
-// is read (0 ignored, 1 premultiplied, 2 straight), pb.y = 1: inverted alpha.
+// is read (0 ignored, 1 premultiplied, 2 straight), pb.y = 1: inverted alpha;
+// psc / pbi: its XR_KHR_composition_layer_color_scale_bias (on the colour as
+// read, its alpha inverted first).
 // Out comes premultiplied colour and alpha, for an alpha-blend state (ONE,
 // INV_SRC_ALPHA) or an additive one (ONE, ONE).
-cbuffer Proj : register(b4) { float4 pb; };
 float4 pps(V i) : SV_Target {
     float4 c = tex.Sample(smp, i.uv);
-    float a = pb.x < 0.5 ? 1 : (pb.y > 0.5 ? 1 - c.a : c.a);
+    if (pb.y > 0.5) c.a = 1 - c.a;
+    c = c * psc + pbi;
+    float a = pb.x < 0.5 ? 1 : c.a;
     return float4(pb.x > 1.5 ? c.rgb * a : c.rgb, a);
 }
 // The real world behind a passthrough frame, for one eye: bq / bp = the eye's
@@ -819,6 +835,15 @@ float4 bps(V i) : SV_Target {
     }
     return float4(c, 1);
 }
+// XR_KHR_visibility_mask: the hidden triangle mesh over one eye, dimmed.
+// mtan = the eye's tangents (left, right, up, down) its viewport spans, mv =
+// the triangles' corners (tangent x, y), three a triangle.
+cbuffer Mask : register(b6) { float4 mtan; float4 mv[384]; }; // MASK_VERTICES
+float4 mvs(uint id : SV_VertexID) : SV_Position {
+    float2 t = mv[id].xy;
+    return float4(2 * (t.x - mtan.x) / (mtan.y - mtan.x) - 1, 2 * (t.y - mtan.w) / (mtan.z - mtan.w) - 1, 0, 1);
+}
+float4 mps(float4 pos : SV_Position) : SV_Target { return float4(0, 0, 0, 0.6); } // MASK_DIM
 "#;
 
 unsafe fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
@@ -1143,6 +1168,26 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
         if std::env::var_os("XRMIMIC_TEST_REPROJECT").is_some_and(|v| v != "0") {
             SendMessageW(reproject_box, BM_SETCHECK, Some(WPARAM(1)), None);
         }
+        // Mask: dim what the visibility mask hides, the parts of each eye the
+        // lenses do not show (on; tests that photograph the view start
+        // without it unless XRMIMIC_TEST_MASK=1, as their pictures assume).
+        let mask_box = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Mask"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX),
+            1100,
+            8,
+            58,
+            20,
+            Some(hwnd),
+            Some(HMENU(ID_MASK as _)),
+            Some(hinst.into()),
+            None,
+        )?;
+        SendMessageW(mask_box, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        let mask_default = std::env::var("XRMIMIC_TEST_MASK").map(|v| v != "0").unwrap_or(snapshot.is_none());
+        SendMessageW(mask_box, BM_SETCHECK, Some(WPARAM(mask_default as usize)), None);
         // The panel with the Logs, Device and Input tabs; untick for a wider view.
         let panel_box = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1204,6 +1249,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     depth: depth_box,
                     centre: centre_box,
                     reproject: reproject_box,
+                    mask: mask_box,
                     panel: panel_box,
                     blend_label,
                 })
@@ -1287,6 +1333,8 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
         let dps_code = compile(s!("dps"), s!("ps_5_0"))?;
         let pps_code = compile(s!("pps"), s!("ps_5_0"))?;
         let bps_code = compile(s!("bps"), s!("ps_5_0"))?;
+        let mvs_code = compile(s!("mvs"), s!("vs_5_0"))?;
+        let mps_code = compile(s!("mps"), s!("ps_5_0"))?;
         // The centre view's shader is compiled the first time it is needed.
         let mut cps: Option<ID3D11PixelShader> = None;
         let mut centre_cb = None;
@@ -1370,7 +1418,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
         let mut quad_cb = None;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 96,
+                ByteWidth: 144,
                 Usage: D3D11_USAGE_DYNAMIC,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -1455,7 +1503,11 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             )?;
             Ok(b.unwrap())
         };
-        let proj_cb = dynamic_cb(16)?;
+        let proj_cb = dynamic_cb(3 * 16)?;
+        let mask_cb = dynamic_cb((1 + MASK_VERTICES as u32) * 16)?;
+        let (mut mvs, mut mps) = (None, None);
+        device.CreateVertexShader(&mvs_code, None, Some(&mut mvs))?;
+        device.CreatePixelShader(&mps_code, None, Some(&mut mps))?;
         let backdrop_cb = dynamic_cb(5 * 16)?;
         let mut passthrough = Passthrough::new();
         let straight = blend_state(D3D11_BLEND_SRC_ALPHA)?;
@@ -1775,6 +1827,24 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     context.VSSetShader(vs.as_ref(), None);
                     context.PSSetSamplers(0, Some(&[sampler.clone()]));
+                    // The projection layer's constants: how its alpha is read
+                    // (passthrough) and its colour scale and bias.
+                    {
+                        let layer = match blend.layer {
+                            crate::shared::Blend::Opaque => 0.0,
+                            crate::shared::Blend::Premultiplied => 1.0,
+                            crate::shared::Blend::Straight => 2.0,
+                        };
+                        let mut values = [0f32; 12];
+                        values[..2].copy_from_slice(&[layer, if blend.inverted { 1.0 } else { 0.0 }]);
+                        values[4..].copy_from_slice(&crate::shared::ScaleBias::values(blend.color));
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        if context.Map(&proj_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_ok() {
+                            std::ptr::copy_nonoverlapping(values.as_ptr(), mapped.pData as *mut f32, values.len());
+                            context.Unmap(&proj_cb, 0);
+                        }
+                        context.PSSetConstantBuffers(4, Some(&[Some(proj_cb.clone())]));
+                    }
                     // Passthrough (normal view only): the real world first, each
                     // eye from its pose, then the projection layer over it.
                     let backdrop = blend.passthrough() && !centre && views.len() == 2;
@@ -1798,18 +1868,6 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                         }
                         context.PSSetShaderResources(4, Some(&[None]));
                         context.RSSetViewports(Some(&[vp]));
-                        let layer = match blend.layer {
-                            crate::shared::Blend::Opaque => 0.0,
-                            crate::shared::Blend::Premultiplied => 1.0,
-                            crate::shared::Blend::Straight => 2.0,
-                        };
-                        let values = [layer, if blend.inverted { 1.0f32 } else { 0.0 }, 0.0, 0.0];
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        if context.Map(&proj_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_ok() {
-                            std::ptr::copy_nonoverlapping(values.as_ptr(), mapped.pData as *mut f32, 4);
-                            context.Unmap(&proj_cb, 0);
-                        }
-                        context.PSSetConstantBuffers(4, Some(&[Some(proj_cb.clone())]));
                         context.PSSetShader(pps.as_ref(), None);
                         let state = if blend.env == crate::shared::FrameBlend::ADDITIVE { &additive } else { &premultiplied };
                         context.OMSetBlendState(state.as_ref(), None, 0xffff_ffff);
@@ -1849,15 +1907,17 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                                 }
                                 use crate::shared::Shape;
                                 let mut pose = q.meta.pose;
+                                let mut uvt = [1.0f32, 1.0, 0.0, 0.0];
                                 let (size, shape, vertices) = match q.meta.shape {
                                     Shape::Quad { width, height } => ((width, height), [0.0; 8], 6),
                                     Shape::Cylinder { radius, central_angle, height } => {
                                         ((1.0, 1.0), [1.0, radius, central_angle, height, 0.0, 0.0, 0.0, 0.0], 6 * 64)
                                     }
-                                    Shape::Equirect { radius, h_angle, upper, lower, infinite } => {
+                                    Shape::Equirect { radius, h_angle, upper, lower, infinite, uv } => {
                                         if infinite {
                                             pose.position = eye.position;
                                         }
+                                        uvt = uv;
                                         ((1.0, 1.0), [2.0, radius, h_angle, upper, lower, 0.0, 0.0, 0.0], 6 * 64 * 32)
                                     }
                                     Shape::Cube => {
@@ -1873,8 +1933,12 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                                     let mut shape = shape;
                                     shape[7] = if q.meta.inverted { 1.0 } else { 0.0 };
                                     std::ptr::copy_nonoverlapping(shape.as_ptr(), (mapped.pData as *mut f32).add(16), 8);
+                                    std::ptr::copy_nonoverlapping(uvt.as_ptr(), (mapped.pData as *mut f32).add(24), 4);
+                                    let color = crate::shared::ScaleBias::values(q.meta.color);
+                                    std::ptr::copy_nonoverlapping(color.as_ptr(), (mapped.pData as *mut f32).add(28), 8);
                                     context.Unmap(&quad_cb, 0);
                                 }
+                                context.PSSetConstantBuffers(0, Some(&[Some(quad_cb.clone())]));
                                 let blend = match q.meta.blend {
                                     crate::shared::Blend::Opaque => None,
                                     crate::shared::Blend::Premultiplied => premultiplied.as_ref(),
@@ -1959,8 +2023,42 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                         context.RSSetState(None);
                         context.RSSetViewports(Some(&[vp]));
                     }
+                    let depth_on = SendMessageW(depth_box, BM_GETCHECK, None, None).0 == 1;
+                    // The visibility mask (normal view): what each eye's
+                    // lenses hide, dimmed, from the device's field of view.
+                    if SendMessageW(mask_box, BM_GETCHECK, None, None).0 == 1 && !centre && !depth_on && views.len() == 2 {
+                        let device = crate::devstore::current();
+                        context.VSSetShader(mvs.as_ref(), None);
+                        context.PSSetShader(mps.as_ref(), None);
+                        context.RSSetState(no_cull.as_ref());
+                        context.OMSetBlendState(straight.as_ref(), None, 0xffff_ffff);
+                        context.VSSetConstantBuffers(6, Some(&[Some(mask_cb.clone())]));
+                        for (e, (_, fov)) in views.iter().enumerate() {
+                            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                                TopLeftX: vp.TopLeftX + e as f32 * vp.Width * 0.5,
+                                Width: vp.Width * 0.5,
+                                ..vp
+                            }]));
+                            use xrmimic_core::mask;
+                            let Some(m) = mask::mask(device.fov(e), e, mask::HIDDEN_TRIANGLE_MESH) else { continue };
+                            let mut values = vec![fov.left.tan(), fov.right.tan(), fov.up.tan(), fov.down.tan()];
+                            for i in m.indices.iter().take(MASK_VERTICES) {
+                                let v = m.vertices[*i as usize];
+                                values.extend([v[0], v[1], 0.0, 0.0]);
+                            }
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            if context.Map(&mask_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_ok() {
+                                std::ptr::copy_nonoverlapping(values.as_ptr(), mapped.pData as *mut f32, values.len());
+                                context.Unmap(&mask_cb, 0);
+                            }
+                            context.Draw(m.indices.len().min(MASK_VERTICES) as u32, 0);
+                        }
+                        context.OMSetBlendState(None, None, 0xffff_ffff);
+                        context.RSSetState(None);
+                        context.RSSetViewports(Some(&[vp]));
+                    }
                     // Depth view: over everything, each eye that sent depth.
-                    if SendMessageW(depth_box, BM_GETCHECK, None, None).0 == 1 {
+                    if depth_on {
                         context.VSSetShader(vs.as_ref(), None);
                         context.PSSetShader(dps.as_ref(), None);
                         context.PSSetConstantBuffers(1, Some(&[Some(depth_cb.clone())]));

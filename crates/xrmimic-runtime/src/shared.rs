@@ -30,7 +30,10 @@ pub enum Shape {
     /// XR_KHR_composition_layer_equirect2: sphere section `h_angle` radians
     /// wide, from `upper` to `lower` radians of elevation, at `radius`. An
     /// `infinite` sphere is centred on each eye instead of the pose's position.
-    Equirect { radius: f32, h_angle: f32, upper: f32, lower: f32, infinite: bool },
+    /// `uv`: where the band's (u, v) reads the texture, (u * uv[0] + uv[2],
+    /// v * uv[1] + uv[3]): (1, 1, 0, 0) but for XR_KHR_composition_layer_equirect
+    /// layers (math::equirect1_band).
+    Equirect { radius: f32, h_angle: f32, upper: f32, lower: f32, infinite: bool, uv: [f32; 4] },
     /// XR_KHR_composition_layer_cube: a cube map at infinity, centred on each
     /// eye, turned by the pose's orientation.
     Cube,
@@ -49,6 +52,26 @@ pub struct DepthInfo {
     pub far: f32,
 }
 
+/// XR_KHR_composition_layer_color_scale_bias: a layer's colour (RGBA, as
+/// sampled) becomes colour * scale + bias.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct ScaleBias {
+    pub scale: [f32; 4],
+    pub bias: [f32; 4],
+}
+
+impl ScaleBias {
+    /// The eight values a shader takes: scale, then bias (identity for None).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn values(c: Option<ScaleBias>) -> [f32; 8] {
+        let c = c.unwrap_or(ScaleBias { scale: [1.0; 4], bias: [0.0; 4] });
+        let (s, b) = (c.scale, c.bias);
+        [s[0], s[1], s[2], s[3], b[0], b[1], b[2], b[3]]
+    }
+}
+
 /// Where a quad or cylinder layer sits (in STAGE space, resolved when it was
 /// submitted) and how it is drawn.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +88,8 @@ pub struct QuadMeta {
     /// XR_FB_composition_layer_depth_test: the XrCompareOpFB its distance is
     /// tested with against the projection layer's depth (None: drawn over it).
     pub depth_test: Option<i32>,
+    /// XR_KHR_composition_layer_color_scale_bias (None: as sampled).
+    pub color: Option<ScaleBias>,
 }
 
 /// How a frame meets the (simulated) real world: its XrEnvironmentBlendMode
@@ -77,6 +102,8 @@ pub struct FrameBlend {
     pub env: i32,
     pub layer: Blend,
     pub inverted: bool,
+    /// The projection layer's XR_KHR_composition_layer_color_scale_bias.
+    pub color: Option<ScaleBias>,
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

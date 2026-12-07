@@ -249,6 +249,7 @@ by_debug!(
     xr::Swapchain,
     xr::SystemId,
     xr::ViewConfigurationType,
+    xr::VisibilityMaskTypeKHR,
     xr::HandTrackerEXT
 );
 
@@ -870,6 +871,27 @@ impl TraceArg for *mut xr::EventDataBuffer {
                 }
                 other => format!("{other:?}"),
             })
+        }
+    }
+}
+
+impl TraceArg for *mut xr::VisibilityMaskKHR {
+    fn before(&self) -> String {
+        if self.is_null() {
+            return "null".into();
+        }
+        unsafe {
+            let m = &**self;
+            format!("{{vertex_capacity_input={}, index_capacity_input={}}}", m.vertex_capacity_input, m.index_capacity_input)
+        }
+    }
+    fn after(&self) -> Option<String> {
+        if self.is_null() {
+            return None;
+        }
+        unsafe {
+            let m = &**self;
+            Some(format!("{{vertex_count_output={}, index_count_output={}}}", m.vertex_count_output, m.index_count_output))
         }
     }
 }

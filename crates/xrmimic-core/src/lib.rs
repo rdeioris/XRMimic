@@ -6,6 +6,7 @@ pub mod depthcheck;
 pub mod device;
 pub mod hands;
 pub mod haptics;
+pub mod mask;
 pub mod math;
 pub mod sim;
 pub mod timing;

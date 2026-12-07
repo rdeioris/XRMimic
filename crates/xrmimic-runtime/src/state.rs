@@ -13,6 +13,8 @@ pub enum Event {
     ProfileChanged { session: u64 },
     /// The play area changed: STAGE's bounds are new (its origin stays).
     StageChanged { session: u64, time: i64 },
+    /// The field of view changed: so did this view's visibility mask.
+    VisibilityMaskChanged { session: u64, view: u32 },
 }
 
 pub struct InstanceData {
@@ -79,6 +81,8 @@ pub struct SessionData {
     pub change_times: HashMap<(u64, u64), i64>,
     /// The play area the app was last told about (STAGE's bounds).
     pub stage_bounds: [f32; 2],
+    /// The field of view the app's visibility masks were made from (the left eye's).
+    pub mask_fov: xrmimic_core::math::Fov,
 }
 
 /// Where frame time goes, summed over a window of frames (ns).
@@ -202,7 +206,8 @@ impl Runtime {
             inst.events.retain(|e| match e {
                 Event::SessionState { session: s, .. }
                 | Event::ProfileChanged { session: s }
-                | Event::StageChanged { session: s, .. } => *s != session,
+                | Event::StageChanged { session: s, .. }
+                | Event::VisibilityMaskChanged { session: s, .. } => *s != session,
             });
         }
         crate::control::unregister(session);
