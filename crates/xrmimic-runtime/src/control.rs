@@ -11,9 +11,10 @@
 //!
 //! | Request | Does |
 //! | --- | --- |
-//! | `GET /v1/state` | device, session state and frame, app, interaction profile and bindings, the user (head, eyes, gaze, controllers with their inputs), haptics, the clock |
+//! | `GET /v1/state` | device, session state and frame, app, interaction profile and bindings, the user (presence, head, eyes, gaze, controllers: aim, grip and palm poses, inputs), haptics, the clock |
 //! | `POST /v1/head` `{position?, yaw?, pitch?}` | move and turn the head (STAGE, metres and radians) |
 //! | `POST /v1/eyes` `{yaw?, pitch?}` | where the eyes look, relative to the head (radians; XR_EXT_eye_gaze_interaction) |
+//! | `POST /v1/presence` `{present}` | put the headset on or take it off (XR_EXT_user_presence; off: FOCUSED becomes VISIBLE) |
 //! | `POST /v1/controller/{left,right}` `{input?, replace?, put?}` | hold inputs on a controller (merged into what is held unless `replace`); `put`: an aim pose `{position, orientation?}` to put it down at, or `null` to give it back to the head |
 //! | `POST /v1/hands` `{on}` | put the controllers down (tracked hands) or pick them up |
 //! | `POST /v1/device` `{preset?, settings?}` | a device preset, or settings lines as the Device tab saves them |
@@ -136,6 +137,11 @@ fn handle(request: &mut tiny_http::Request, token: Option<&str>) -> Reply {
             c.set_gaze(f32_of(yaw), f32_of(pitch));
             let user = c.user();
             Ok(json!({ "ok": true, "gaze": gaze_json(&user) }))
+        }),
+        ("POST", "/v1/presence") => with_headset(|c| {
+            let on = body["present"].as_bool().ok_or("presence: {\"present\": true|false}")?;
+            c.set_present(on);
+            Ok(json!({ "ok": true, "present": on }))
         }),
         ("POST", p) if p.starts_with("/v1/controller/") => {
             let hand = match &p["/v1/controller/".len()..] {
@@ -461,6 +467,7 @@ fn state() -> Value {
                 "hand": if i == LEFT { "left" } else { "right" },
                 "aim": pose_json(&user.aim_pose(i)),
                 "grip": pose_json(&user.grip_pose(i)),
+                "palm": pose_json(&user.palm_pose(i)),
                 "put_down": user.placed[i].is_some(),
                 "input": input_json(&user.controllers[i]),
                 "held": input_json(&held[i]),
@@ -489,8 +496,10 @@ fn state() -> Value {
             "handle": info.handle, "state": info.state, "running": info.running, "frame": info.frame,
             "frames_shown": info.shown, "app": info.app, "profile": info.profile, "bound": bound,
             "hands": control.hands(),
+            "presence": user.user_present,
             "clock": { "stepped": stepped, "period_ns": period, "paused": paused, "allowed": allowed },
             "user": {
+                "present": user.user_present,
                 "head": pose_json(&user.head_pose()),
                 "yaw": user.yaw, "pitch": user.pitch,
                 "eyes": [pose_json(&user.eye_pose(0)), pose_json(&user.eye_pose(1))],

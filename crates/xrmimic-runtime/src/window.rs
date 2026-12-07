@@ -88,6 +88,8 @@ struct WinInput {
     /// Runtime picked from the list, by index.
     choose: Option<usize>,
     refresh: bool,
+    /// Take the headset off or put it back on (the toolbar button, P).
+    presence: bool,
 }
 
 impl Default for WinInput {
@@ -107,6 +109,7 @@ impl Default for WinInput {
             dropped: false,
             choose: None,
             refresh: false,
+            presence: false,
         }
     }
 }
@@ -120,6 +123,10 @@ const ID_DEPTH: usize = 101;
 const ID_CENTRE: usize = 102;
 const ID_PANEL: usize = 103;
 const ID_REPROJECT: usize = 104;
+/// "Take off" / "Put on" (XR_EXT_user_presence).
+const ID_PRESENCE: usize = 120;
+/// Width of the toolbar's Take off / Put on button.
+const PRESENCE_W: i32 = 70;
 /// Width of the toolbar's blend-mode label.
 const BLEND_LABEL_W: i32 = 250;
 /// Width of the panel on the right that holds the Logs, Device and Input tabs.
@@ -149,6 +156,8 @@ struct Hwnds {
     panel: HWND,
     /// The frame's blend mode: "Opaque", or where passthrough comes from.
     blend_label: HWND,
+    /// Take the headset off / put it on.
+    presence: HWND,
 }
 
 thread_local! {
@@ -180,8 +189,9 @@ unsafe fn layout_frame(w: i32, h: i32) {
     let panel_w = if on { PANEL_W.min(w - 240).max(0) } else { 0 };
     let view_w = (w - panel_w).max(1);
     let _ = MoveWindow(hw.view, 0, TOOLBAR, view_w, (h - TOOLBAR).max(1), true);
-    let _ = MoveWindow(hw.combo, 8, 6, (view_w - 8 - 336 - BLEND_LABEL_W).max(120), 320, true);
-    let _ = MoveWindow(hw.blend_label, view_w - 330 - BLEND_LABEL_W, 10, BLEND_LABEL_W, 18, true);
+    let _ = MoveWindow(hw.combo, 8, 6, (view_w - 8 - 344 - PRESENCE_W - BLEND_LABEL_W).max(120), 320, true);
+    let _ = MoveWindow(hw.blend_label, view_w - 338 - PRESENCE_W - BLEND_LABEL_W, 10, BLEND_LABEL_W, 18, true);
+    let _ = MoveWindow(hw.presence, view_w - 330 - PRESENCE_W, 6, PRESENCE_W, 24, true);
     let _ = MoveWindow(hw.reproject, view_w - 322, 8, 82, 20, true);
     let _ = MoveWindow(hw.depth, view_w - 236, 8, 64, 20, true);
     let _ = MoveWindow(hw.centre, view_w - 166, 8, 70, 20, true);
@@ -265,6 +275,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // H: put the controllers down / pick them up.
             if vk == b'H' as usize && !repeat {
                 crate::inputtab::toggle_hands();
+            }
+            // P: take the headset off / put it back on.
+            if vk == b'P' as usize && !repeat {
+                with_input(|i| i.presence = true);
             }
             if msg == WM_SYSKEYDOWN && vk == VK_F4.0 as usize {
                 return DefWindowProcW(hwnd, msg, wp, lp);
@@ -376,6 +390,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_COMMAND if (wp.0 & 0xffff) == ID_PRESENCE => {
+            with_input(|i| i.presence = true);
+            focus_view();
             LRESULT(0)
         }
         WM_COMMAND if (wp.0 & 0xffff) == ID_PANEL => {
@@ -1181,6 +1200,23 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             None,
         )?;
         SendMessageW(blend_label, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        // Take the headset off: the app loses focus (XR_EXT_user_presence); P too.
+        let presence = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Take off"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0,
+            6,
+            PRESENCE_W,
+            24,
+            Some(hwnd),
+            Some(HMENU(ID_PRESENCE as _)),
+            Some(hinst.into()),
+            None,
+        )?;
+        SendMessageW(presence, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        let mut presence_shown = true;
         let view = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("xrmimic-view"),
@@ -1206,6 +1242,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     reproject: reproject_box,
                     panel: panel_box,
                     blend_label,
+                    presence,
                 })
         });
         fill_combo();
@@ -1525,6 +1562,17 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                 fill_combo();
             }
 
+            // Take off / put on: the session follows at the app's next xrPollEvent.
+            if with_input(|i| std::mem::take(&mut i.presence)) {
+                let mut s = sim.lock().unwrap();
+                s.user_present = !s.user_present;
+                xlog!("headset {} (window)", if s.user_present { "put on" } else { "taken off" });
+            }
+            let present = sim.lock().unwrap().user_present;
+            if present != presence_shown {
+                presence_shown = present;
+                let _ = SetWindowTextW(presence, if present { w!("Take off") } else { w!("Put on") });
+            }
             crate::inputtab::tick(&sim);
             // Input -> simulated user.
             let focused = GetForegroundWindow() == hwnd;

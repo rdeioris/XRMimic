@@ -9,6 +9,8 @@
 //! "Hands" (or the H key) puts the controllers down: the session reports the
 //! app's hand interaction profile and hand joints, and the rows become the
 //! pinch, the grasp, each finger's curl and whether the hand is in view.
+//! Each hand's palm pose (XR_EXT_palm_pose), the gaze and the dpads the app
+//! reads (XR_EXT_dpad_binding) show too.
 
 use crate::shared::Shared;
 use crate::xlog;
@@ -69,6 +71,10 @@ struct Controls {
     release: [HWND; 2],
     /// Each hand's haptics: what plays, or the last one and how many.
     haptic: [HWND; 2],
+    /// Each hand's palm pose (XR_EXT_palm_pose): where, and which way it faces.
+    palm: [HWND; 2],
+    /// The dpads the app reads and which of their directions are active.
+    dpad: HWND,
     note: HWND,
     /// Where the eyes look (XR_EXT_eye_gaze_interaction; POST /v1/eyes).
     gaze: HWND,
@@ -222,6 +228,8 @@ pub unsafe fn create(frame: HWND, hinst: HINSTANCE, font: HFONT, shared: Arc<Sha
         heads: [HWND::default(); 2],
         release: [HWND::default(); 2],
         haptic: [HWND::default(); 2],
+        palm: [HWND::default(); 2],
+        dpad: HWND::default(),
         note: HWND::default(),
         gaze: HWND::default(),
         rows: Vec::new(),
@@ -241,6 +249,8 @@ pub unsafe fn create(frame: HWND, hinst: HINSTANCE, font: HFONT, shared: Arc<Sha
         make(&c, w!("BUTTON"), "Release", WS_TABSTOP.0, ID_RELEASE + 1)?,
     ];
     c.haptic = [make(&c, w!("STATIC"), "", 0, 0)?, make(&c, w!("STATIC"), "", 0, 0)?];
+    c.palm = [make(&c, w!("STATIC"), "", 0, 0)?, make(&c, w!("STATIC"), "", 0, 0)?];
+    c.dpad = make(&c, w!("STATIC"), "D-pad: none bound", 0, 0)?;
     c.note = make(
         &c,
         w!("STATIC"),
@@ -285,12 +295,13 @@ pub unsafe fn toggle_hands() {
 }
 
 /// A binding's source belongs to a row: the same source, or a component of
-/// that row's stick or trackpad.
+/// that row's stick or trackpad (its axes, its dpad directions).
 fn same_input(bound: Source, row: Source) -> bool {
     use Source::*;
+    use xrmimic_core::dpad::DpadOn;
     bound == row
-        || (row == Thumbstick && matches!(bound, ThumbstickX | ThumbstickY))
-        || (row == Trackpad && matches!(bound, TrackpadX | TrackpadY))
+        || (row == Thumbstick && matches!(bound, ThumbstickX | ThumbstickY | Dpad(DpadOn::Stick | DpadOn::PadOnStick, _)))
+        || (row == Trackpad && matches!(bound, TrackpadX | TrackpadY | Dpad(DpadOn::Pad, _)))
 }
 
 /// Destroy the rows and build them for `profile` (tracked `hands` or
@@ -418,8 +429,9 @@ pub unsafe fn layout(x0: i32, w: i32, h: i32, toolbar: i32) {
             let _ = MoveWindow(c.release[hand], x, y, 70, 22, true);
             let _ = MoveWindow(c.heads[hand], x + 76, y + 4, cell_w - 76, 18, true);
             let _ = MoveWindow(c.haptic[hand], x, y + 26, cell_w, 34, true);
+            let _ = MoveWindow(c.palm[hand], x, y + 62, cell_w, 34, true);
         }
-        let mut ry = y + 64;
+        let mut ry = y + 100;
         for r in &c.rows {
             let row_h = if r.kind == Kind::Stick { PAD + 8 } else { 40 };
             let _ = MoveWindow(r.label, x0 + 10, ry + 2, name_w, 18, true);
@@ -443,8 +455,9 @@ pub unsafe fn layout(x0: i32, w: i32, h: i32, toolbar: i32) {
             }
             ry += row_h;
         }
-        let _ = MoveWindow(c.note, x0 + 10, (ry + 6).min(h - 62), (w - 20).max(50), 36, true);
-        let _ = MoveWindow(c.gaze, x0 + 10, (ry + 44).min(h - 24), (w - 20).max(50), 18, true);
+        let _ = MoveWindow(c.note, x0 + 10, (ry + 6).min(h - 84), (w - 20).max(50), 36, true);
+        let _ = MoveWindow(c.gaze, x0 + 10, (ry + 44).min(h - 46), (w - 20).max(50), 18, true);
+        let _ = MoveWindow(c.dpad, x0 + 10, (ry + 64).min(h - 24), (w - 20).max(50), 18, true);
     });
 }
 
@@ -456,6 +469,7 @@ pub unsafe fn show(on: bool) {
         let cmd = if on { SW_SHOW } else { SW_HIDE };
         let mut all =
             vec![c.title, c.hands_box, c.heads[0], c.heads[1], c.release[0], c.release[1], c.haptic[0], c.haptic[1], c.note, c.gaze];
+        all.extend([c.palm[0], c.palm[1], c.dpad]);
         for r in &c.rows {
             all.extend([r.label, r.actions]);
             for cell in r.cells.iter().flatten() {
@@ -611,11 +625,12 @@ pub unsafe fn tick(sim: &Mutex<SimState>) {
         return;
     }
     VALUES_AT.with(|v| *v.borrow_mut() = Some(Instant::now()));
-    let (controllers, placed, gaze) = {
+    let (controllers, placed, gaze, palms) = {
         let s = sim.lock().unwrap();
-        (s.controllers, s.placed.map(|p| p.is_some()), (s.gaze_yaw, s.gaze_pitch))
+        (s.controllers, s.placed.map(|p| p.is_some()), (s.gaze_yaw, s.gaze_pitch), [s.palm_pose(LEFT), s.palm_pose(RIGHT)])
     };
     let haptics = SHARED.with(|s| s.borrow().as_ref().map(|s| *s.haptics.lock().unwrap()));
+    let dpads = SHARED.with(|s| s.borrow().as_ref().map(|s| s.dpad.lock().unwrap().clone())).unwrap_or_default();
     let now = crate::time::now_ns();
     UI.with(|u| {
         let u = u.borrow();
@@ -628,7 +643,9 @@ pub unsafe fn tick(sim: &Mutex<SimState>) {
                 format!("Gaze: yaw {:+.1} deg, pitch {:+.1} deg from the head", gaze.0.to_degrees(), gaze.1.to_degrees())
             },
         );
+        set_text(c.dpad, &dpad_text(&dpads));
         for hand in [LEFT, RIGHT] {
+            set_text(c.palm[hand], &palm_text(hand, &palms[hand]));
             let name = if hand == LEFT { "Left" } else { "Right" };
             set_text(c.heads[hand], &if placed[hand] { format!("{name} (put down; R)") } else { name.to_string() });
             let h = haptics.map(|h| h[hand]).unwrap_or_default();
@@ -652,6 +669,49 @@ pub unsafe fn tick(sim: &Mutex<SimState>) {
             }
         }
     });
+}
+
+/// Which way a direction (STAGE) mostly points, in words.
+fn heading(v: xrmimic_core::math::Vec3) -> &'static str {
+    let a = [v.x.abs(), v.y.abs(), v.z.abs()];
+    if a[0] >= a[1] && a[0] >= a[2] {
+        if v.x > 0.0 { "right" } else { "left" }
+    } else if a[1] >= a[2] {
+        if v.y > 0.0 { "up" } else { "down" }
+    } else if v.z < 0.0 {
+        "ahead"
+    } else {
+        "back"
+    }
+}
+
+/// "Palm 0.15, 1.25, -0.35 m / faces right, fingers ahead" (STAGE). The palm
+/// faces along +X on the left hand, -X on the right (XR_EXT_palm_pose).
+fn palm_text(hand: usize, p: &xrmimic_core::math::Pose) -> String {
+    use xrmimic_core::math::Vec3;
+    let side = if hand == LEFT { 1.0 } else { -1.0 };
+    let faces = p.orientation.rotate(Vec3::new(side, 0.0, 0.0));
+    let fingers = p.orientation.rotate(Vec3::new(0.0, 0.0, -1.0));
+    let o = p.position;
+    format!("Palm {:.2}, {:.2}, {:.2} m
+faces {}, fingers {}", o.x, o.y, o.z, heading(faces), heading(fingers))
+}
+
+/// "D-pad: left thumbstick -, right thumbstick up" (XR_EXT_dpad_binding).
+fn dpad_text(dpads: &[(usize, &'static str, [bool; 5])]) -> String {
+    if dpads.is_empty() {
+        return "D-pad: none bound".to_string();
+    }
+    let parts: Vec<String> = dpads
+        .iter()
+        .map(|(hand, input, active)| {
+            let on: Vec<&str> =
+                xrmimic_core::dpad::NAMES.iter().zip(active).filter(|(_, a)| **a).map(|(n, _)| *n).collect();
+            let side = if *hand == LEFT { "left" } else { "right" };
+            format!("{side} {input} {}", if on.is_empty() { "-".to_string() } else { on.join("+") })
+        })
+        .collect();
+    format!("D-pad: {}", parts.join(", "))
 }
 
 /// Tests: "right trigger/value=0.7; right a/click=1; left thumbstick=0.5,-0.25",

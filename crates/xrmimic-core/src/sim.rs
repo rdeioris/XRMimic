@@ -11,6 +11,14 @@ pub const RIGHT: usize = 1;
 /// How far the simulated eyes turn from straight ahead, either way (60 degrees).
 pub const GAZE_LIMIT: f32 = std::f32::consts::FRAC_PI_3;
 
+/// XR_EXT_palm_pose: how far the palm's surface sits from the grip pose's
+/// origin (the middle of the handle), along the grip's X axis (metres).
+pub const PALM_OFFSET: f32 = 0.03;
+
+/// The grip pose turns the aim pose up by this much about X (a Touch handle
+/// in the palm); the palm pose points along the fingers, as the aim does.
+const GRIP_TILT_DEG: f32 = 40.0;
+
 /// One controller's input values (Touch layout).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -146,6 +154,15 @@ pub struct SimState {
     pub gaze_yaw: f32,
     #[cfg_attr(feature = "serde", serde(default))]
     pub gaze_pitch: f32,
+    /// The user wears the headset (XR_EXT_user_presence): taken off, the
+    /// session loses focus until it is put back on.
+    #[cfg_attr(feature = "serde", serde(default = "worn"))]
+    pub user_present: bool,
+}
+
+#[cfg(feature = "serde")]
+fn worn() -> bool {
+    true
 }
 
 impl SimState {
@@ -169,6 +186,7 @@ impl SimState {
             zoom_step: 0.25,
             gaze_yaw: 0.0,
             gaze_pitch: 0.0,
+            user_present: true,
         }
     }
 
@@ -290,8 +308,24 @@ impl SimState {
     /// Grip pose: the aim pose tilted the way a Touch handle sits in the palm.
     pub fn grip_pose(&self, hand: usize) -> Pose {
         let aim = self.aim_pose(hand);
-        let tilt = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), 40f32.to_radians());
+        let tilt = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), GRIP_TILT_DEG.to_radians());
         Pose::new((aim.orientation * tilt).normalized(), aim.position)
+    }
+
+    /// Palm pose (XR_EXT_palm_pose, OpenXR 1.1's grip_surface): at the centre
+    /// of the palm's surface, derived from the grip pose. Its +X axis is the
+    /// grip's: normal to the palm, away from the palm on the left hand and
+    /// into it on the right; its -Z axis points along the straightened index
+    /// finger (the aim direction), +Y completing the right-handed frame. The
+    /// handle sits against the palm on the side +X points to on the left hand
+    /// (the other side on the right), so the palm is [`PALM_OFFSET`] the
+    /// other way: -X on the left hand, +X on the right.
+    pub fn palm_pose(&self, hand: usize) -> Pose {
+        let grip = self.grip_pose(hand);
+        let x = if hand == LEFT { -PALM_OFFSET } else { PALM_OFFSET };
+        let untilt = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), -GRIP_TILT_DEG.to_radians());
+        let at = grip.transform_point(Vec3::new(x, 0.0, 0.0));
+        Pose::new((grip.orientation * untilt).normalized(), at)
     }
 
     /// LOCAL space: where the head started, at eye height, facing -Z.
@@ -431,6 +465,30 @@ mod tests {
         assert!((fwd(s.gaze_pose().orientation).y - (0.25f32).sin()).abs() < 1e-5, "pitch up looks up");
         s.set_gaze(Some(5.0), Some(-5.0));
         assert_eq!((s.gaze_yaw, s.gaze_pitch), (GAZE_LIMIT, -GAZE_LIMIT));
+    }
+
+    #[test]
+    fn the_palm_sits_beside_the_grip_facing_along_the_fingers() {
+        let mut s = sim();
+        s.yaw = 0.4;
+        s.pitch = -0.3;
+        for hand in [LEFT, RIGHT] {
+            let (grip, palm) = (s.grip_pose(hand), s.palm_pose(hand));
+            let rel = Pose::relative(&grip, &palm);
+            let side = if hand == LEFT { -PALM_OFFSET } else { PALM_OFFSET };
+            assert!(close(rel.position, Vec3::new(side, 0.0, 0.0)), "{hand}: {:?}", rel.position);
+            // Same +X as the grip; -Z along the aim ray.
+            let x = |q: Quat| q.rotate(Vec3::new(1.0, 0.0, 0.0));
+            let fwd = |q: Quat| q.rotate(Vec3::new(0.0, 0.0, -1.0));
+            assert!(close(x(palm.orientation), x(grip.orientation)));
+            assert!(close(fwd(palm.orientation), fwd(s.aim_pose(hand).orientation)));
+        }
+        // Pointing ahead: the left palm faces right (+X), and is left of the handle.
+        let s = sim();
+        let l = s.palm_pose(LEFT);
+        assert!(l.position.x < s.grip_pose(LEFT).position.x);
+        assert!(s.palm_pose(RIGHT).position.x > s.grip_pose(RIGHT).position.x);
+        assert!(s.user_present, "worn at first");
     }
 
     #[test]

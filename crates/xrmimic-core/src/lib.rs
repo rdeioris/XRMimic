@@ -4,6 +4,7 @@
 pub mod bindings;
 pub mod depthcheck;
 pub mod device;
+pub mod dpad;
 pub mod hands;
 pub mod haptics;
 pub mod math;

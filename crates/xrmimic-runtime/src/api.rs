@@ -182,7 +182,14 @@ pub unsafe extern "system" fn create_instance(
         let h = rt.new_handle();
         rt.instances.insert(
             h,
-            InstanceData { events: VecDeque::new(), app_name: app, engine, extensions: exts, suggested: HashMap::new() },
+            InstanceData {
+                events: VecDeque::new(),
+                app_name: app,
+                engine,
+                extensions: exts,
+                suggested: HashMap::new(),
+                dpad: HashMap::new(),
+            },
         );
         *out = xr::Instance::from_raw(h);
         xr::Result::SUCCESS
@@ -243,6 +250,7 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
         let play_area = headset::device().play_area;
         for s in mine {
             crate::input::refresh_profile(&mut rt, s, false);
+            refresh_presence(&mut rt, s);
             // The Device tab changed the play area: STAGE's bounds change.
             let sd = rt.sessions.get_mut(&s).unwrap();
             if sd.stage_bounds != play_area {
@@ -290,9 +298,46 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
                 });
                 xlog!("event: STAGE bounds changed");
             }
+            Event::UserPresence { session, present } => {
+                (buf as *mut xr::EventDataUserPresenceChangedEXT).write(xr::EventDataUserPresenceChangedEXT {
+                    ty: xr::EventDataUserPresenceChangedEXT::TYPE,
+                    next: std::ptr::null(),
+                    session: xr::Session::from_raw(session),
+                    is_user_present: present.into(),
+                });
+                xlog!("event: user {}", if present { "present" } else { "not present" });
+            }
         }
         xr::Result::SUCCESS
     })
+}
+
+/// XR_EXT_user_presence: the instance enabled it.
+fn has_user_presence(rt: &Runtime, instance: u64) -> bool {
+    rt.instances.get(&instance).is_some_and(|i| i.extensions.iter().any(|e| e == "XR_EXT_user_presence"))
+}
+
+/// The user took the headset off or put it back on: a running session hears
+/// of it (XrEventDataUserPresenceChangedEXT, if the app enabled
+/// XR_EXT_user_presence), and loses focus while the headset is off (FOCUSED
+/// to VISIBLE: the app still renders, as when a real headset's proximity
+/// sensor sees no face), regaining it when it is back on.
+fn refresh_presence(rt: &mut Runtime, h: u64) {
+    let Some(s) = rt.sessions.get(&h) else { return };
+    if !s.running || s.exit_requested || !matches!(s.state, xr::SessionState::VISIBLE | xr::SessionState::FOCUSED) {
+        return;
+    }
+    let present = s.headset.user().user_present;
+    if s.presence == Some(present) {
+        return;
+    }
+    let instance = s.instance;
+    rt.sessions.get_mut(&h).unwrap().presence = Some(present);
+    xlog!("the user {} the headset", if present { "put on" } else { "took off" });
+    if has_user_presence(rt, instance) {
+        rt.push_event(instance, Event::UserPresence { session: h, present });
+    }
+    rt.set_state(h, if present { xr::SessionState::FOCUSED } else { xr::SessionState::VISIBLE });
 }
 
 pub unsafe extern "system" fn result_to_string(
@@ -379,6 +424,13 @@ pub unsafe extern "system" fn system_properties(
             as *mut xr::SystemHandTrackingPropertiesEXT;
         if !ht.is_null() {
             (*ht).supports_hand_tracking = d.extensions.iter().any(|e| e == "XR_EXT_hand_tracking").into();
+        }
+        // XR_EXT_user_presence: the headset knows when it is worn (the window's
+        // Take off / Put on, the P key, POST /v1/presence).
+        let up = find_in_chain(p.next as *const _, xr::StructureType::SYSTEM_USER_PRESENCE_PROPERTIES_EXT)
+            as *mut xr::SystemUserPresencePropertiesEXT;
+        if !up.is_null() {
+            (*up).supports_user_presence = xr::TRUE;
         }
         // XR_EXT_eye_gaze_interaction: the eyes are tracked when the app enabled it.
         let eg = find_in_chain(p.next as *const _, xr::StructureType::SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT)
@@ -587,6 +639,10 @@ pub unsafe extern "system" fn create_session(
                 sync_time: now,
                 active_sets: Vec::new(),
                 change_times: HashMap::new(),
+                suppressed: Default::default(),
+                dpad: HashMap::new(),
+                dpad_prev: HashMap::new(),
+                presence: None,
                 stage_bounds: headset::device().play_area,
             },
         );
@@ -637,9 +693,19 @@ pub unsafe extern "system" fn begin_session(session: xr::Session, info: *const x
             return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
         }
         s.running = true;
+        // A headset nobody wears shows the app but does not give it focus.
+        let present = s.headset.user().user_present;
+        s.presence = Some(present);
+        let instance = s.instance;
         rt.set_state(h, xr::SessionState::SYNCHRONIZED);
         rt.set_state(h, xr::SessionState::VISIBLE);
-        rt.set_state(h, xr::SessionState::FOCUSED);
+        if present {
+            rt.set_state(h, xr::SessionState::FOCUSED);
+        }
+        // XR_EXT_user_presence: queued at every xrBeginSession, present or not.
+        if has_user_presence(&rt, instance) {
+            rt.push_event(instance, Event::UserPresence { session: h, present });
+        }
         xr::Result::SUCCESS
     })
 }
@@ -658,6 +724,7 @@ pub unsafe extern "system" fn end_session(session: xr::Session) -> xr::Result {
             return xr::Result::ERROR_SESSION_NOT_STOPPING;
         }
         s.running = false;
+        s.presence = None;
         let exit = s.exit_requested;
         rt.set_state(h, xr::SessionState::IDLE);
         if exit {
