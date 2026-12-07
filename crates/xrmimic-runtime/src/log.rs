@@ -31,14 +31,40 @@ static LOGGER: LazyLock<Mutex<Logger>> = LazyLock::new(|| {
     let file = OpenOptions::new().create(true).append(true).open(&path).ok();
     let mut l = Logger { file, counts: HashMap::new(), start: Instant::now() };
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-    let line = format!(
-        "---- xrmimic {}{LOADED}{} ({exe})",
-        env!("CARGO_PKG_VERSION"),
-        std::process::id()
-    );
+    let from = module_path().map(|m| format!(" from {m}")).unwrap_or_default();
+    let line = format!("---- xrmimic {}{LOADED}{} ({exe}){from}", env!("CARGO_PKG_VERSION"), std::process::id());
     l.write(&line);
     Mutex::new(l)
 });
+
+/// The file this code was loaded from: the runtime DLL in an app, the exe
+/// in xrmimic-server.
+#[cfg(windows)]
+fn module_path() -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+    let mut module = HMODULE::default();
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(module_path as *const u16),
+            &mut module,
+        )
+        .ok()?;
+        let mut buf = vec![0u16; 1024];
+        let n = GetModuleFileNameW(Some(module), &mut buf) as usize;
+        (n > 0).then(|| String::from_utf16_lossy(&buf[..n]))
+    }
+}
+
+#[cfg(not(windows))]
+fn module_path() -> Option<String> {
+    None
+}
 
 const LOADED: &str = " loaded in pid ";
 
