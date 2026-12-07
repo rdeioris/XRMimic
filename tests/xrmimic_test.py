@@ -776,6 +776,27 @@ def scenario(fn):
 
 
 @scenario
+def s_audio():
+    """XR_OCULUS_audio_device_guid: this PC's audio endpoints as the headset's."""
+    c = Checks()
+    app = App(DEFAULT_EXTENSIONS + ['XR_OCULUS_audio_device_guid'])
+    c.ok('offered (Quest 2 preset)', 'XR_OCULUS_audio_device_guid' in app.available_extensions())
+    check(app.create_instance(), 'xrCreateInstance')
+    out = ctypes.create_unicode_buffer(128)
+    r = app.f('xrGetAudioOutputDeviceGuidOculus')(app.instance, out)
+    c.eq('output device found', RESULT_NAME.get(r, r), 'SUCCESS')
+    # A Windows endpoint id: {0.0.0.00000000}.{guid} for render devices.
+    c.ok('output is a render endpoint id', out.value.startswith('{0.0.0.'), out.value)
+    mic = ctypes.create_unicode_buffer(128)
+    r = app.f('xrGetAudioInputDeviceGuidOculus')(app.instance, mic)
+    if r == 0:
+        c.ok('input is a capture endpoint id', mic.value.startswith('{0.0.1.'), mic.value)
+    else:
+        c.eq('no microphone: a runtime failure', RESULT_NAME.get(r, r), 'ERROR_RUNTIME_FAILURE')
+    return c
+
+
+@scenario
 def s_api():
     """The API without pictures: everything an app asks before and while it runs."""
     c = Checks()
@@ -1751,6 +1772,7 @@ def run_scenario(name):
 # photographs itself (then it is shown; otherwise hidden).
 TESTS = {
     'api': ('api', {'XRMIMIC_TEST_CONTROLLERS': '1'}, False),
+    'audio_device': ('audio', {}, False),
     'motion': ('motion', {'XRMIMIC_TEST_MOVE': '1', 'XRMIMIC_TEST_TURN': '0.5'}, False),
     'placed_controller': ('placed', {'XRMIMIC_TEST_HAND_PUT': '0.3,1.0,-0.5', 'XRMIMIC_TEST_MOVE': '1'}, False),
     'input_tab': ('input_tab', {'XRMIMIC_TEST_TAB': 'input',

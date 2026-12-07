@@ -30,6 +30,8 @@ pub mod server;
 
 // The graphics backend: session binding, swapchain images, frame copies.
 #[cfg(windows)]
+mod audio;
+#[cfg(windows)]
 mod d3d;
 #[cfg(windows)]
 use d3d as gfx;
@@ -128,6 +130,15 @@ mod exports {
         })
     }
 
+    #[cfg(windows)]
+    fn audio_lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
+        crate::audio::lookup(name)
+    }
+    #[cfg(not(windows))]
+    fn audio_lookup(_name: &str) -> Option<xr::pfn::VoidFunction> {
+        None
+    }
+
     fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
         use std::mem::transmute as t;
         type V = xr::pfn::VoidFunction;
@@ -135,7 +146,7 @@ mod exports {
             ($($n:literal => $f:path as $p:ty),* $(,)?) => {
                 match name {
                     $($n => Some(unsafe { t::<$p, V>($f) }),)*
-                    _ => crate::gfx::lookup(name),
+                    _ => audio_lookup(name).or_else(|| crate::gfx::lookup(name)),
                 }
             };
         }

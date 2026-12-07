@@ -20,6 +20,10 @@ pub fn extensions() -> Vec<(&'static str, u32)> {
     let mut v = gfx::EXTENSIONS.to_vec();
     let device = headset::device();
     for (name, version, _) in xrmimic_core::device::OPTIONAL_EXTENSIONS {
+        // The headset's audio devices are Windows audio endpoints.
+        if cfg!(not(windows)) && *name == "XR_OCULUS_audio_device_guid" {
+            continue;
+        }
         if device.extensions.iter().any(|e| e == name) {
             v.push((name, *version));
         }

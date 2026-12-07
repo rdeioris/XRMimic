@@ -34,6 +34,7 @@ pub const OPTIONAL_EXTENSIONS: &[(&str, u32, &str)] = &[
     ("XR_EXT_hand_tracking", 4, "hand joints (Hands in the Input tab)"),
     ("XR_EXT_hand_interaction", 1, "hand interaction profile: pinch, grasp, poke"),
     ("XR_MSFT_hand_interaction", 1, "Microsoft hand interaction profile: select, squeeze"),
+    ("XR_OCULUS_audio_device_guid", 1, "the headset's speakers and microphone: this PC's (Windows)"),
 ];
 
 /// Interaction profiles for tracked hands (the Input tab's Hands), with the
@@ -398,6 +399,8 @@ fn default_extensions(controllers: &str) -> Vec<String> {
     if controllers.contains("/oculus/") || controllers.contains("/meta/") || controllers.contains("/facebook/") {
         v.push("XR_EXT_hand_tracking".to_string());
         v.push("XR_EXT_hand_interaction".to_string());
+        // Quest Link names the headset's audio devices.
+        v.push("XR_OCULUS_audio_device_guid".to_string());
     }
     v
 }
@@ -468,9 +471,11 @@ mod tests {
                 "XR_KHR_composition_layer_depth",
                 "XR_FB_composition_layer_depth_test",
                 "XR_EXT_hand_tracking",
-                "XR_EXT_hand_interaction"
+                "XR_EXT_hand_interaction",
+                "XR_OCULUS_audio_device_guid"
             ]
         );
+        assert!(!ext("index").iter().any(|e| e.contains("audio")), "a Valve headset: SteamVR picks the audio");
         assert!(ext("quest3").contains(&"XR_META_touch_controller_plus".to_string()));
         assert!(ext("reverbg2").contains(&"XR_EXT_hp_mixed_reality_controller".to_string()));
         assert!(ext("index").iter().any(|e| e == "XR_KHR_composition_layer_cylinder"), "drawn, so on");
