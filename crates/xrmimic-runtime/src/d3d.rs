@@ -23,6 +23,8 @@ pub const EXTENSIONS: &[(&str, u32)] = &[
     // apps (Unreal) create their own instance and device.
     ("XR_KHR_vulkan_enable", 8),
     ("XR_KHR_vulkan_enable2", 2),
+    // Vulkan swapchains whose images are viewed in other formats (crate::vk).
+    ("XR_KHR_vulkan_swapchain_format_list", 4),
     ("XR_KHR_win32_convert_performance_counter_time", 1),
     // Layers whose alpha says how transparent rather than how opaque (Unreal).
     ("XR_EXT_composition_layer_inverted_alpha", 1),

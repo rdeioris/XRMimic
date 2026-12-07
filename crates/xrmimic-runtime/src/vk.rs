@@ -15,8 +15,13 @@ use std::ffi::{c_void, CStr};
 use std::sync::{Arc, Mutex};
 
 /// The extensions this backend adds (Linux; on Windows d3d.rs lists them).
-pub const EXTENSIONS: &[(&str, u32)] =
-    &[("XR_KHR_vulkan_enable", 8), ("XR_KHR_vulkan_enable2", 2), ("XR_KHR_convert_timespec_time", 1)];
+pub const EXTENSIONS: &[(&str, u32)] = &[
+    ("XR_KHR_vulkan_enable", 8),
+    ("XR_KHR_vulkan_enable2", 2),
+    // Formats a swapchain's images will be viewed as (mutable images).
+    ("XR_KHR_vulkan_swapchain_format_list", 4),
+    ("XR_KHR_convert_timespec_time", 1),
+];
 
 /// XR_KHR_vulkan_enable: what the app must enable on the instance and device
 /// it creates (Windows: sharing frames with the D3D11 window).
@@ -65,6 +70,33 @@ pub fn swapchain_formats() -> Vec<i64> {
 
 fn is_depth(f: vk::Format) -> bool {
     DEPTH_FORMATS.contains(&f)
+}
+
+/// Bytes per texel of the colour formats a format list may name (views of
+/// one size class are compatible); None for others.
+fn texel_bytes(f: vk::Format) -> Option<u32> {
+    use vk::Format as F;
+    match f {
+        F::R8G8B8A8_UNORM | F::R8G8B8A8_SRGB | F::R8G8B8A8_SNORM | F::R8G8B8A8_UINT | F::R8G8B8A8_SINT
+        | F::B8G8R8A8_UNORM | F::B8G8R8A8_SRGB | F::B8G8R8A8_SNORM | F::B8G8R8A8_UINT | F::B8G8R8A8_SINT
+        | F::A2B10G10R10_UNORM_PACK32 | F::R32_SFLOAT | F::R32_UINT | F::R32_SINT => Some(4),
+        F::R16G16B16A16_SFLOAT | F::R16G16B16A16_UNORM | F::R16G16B16A16_UINT | F::R16G16B16A16_SINT
+        | F::R32G32_SFLOAT | F::R32G32_UINT => Some(8),
+        _ => None,
+    }
+}
+
+/// XrVulkanSwapchainFormatListCreateInfoKHR on xrCreateSwapchain's chain.
+unsafe fn format_list(next: *const c_void) -> Vec<vk::Format> {
+    let l = crate::api::find_in_chain(next, xr::StructureType::VULKAN_SWAPCHAIN_FORMAT_LIST_CREATE_INFO_KHR)
+        as *const xr::VulkanSwapchainFormatListCreateInfoKHR;
+    if l.is_null() || (*l).view_format_count == 0 || (*l).view_formats.is_null() {
+        return Vec::new();
+    }
+    std::slice::from_raw_parts((*l).view_formats, (*l).view_format_count as usize)
+        .iter()
+        .map(|f| vk::Format::from_raw(*f as i32))
+        .collect()
 }
 
 /// What the runtime and the headless headset thread exchange.
@@ -678,6 +710,20 @@ impl SessionGfx {
         if u.contains(xr::SwapchainUsageFlags::MUTABLE_FORMAT) {
             flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
         }
+        // XR_KHR_vulkan_swapchain_format_list: the formats the app will view
+        // the images as. The images are made mutable, with that list.
+        let view_formats = unsafe { format_list(ci.next) };
+        if !view_formats.is_empty() {
+            let size = texel_bytes(format);
+            if view_formats.iter().any(|f| *f != format && (depth || size.is_none() || texel_bytes(*f) != size)) {
+                xlog!("xrCreateSwapchain: view formats {view_formats:?} are not all compatible with {format:?}");
+                return Err(xr::Result::ERROR_VALIDATION_FAILURE);
+            }
+            flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+        }
+        // VkImageFormatListCreateInfo is Vulkan 1.2 (or VK_KHR_image_format_list).
+        let core12 = unsafe { self.instance.get_physical_device_properties(self.physical) }.api_version >= vk::API_VERSION_1_2;
+        let mut list_info = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
         let mips = ci.mip_count.max(1);
         let layers = ci.array_size.max(1) * ci.face_count;
         if cube {
@@ -702,6 +748,7 @@ impl SessionGfx {
             .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        let info = if !view_formats.is_empty() && core12 { info.push_next(&mut list_info) } else { info };
         let d = &self.device;
         let mut images = Vec::new();
         let mut memories = Vec::new();
@@ -769,12 +816,13 @@ impl SessionGfx {
             })?;
         }
         xlog!(
-            "swapchain {}x{} array {layers} mips {mips} samples {} format {} usage {:?}",
+            "swapchain {}x{} array {layers} mips {mips} samples {} format {} usage {:?}{}",
             ci.width,
             ci.height,
             ci.sample_count,
             format.as_raw(),
-            u
+            u,
+            if view_formats.is_empty() { String::new() } else { format!(", mutable, view formats {view_formats:?}") }
         );
         Ok(SwapchainData {
             session,
