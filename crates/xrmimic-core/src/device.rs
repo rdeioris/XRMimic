@@ -36,6 +36,20 @@ pub const OPTIONAL_EXTENSIONS: &[(&str, u32, &str)] = &[
     ("XR_MSFT_hand_interaction", 1, "Microsoft hand interaction profile: select, squeeze"),
     ("XR_OCULUS_audio_device_guid", 1, "the headset's speakers and microphone: this PC's (Windows)"),
     ("XR_EXT_eye_gaze_interaction", 2, "eye gaze pose (POST /v1/eyes)"),
+    ("XR_EXT_palm_pose", 3, "palm pose on every controller (palm_ext/pose)"),
+    ("XR_EXT_user_presence", 1, "headset taken off / put on (P; POST /v1/presence)"),
+    ("XR_KHR_binding_modification", 1, "binding modifications (needed for dpad bindings)"),
+    ("XR_EXT_dpad_binding", 1, "thumbsticks and trackpads as dpads"),
+    ("XR_EXT_active_action_set_priority", 1, "action set priorities per xrSyncActions"),
+];
+
+/// Input extensions every preset offers: they work with any controllers.
+const INPUT_EXTENSIONS: &[&str] = &[
+    "XR_EXT_palm_pose",
+    "XR_EXT_user_presence",
+    "XR_KHR_binding_modification",
+    "XR_EXT_dpad_binding",
+    "XR_EXT_active_action_set_priority",
 ];
 
 /// Interaction profiles for tracked hands (the Input tab's Hands), with the
@@ -410,6 +424,7 @@ fn default_extensions(controllers: &str) -> Vec<String> {
         // Quest Link names the headset's audio devices.
         v.push("XR_OCULUS_audio_device_guid".to_string());
     }
+    v.extend(INPUT_EXTENSIONS.iter().map(|e| e.to_string()));
     v
 }
 
@@ -480,9 +495,19 @@ mod tests {
                 "XR_FB_composition_layer_depth_test",
                 "XR_EXT_hand_tracking",
                 "XR_EXT_hand_interaction",
-                "XR_OCULUS_audio_device_guid"
+                "XR_OCULUS_audio_device_guid",
+                "XR_EXT_palm_pose",
+                "XR_EXT_user_presence",
+                "XR_KHR_binding_modification",
+                "XR_EXT_dpad_binding",
+                "XR_EXT_active_action_set_priority",
             ]
         );
+        for p in DeviceProfile::presets() {
+            for e in INPUT_EXTENSIONS {
+                assert!(p.extensions.iter().any(|x| x == e), "{}: {e}", p.preset);
+            }
+        }
         assert!(!ext("index").iter().any(|e| e.contains("audio")), "a Valve headset: SteamVR picks the audio");
         assert!(ext("quest3").contains(&"XR_META_touch_controller_plus".to_string()));
         assert!(ext("reverbg2").contains(&"XR_EXT_hp_mixed_reality_controller".to_string()));

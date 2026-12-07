@@ -1,5 +1,6 @@
 //! Interaction-profile binding paths resolved to simulated controller sources.
 
+use crate::dpad::{self, DpadOn};
 use crate::sim::{ControllerInput, LEFT, RIGHT};
 
 pub const TOUCH_PROFILE: &str = "/interaction_profiles/oculus/touch_controller";
@@ -37,13 +38,18 @@ pub enum Source {
     PinchPose,
     PokePose,
     GripPose,
+    /// XR_EXT_palm_pose's palm_ext/pose, OpenXR 1.1's grip_surface/pose.
+    PalmPose,
+    /// XR_EXT_dpad_binding: one direction (crate::dpad's UP .. CENTER) of a
+    /// stick or trackpad read as a dpad.
+    Dpad(DpadOn, u8),
     AimPose,
     Haptic,
 }
 
 impl Source {
     pub fn is_pose(self) -> bool {
-        matches!(self, Source::GripPose | Source::AimPose | Source::PinchPose | Source::PokePose)
+        matches!(self, Source::GripPose | Source::AimPose | Source::PinchPose | Source::PokePose | Source::PalmPose)
     }
 }
 
@@ -113,6 +119,7 @@ pub fn resolve(profile: &str, path: &str) -> Option<(usize, Source)> {
                 ("select", None | Some("click")) => TriggerValue,
                 ("menu", None | Some("click")) => Menu,
                 ("grip", None | Some("pose")) => GripPose,
+                ("palm_ext" | "grip_surface", None | Some("pose")) => PalmPose,
                 ("aim", None | Some("pose")) => AimPose,
                 _ => return None,
             },
@@ -159,7 +166,14 @@ pub fn resolve(profile: &str, path: &str) -> Option<(usize, Source)> {
             Menu
         }
         ("system", None | Some("click") | Some("touch")) if family != Family::TouchLike => Menu,
-        ("grip" | "grip_surface", None | Some("pose")) => GripPose,
+        ("grip", None | Some("pose")) => GripPose,
+        ("palm_ext" | "grip_surface", None | Some("pose")) => PalmPose,
+        ("thumbstick", Some(d)) if has_stick && dpad::direction(d, false).is_some() => {
+            Dpad(DpadOn::Stick, dpad::direction(d, false)? as u8)
+        }
+        ("trackpad", Some(d)) if has_pad && dpad::direction(d, true).is_some() => {
+            Dpad(if has_stick { DpadOn::Pad } else { DpadOn::PadOnStick }, dpad::direction(d, true)? as u8)
+        }
         ("aim", None | Some("pose")) => AimPose,
         (n, None | Some("click")) if !lower.is_empty() && n == lower => ButtonLowerClick,
         (n, Some("touch")) if !lower.is_empty() && n == lower => ButtonLowerTouch,
@@ -239,7 +253,12 @@ pub fn read(c: &ControllerInput, s: Source) -> Value {
         HandReady => Value::Bool(!c.hand_hidden),
         HandHidden => Value::Bool(c.hand_hidden),
         FingerCurl(i) => Value::Float(c.curls[(i as usize).min(4)]),
-        GripPose | AimPose | PinchPose | PokePose | Haptic => Value::Bool(false),
+        // Without the state a sync keeps (the runtime's): the default dpad, no hysteresis.
+        Dpad(on, dir) => {
+            let s = dpad::step(&dpad::DpadParams::default(), on, c, &dpad::DpadState::default());
+            Value::Bool(s.active[(dir as usize).min(4)])
+        }
+        GripPose | AimPose | PinchPose | PokePose | PalmPose | Haptic => Value::Bool(false),
     }
 }
 
@@ -270,7 +289,7 @@ pub fn write(c: &mut ControllerInput, s: Source, v: Value) {
         TrackpadTouch => c.trackpad_touch = v.as_bool(),
         HandHidden => c.hand_hidden = v.as_bool(),
         FingerCurl(i) => c.curls[(i as usize).min(4)] = v.as_float().clamp(0.0, 1.0),
-        HandReady | GripPose | AimPose | PinchPose | PokePose | Haptic => {}
+        HandReady | GripPose | AimPose | PinchPose | PokePose | PalmPose | Dpad(..) | Haptic => {}
     }
 }
 
@@ -452,6 +471,27 @@ mod tests {
         for (p, _, _) in crate::device::CONTROLLERS {
             assert_eq!(resolve(p, "/user/hand/left/input/aim/pose"), Some((LEFT, Source::AimPose)), "{p}");
         }
+    }
+
+    #[test]
+    fn palm_and_dpad_paths_resolve() {
+        let r = |p| resolve(TOUCH_PROFILE, p);
+        assert_eq!(r("/user/hand/left/input/palm_ext/pose"), Some((LEFT, Source::PalmPose)));
+        assert_eq!(r("/user/hand/right/input/grip_surface/pose"), Some((RIGHT, Source::PalmPose)));
+        assert_eq!(r("/user/hand/right/input/thumbstick/dpad_up"), Some((RIGHT, Source::Dpad(DpadOn::Stick, 0))));
+        assert_eq!(r("/user/hand/right/input/thumbstick/dpad_center"), None, "a stick has no centre");
+        assert_eq!(r("/user/hand/right/input/trackpad/dpad_up"), None, "Touch has no trackpad");
+        let index = "/interaction_profiles/valve/index_controller";
+        assert_eq!(resolve(index, "/user/hand/left/input/trackpad/dpad_center"), Some((LEFT, Source::Dpad(DpadOn::Pad, 4))));
+        let vive = "/interaction_profiles/htc/vive_controller";
+        assert_eq!(resolve(vive, "/user/hand/left/input/trackpad/dpad_left"), Some((LEFT, Source::Dpad(DpadOn::PadOnStick, 2))));
+        assert_eq!(resolve(SIMPLE_PROFILE, "/user/hand/left/input/palm_ext/pose"), Some((LEFT, Source::PalmPose)));
+        for (p, _, _) in crate::device::CONTROLLERS {
+            assert_eq!(resolve(p, "/user/hand/right/input/palm_ext/pose"), Some((RIGHT, Source::PalmPose)), "{p}");
+        }
+        let c = ControllerInput { thumbstick: [0.0, 0.9], ..Default::default() };
+        assert!(read(&c, Source::Dpad(DpadOn::Stick, 0)).as_bool());
+        assert!(!read(&c, Source::Dpad(DpadOn::Stick, 1)).as_bool());
     }
 
     #[test]

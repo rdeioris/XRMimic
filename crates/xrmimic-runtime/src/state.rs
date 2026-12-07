@@ -3,8 +3,10 @@
 use crate::gfx::{SessionGfx, SwapchainData};
 use crate::headset::Headset;
 use openxr_sys as xr;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex, MutexGuard};
+use xrmimic_core::dpad::{DpadOn, DpadParams, DpadState};
+use xrmimic_core::haptics::Vibration;
 use xrmimic_core::math::Pose;
 use xrmimic_core::sim::ControllerInput;
 
@@ -13,7 +15,20 @@ pub enum Event {
     ProfileChanged { session: u64 },
     /// The play area changed: STAGE's bounds are new (its origin stays).
     StageChanged { session: u64, time: i64 },
+    /// XR_EXT_user_presence: the user put the headset on or took it off.
+    UserPresence { session: u64, present: bool },
 }
+
+/// XR_EXT_dpad_binding: what an app asked of one input in one action set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DpadBinding {
+    pub params: DpadParams,
+    pub on_haptic: Option<Vibration>,
+    pub off_haptic: Option<Vibration>,
+}
+
+/// A dpad being read: its action set, hand and input.
+pub type DpadKey = (u64, usize, DpadOn);
 
 pub struct InstanceData {
     pub events: VecDeque<Event>,
@@ -24,6 +39,9 @@ pub struct InstanceData {
     pub extensions: Vec<String>,
     /// Suggested bindings per interaction profile path: (action, binding path).
     pub suggested: HashMap<u64, Vec<(u64, u64)>>,
+    /// XR_EXT_dpad_binding: (profile, input path, action set) -> the app's
+    /// dpad parameters; inputs without one use the specification's defaults.
+    pub dpad: HashMap<(u64, u64, u64), DpadBinding>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +61,8 @@ pub struct ActionSetData {
     pub instance: u64,
     pub name: String,
     pub attached: bool,
+    /// XrActionSetCreateInfo::priority: the higher set takes an input both bind.
+    pub priority: u32,
 }
 
 pub struct ActionData {
@@ -77,6 +97,15 @@ pub struct SessionData {
     pub sync_time: i64,
     pub active_sets: Vec<u64>,
     pub change_times: HashMap<(u64, u64), i64>,
+    /// Bindings (action, binding path) a higher-priority active action set
+    /// took from this sync on: as if they did not exist.
+    pub suppressed: HashSet<(u64, u64)>,
+    /// XR_EXT_dpad_binding: each dpad read now and at the sync before.
+    pub dpad: HashMap<DpadKey, DpadState>,
+    pub dpad_prev: HashMap<DpadKey, DpadState>,
+    /// XR_EXT_user_presence: whether the user wore the headset when last
+    /// looked at (None while the session is not running).
+    pub presence: Option<bool>,
     /// The play area the app was last told about (STAGE's bounds).
     pub stage_bounds: [f32; 2],
 }
@@ -202,7 +231,8 @@ impl Runtime {
             inst.events.retain(|e| match e {
                 Event::SessionState { session: s, .. }
                 | Event::ProfileChanged { session: s }
-                | Event::StageChanged { session: s, .. } => *s != session,
+                | Event::StageChanged { session: s, .. }
+                | Event::UserPresence { session: s, .. } => *s != session,
             });
         }
         crate::control::unregister(session);

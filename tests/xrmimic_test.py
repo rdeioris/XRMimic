@@ -117,6 +117,11 @@ T_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT = 1000030000
 T_EYE_GAZE_SAMPLE_TIME_EXT = 1000030001
 T_COMPOSITION_LAYER_EQUIRECT2_KHR = 1000091000
 T_COMPOSITION_LAYER_DEPTH_TEST_FB = 1000212000
+T_INTERACTION_PROFILE_DPAD_BINDING_EXT = 1000078000
+T_BINDING_MODIFICATIONS_KHR = 1000120000
+T_ACTIVE_ACTION_SET_PRIORITIES_EXT = 1000373000
+T_EVENT_USER_PRESENCE_CHANGED_EXT = 1000470000
+T_SYSTEM_USER_PRESENCE_PROPERTIES_EXT = 1000470001
 
 SPACE_VIEW, SPACE_LOCAL, SPACE_STAGE, SPACE_LOCAL_FLOOR = 1, 2, 3, 1000426000
 SPACE_UNBOUNDED_MSFT = 1000038000
@@ -317,6 +322,24 @@ HandJointLocations = xr_struct('HandJointLocations', T_HAND_JOINT_LOCATIONS_EXT,
 SystemEyeGazeInteractionProperties = xr_struct('SystemEyeGazeInteractionProperties', T_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT, [
     ('supportsEyeGazeInteraction', c_uint32)])
 EyeGazeSampleTime = xr_struct('EyeGazeSampleTime', T_EYE_GAZE_SAMPLE_TIME_EXT, [('time', c_int64)])
+SystemUserPresenceProperties = xr_struct('SystemUserPresenceProperties', T_SYSTEM_USER_PRESENCE_PROPERTIES_EXT, [
+    ('supportsUserPresence', c_uint32)])
+EventUserPresenceChanged = xr_struct('EventUserPresenceChanged', T_EVENT_USER_PRESENCE_CHANGED_EXT, [
+    ('session', c_uint64), ('isUserPresent', c_uint32)])
+BindingModifications = xr_struct('BindingModifications', T_BINDING_MODIFICATIONS_KHR, [
+    ('bindingModificationCount', c_uint32), ('bindingModifications', POINTER(c_void_p))])
+DpadBinding = xr_struct('DpadBinding', T_INTERACTION_PROFILE_DPAD_BINDING_EXT, [
+    ('binding', c_uint64), ('actionSet', c_uint64), ('forceThreshold', c_float), ('forceThresholdReleased', c_float),
+    ('centerRegion', c_float), ('wedgeAngle', c_float), ('isSticky', c_uint32), ('onHaptic', c_void_p),
+    ('offHaptic', c_void_p)])
+
+
+class ActiveActionSetPriority(Structure):
+    _fields_ = [('actionSet', c_uint64), ('priorityOverride', c_uint32)]
+
+
+ActiveActionSetPriorities = xr_struct('ActiveActionSetPriorities', T_ACTIVE_ACTION_SET_PRIORITIES_EXT, [
+    ('actionSetPriorityCount', c_uint32), ('actionSetPriorities', POINTER(ActiveActionSetPriority))])
 
 
 class NegotiateLoaderInfo(Structure):
@@ -560,6 +583,9 @@ class App:
                 self.events.append(('space_change', e.referenceSpaceType, e.poseValid))
             elif buf.type == T_EVENT_INTERACTION_PROFILE_CHANGED:
                 self.events.append(('profile_changed',))
+            elif buf.type == T_EVENT_USER_PRESENCE_CHANGED_EXT:
+                e = EventUserPresenceChanged.from_buffer(buf)
+                self.events.append(('presence', e.isUserPresent, e.session == self.session.value))
             else:
                 self.events.append(('event', buf.type))
 
@@ -1856,6 +1882,318 @@ def s_stepped():
     app.stop()
     return c
 
+# ---------------------------------------------------------------- input extensions
+
+
+class InputApp:
+    """Action sets, actions and suggestions of one app, built step by step."""
+
+    def __init__(self, app):
+        self.app = app
+        self.hands = (c_uint64 * 2)(app.path('/user/hand/left'), app.path('/user/hand/right'))
+
+    def set(self, name, priority=0):
+        h = c_uint64()
+        check(self.app.f('xrCreateActionSet')(self.app.instance, byref(ActionSetCreateInfo(
+            actionSetName=name.encode(), localizedActionSetName=name.encode(), priority=priority)), byref(h)), f'set {name}')
+        return h
+
+    def action(self, aset, name, kind, hands=False):
+        a = ActionCreateInfo(actionName=name.encode(), actionType=kind, localizedActionName=name.encode())
+        if hands:
+            a.countSubactionPaths, a.subactionPaths = 2, self.hands
+        h = c_uint64()
+        check(self.app.f('xrCreateAction')(aset, byref(a), byref(h)), f'action {name}')
+        return h
+
+    def suggest(self, pairs, profile='/interaction_profiles/oculus/touch_controller', next=None):
+        b = (ActionSuggestedBinding * len(pairs))(*[ActionSuggestedBinding(a.value, self.app.path(p)) for a, p in pairs])
+        info = InteractionProfileSuggestedBinding(interactionProfile=self.app.path(profile),
+                                                  countSuggestedBindings=len(pairs), suggestedBindings=b)
+        if next is not None:
+            info.next = ctypes.addressof(next)
+        return RESULT_NAME.get(self.app.f('xrSuggestInteractionProfileBindings')(self.app.instance, byref(info)))
+
+    def attach(self, *sets):
+        arr = (c_uint64 * len(sets))(*[s.value for s in sets])
+        check(self.app.f('xrAttachSessionActionSets')(self.app.session, byref(SessionActionSetsAttachInfo(
+            countActionSets=len(sets), actionSets=arr))))
+
+    def sync(self, *sets, priorities=None):
+        active = (ActiveActionSet * len(sets))(*[ActiveActionSet(s.value, 0) for s in sets])
+        info = ActionsSyncInfo(countActiveActionSets=len(sets), activeActionSets=active)
+        if priorities is not None:
+            arr = (ActiveActionSetPriority * len(priorities))(*[ActiveActionSetPriority(s.value, p) for s, p in priorities])
+            pr = ActiveActionSetPriorities(actionSetPriorityCount=len(priorities), actionSetPriorities=arr)
+            info.next = ctypes.addressof(pr)
+        return RESULT_NAME.get(self.app.f('xrSyncActions')(self.app.session, byref(info)))
+
+    def state(self, action, kind, hand=None):
+        """(isActive, value) of a boolean or float action."""
+        s = ActionStateBoolean() if kind == BOOLEAN_INPUT else ActionStateFloat()
+        name = 'xrGetActionStateBoolean' if kind == BOOLEAN_INPUT else 'xrGetActionStateFloat'
+        info = ActionStateGetInfo(action=action.value, subactionPath=0 if hand is None else self.hands[hand])
+        check(self.app.f(name)(self.app.session, byref(info), byref(s)), name)
+        v = bool(s.currentState) if kind == BOOLEAN_INPUT else round(s.currentState, 4)
+        return bool(s.isActive), v
+
+    def space(self, action, hand):
+        h = c_uint64()
+        check(self.app.f('xrCreateActionSpace')(self.app.session, byref(ActionSpaceCreateInfo(
+            action=action.value, subactionPath=self.hands[hand], poseInActionSpace=pose())), byref(h)))
+        return h
+
+
+def blank_frames(app, n, each=None):
+    """n frames of a plain red/green projection, calling each() first in every one."""
+    eyes = app._eyes if hasattr(app, '_eyes') else eye_swapchains(app)
+    app._eyes = eyes
+
+    def render(i, views, fs):
+        if each:
+            each()
+        paint_eyes(app, eyes, [RED, GREEN])
+        return [app.projection(eyes, views)]
+    app.run(render, frames=n)
+
+
+@scenario
+def s_palm_pose():
+    """XR_EXT_palm_pose: palm_ext/pose and grip_surface/pose beside the grip, turned
+    to point along the fingers; /v1/state reports it."""
+    c = Checks()
+    ext = 'XR_EXT_palm_pose'
+    app = App(DEFAULT_EXTENSIONS + [ext])
+    c.eq('offered at spec version 3', app.available_extensions().get(ext), 3)
+    # Without the extension the path is not there.
+    check(app.create_instance([e for e in DEFAULT_EXTENSIONS if e in app.available_extensions()]))
+    io = InputApp(app)
+    s0 = io.set('plain')
+    a0 = io.action(s0, 'palm', POSE_INPUT)
+    c.eq('palm_ext refused without the extension', io.suggest([(a0, '/user/hand/left/input/palm_ext/pose')]),
+         'ERROR_PATH_UNSUPPORTED')
+    check(app.f('xrDestroyInstance')(app.instance))
+    app.start()
+    ctl = Control()
+    io = InputApp(app)
+    aset = io.set('poses')
+    grip = io.action(aset, 'grip', POSE_INPUT, hands=True)
+    palm = io.action(aset, 'palm', POSE_INPUT, hands=True)
+    surface = io.action(aset, 'surface', POSE_INPUT, hands=True)
+    pairs = []
+    for side in ('left', 'right'):
+        pairs += [(grip, f'/user/hand/{side}/input/grip/pose'), (palm, f'/user/hand/{side}/input/palm_ext/pose'),
+                  (surface, f'/user/hand/{side}/input/grip_surface/pose')]
+    c.eq('palm_ext and grip_surface bindings accepted', io.suggest(pairs), 'SUCCESS')
+    io.attach(aset)
+    spaces = {(n, h): io.space(a, h) for n, a in (('grip', grip), ('palm', palm), ('surface', surface)) for h in (0, 1)}
+    blank_frames(app, 10, lambda: io.sync(aset))
+    ps = ActionStatePose()
+    check(app.f('xrGetActionStatePose')(app.session, byref(ActionStateGetInfo(action=palm.value, subactionPath=io.hands[1])), byref(ps)))
+    c.eq('palm action active', ps.isActive, 1)
+    # Relative to the grip: 3 cm along X towards the palm (-X on the left hand,
+    # +X on the right), turned 40 degrees down about X (fingers along the aim ray).
+    half = math.radians(-40) / 2
+    for hand, side in ((0, -0.03), (1, 0.03)):
+        name = ('left', 'right')[hand]
+        loc = app.locate(spaces[('palm', hand)], spaces[('grip', hand)])
+        p, q = loc.pose.position, loc.pose.orientation
+        c.ok(f'{name} palm located, tracked', loc.locationFlags & 0xF == 0xF, loc.locationFlags)
+        c.ok(f'{name} palm {side:+.2f} m along the grip X', abs(p.x - side) < 1e-4 and abs(p.y) < 1e-4 and abs(p.z) < 1e-4,
+             (round(p.x, 4), round(p.y, 4), round(p.z, 4)))
+        sign = 1 if q.w >= 0 else -1
+        c.ok(f'{name} palm turned -40 deg about the grip X', abs(sign * q.x - math.sin(half)) < 1e-4 and abs(q.y) < 1e-4
+             and abs(q.z) < 1e-4 and abs(sign * q.w - math.cos(half)) < 1e-4, (q.x, q.y, q.z, q.w))
+        s = app.locate(spaces[('surface', hand)], spaces[('palm', hand)])
+        c.ok(f'{name} grip_surface is the palm', math.hypot(s.pose.position.x, s.pose.position.y, s.pose.position.z) < 1e-5
+             and abs(abs(s.pose.orientation.w) - 1) < 1e-5, s.pose.position.x)
+    # The palm's -Z points where the aim does: the same as the grip turned back.
+    _, state = ctl.get('/v1/state')
+    right = state['session']['user']['controllers'][1]
+    staged = app.locate(spaces[('palm', 1)], app.stage).pose.position
+    c.ok('state: controllers[].palm', 'palm' in right and math.dist(right['palm']['position'], (staged.x, staged.y, staged.z)) < 1e-3,
+         right.get('palm'))
+    app.stop()
+    return c
+
+
+@scenario
+def s_user_presence():
+    """XR_EXT_user_presence: the event at xrBeginSession, then taking the headset off
+    (POST /v1/presence) moves FOCUSED to VISIBLE and putting it on back."""
+    c = Checks()
+    ext = 'XR_EXT_user_presence'
+    app = App(DEFAULT_EXTENSIONS + [ext])
+    c.eq('offered', app.available_extensions().get(ext), 1)
+    app.start()
+    up = SystemUserPresenceProperties()
+    sp = SystemProperties(next=ctypes.addressof(up))
+    check(app.f('xrGetSystemProperties')(app.instance, app.system_id, byref(sp)))
+    c.eq('supportsUserPresence', up.supportsUserPresence, 1)
+    ctl = Control()
+    io = InputApp(app)
+    aset = io.set('game')
+    fire = io.action(aset, 'fire', FLOAT_INPUT)
+    io.suggest([(fire, '/user/hand/right/input/trigger/value')])
+    io.attach(aset)
+    results = []
+    blank_frames(app, 5, lambda: results.append(io.sync(aset)))
+    presence = [e for e in app.events if e[0] == 'presence']
+    c.eq('event at xrBeginSession: present, this session', presence[:1], [('presence', 1, True)])
+    c.eq('focused', STATE_NAMES[app.state], 'FOCUSED')
+    st, r = ctl.post('/v1/presence', {'present': False})
+    c.ok('POST /v1/presence off', st == 200 and r.get('present') is False, (st, r))
+    before = len(app.events)
+    blank_frames(app, 5, lambda: results.append(io.sync(aset)))
+    new = app.events[before:]
+    c.ok('taken off: not present, then VISIBLE', ('presence', 0, True) in new and ('state', 'VISIBLE') in new, new)
+    c.eq('state now VISIBLE', STATE_NAMES[app.state], 'VISIBLE')
+    c.eq('xrSyncActions: not focused', results[-1], 'SESSION_NOT_FOCUSED')
+    _, state = ctl.get('/v1/state')
+    c.ok('state: presence false, session VISIBLE', state['session']['presence'] is False and state['session']['state'] == 'VISIBLE'
+         and state['session']['user']['present'] is False, (state['session']['presence'], state['session']['state']))
+    blank_frames(app, 3)
+    c.eq('no repeat while it stays off', [e for e in app.events[before:] if e[0] == 'presence'], [('presence', 0, True)])
+    before = len(app.events)
+    ctl.post('/v1/presence', {'present': True})
+    blank_frames(app, 5, lambda: results.append(io.sync(aset)))
+    new = app.events[before:]
+    c.ok('put on: present, then FOCUSED', ('presence', 1, True) in new and ('state', 'FOCUSED') in new, new)
+    c.eq('xrSyncActions focused again', results[-1], 'SUCCESS')
+    c.eq('bad body refused', ctl.post('/v1/presence', {'present': 'yes'})[0], 400)
+    app.stop()
+    return c
+
+
+@scenario
+def s_dpad():
+    """XR_EXT_dpad_binding over XR_KHR_binding_modification: validation, a thumbstick
+    pushed up past the threshold, held over the release threshold, let go under it;
+    a sticky dpad; the on-haptic."""
+    c = Checks()
+    exts = ['XR_KHR_binding_modification', 'XR_EXT_dpad_binding']
+    app = App(DEFAULT_EXTENSIONS + exts)
+    offered = app.available_extensions()
+    c.ok('both offered', all(offered.get(e) == 1 for e in exts), [offered.get(e) for e in exts])
+    app.start()
+    ctl = Control()
+    io = InputApp(app)
+    aset = io.set('menu')
+    names = ('up', 'down', 'left', 'right')
+    acts = {n: io.action(aset, n, BOOLEAN_INPUT) for n in names}
+    lup, lright = io.action(aset, 'lup', BOOLEAN_INPUT), io.action(aset, 'lright', BOOLEAN_INPUT)
+    pairs = [(acts[n], f'/user/hand/right/input/thumbstick/dpad_{n}') for n in names]
+    pairs += [(lup, '/user/hand/left/input/thumbstick/dpad_up'), (lright, '/user/hand/left/input/thumbstick/dpad_right')]
+    buzz = HapticVibration(duration=20_000_000, frequency=0.0, amplitude=0.3)
+    keep = []
+
+    def mods(*dpads):
+        arr = (c_void_p * len(dpads))(*[ctypes.addressof(d) for d in dpads])
+        m = BindingModifications(bindingModificationCount=len(dpads), bindingModifications=arr)
+        keep.append((arr, m, dpads))
+        return m
+
+    def dpad(path, **kw):
+        d = DpadBinding(binding=app.path(path), actionSet=aset.value, forceThreshold=0.5, forceThresholdReleased=0.4,
+                        centerRegion=0.5, wedgeAngle=math.pi / 2, isSticky=0)
+        for k, v in kw.items():
+            setattr(d, k, v)
+        return d
+    right_stick = '/user/hand/right/input/thumbstick'
+    c.eq('forceThreshold over 1 refused', io.suggest(pairs, next=mods(dpad(right_stick, forceThreshold=1.5))), 'ERROR_VALIDATION_FAILURE')
+    c.eq('forceThreshold under the release refused', io.suggest(pairs, next=mods(dpad(right_stick, forceThreshold=0.3))),
+         'ERROR_VALIDATION_FAILURE')
+    c.eq('centerRegion 1 refused', io.suggest(pairs, next=mods(dpad(right_stick, centerRegion=1.0))), 'ERROR_VALIDATION_FAILURE')
+    c.eq('wedgeAngle pi refused', io.suggest(pairs, next=mods(dpad(right_stick, wedgeAngle=math.pi))), 'ERROR_VALIDATION_FAILURE')
+    c.eq('two for one input and set refused', io.suggest(pairs, next=mods(dpad(right_stick), dpad(right_stick))),
+         'ERROR_VALIDATION_FAILURE')
+    c.eq('a trigger is not a dpad', io.suggest(pairs, next=mods(dpad('/user/hand/right/input/trigger'))), 'ERROR_PATH_UNSUPPORTED')
+    nul = BindingModifications(bindingModificationCount=1, bindingModifications=None)
+    c.eq('a count without an array refused', io.suggest(pairs, next=nul), 'ERROR_VALIDATION_FAILURE')
+    good = mods(dpad(right_stick, forceThreshold=0.8, forceThresholdReleased=0.5, centerRegion=0.2,
+                     onHaptic=ctypes.addressof(buzz)),
+                dpad('/user/hand/left/input/thumbstick', isSticky=1))
+    c.eq('dpads suggested', io.suggest(pairs, next=good), 'SUCCESS')
+    io.attach(aset)
+
+    def stick(hand, x, y, frames=4):
+        ctl.post(f'/v1/controller/{hand}', {'input': {'thumbstick': [x, y]}})
+        blank_frames(app, frames, lambda: io.sync(aset))
+
+    def on(*which):
+        return {n: io.state(acts[n], BOOLEAN_INPUT)[1] for n in which}
+    stick('right', 0.0, 0.7)
+    c.eq('0.7 up: under the 0.8 threshold', on('up', 'down'), {'up': False, 'down': False})
+    stick('right', 0.0, 0.9)
+    c.eq('0.9 up: dpad_up', on('up', 'down', 'left', 'right'), {'up': True, 'down': False, 'left': False, 'right': False})
+    _, state = ctl.get('/v1/state')
+    hr = state['session']['haptics'][1]
+    c.ok('onHaptic played on the right hand', hr['count'] >= 1 and abs((hr['last'] or {}).get('amplitude', 0) - 0.3) < 1e-3, hr)
+    stick('right', 0.0, 0.6)
+    c.eq('0.6: held over the 0.5 release threshold', on('up'), {'up': True})
+    stick('right', 0.0, 0.45)
+    c.eq('0.45: released under it', on('up'), {'up': False})
+    stick('right', -0.9, 0.0)
+    c.eq('left: dpad_left only', on('up', 'left', 'right'), {'up': False, 'left': True, 'right': False})
+    stick('right', 0.0, 0.0)
+    # The sticky dpad on the left stick (default thresholds).
+    stick('left', 0.0, 0.9)
+    c.eq('sticky: up', (io.state(lup, BOOLEAN_INPUT)[1], io.state(lright, BOOLEAN_INPUT)[1]), (True, False))
+    stick('left', 0.9, 0.0)
+    c.eq('sticky: swept right, still up', (io.state(lup, BOOLEAN_INPUT)[1], io.state(lright, BOOLEAN_INPUT)[1]), (True, False))
+    stick('left', 0.0, 0.1)
+    c.eq('sticky: back in the centre, released', (io.state(lup, BOOLEAN_INPUT)[1], io.state(lright, BOOLEAN_INPUT)[1]), (False, False))
+    stick('left', 0.9, 0.0)
+    c.eq('sticky: then right', (io.state(lup, BOOLEAN_INPUT)[1], io.state(lright, BOOLEAN_INPUT)[1]), (False, True))
+    changed = ActionStateBoolean()
+    check(app.f('xrGetActionStateBoolean')(app.session, byref(ActionStateGetInfo(action=lright.value)), byref(changed)))
+    c.eq('changed since the sync it turned on: not after more syncs', changed.changedSinceLastSync, 0)
+    app.stop()
+    return c
+
+
+@scenario
+def s_action_set_priority():
+    """XR_EXT_active_action_set_priority: two active sets bind the right trigger; the
+    higher one takes it (the other reads inactive), a sync's override flips that,
+    equal priorities share it."""
+    c = Checks()
+    ext = 'XR_EXT_active_action_set_priority'
+    app = App(DEFAULT_EXTENSIONS + [ext])
+    c.eq('offered', app.available_extensions().get(ext), 1)
+    app.start()
+    ctl = Control()
+    io = InputApp(app)
+    game, menu = io.set('game', priority=0), io.set('menu', priority=1)
+    fire = io.action(game, 'fire', FLOAT_INPUT)
+    jump = io.action(game, 'jump', BOOLEAN_INPUT)
+    select = io.action(menu, 'select', FLOAT_INPUT)
+    io.suggest([(fire, '/user/hand/right/input/trigger/value'), (jump, '/user/hand/right/input/a/click'),
+                (select, '/user/hand/right/input/trigger/value')])
+    io.attach(game, menu)
+    ctl.post('/v1/controller/right', {'input': {'trigger': 0.8, 'button_lower': True}})
+    blank_frames(app, 5, lambda: io.sync(game, menu))
+    c.eq('menu (priority 1) has the trigger', io.state(select, FLOAT_INPUT), (True, 0.8))
+    c.eq('game (priority 0) fire: inactive, 0', io.state(fire, FLOAT_INPUT), (False, 0.0))
+    c.eq('game jump (its own button) unaffected', io.state(jump, BOOLEAN_INPUT), (True, True))
+    acts = Actions.__new__(Actions)
+    acts.app = app
+    c.eq('the suppressed binding is not a bound source', acts.bound_sources(fire), [])
+    r = io.sync(game, menu, priorities=[(game, 5)])
+    c.eq('sync with an override', r, 'SUCCESS')
+    c.eq('override: game takes the trigger', io.state(fire, FLOAT_INPUT), (True, 0.8))
+    c.eq('override: menu select inactive', io.state(select, FLOAT_INPUT), (False, 0.0))
+    io.sync(game, menu, priorities=[(game, 1)])
+    c.eq('equal priorities: both read it', (io.state(fire, FLOAT_INPUT), io.state(select, FLOAT_INPUT)), ((True, 0.8), (True, 0.8)))
+    io.sync(game, menu)
+    c.eq('next sync without overrides: back to the created priorities', io.state(fire, FLOAT_INPUT), (False, 0.0))
+    io.sync(game, priorities=[(menu, 9)])
+    c.eq('an inactive set\'s override is ignored', io.state(fire, FLOAT_INPUT), (True, 0.8))
+    c.eq('the same set twice refused', io.sync(game, menu, priorities=[(game, 1), (game, 2)]), 'ERROR_VALIDATION_FAILURE')
+    app.stop()
+    return c
+
+
 # ---------------------------------------------------------------- running scenarios
 
 def run_scenario(name):
@@ -1897,6 +2235,10 @@ TESTS = {
     'eye_gaze': ('eye_gaze', {'XRMIMIC_DEVICE': 'questpro', 'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'control_token': ('control_token', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CONTROL_TOKEN': 's3cret'}, False),
     'stepped_clock': ('stepped', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CLOCK': 'step', 'XRMIMIC_TEST_MOVE': '1'}, False),
+    'palm_pose': ('palm_pose', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
+    'user_presence': ('user_presence', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
+    'dpad': ('dpad', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
+    'action_set_priority': ('action_set_priority', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
 }
 
 

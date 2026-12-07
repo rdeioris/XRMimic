@@ -93,6 +93,9 @@ pub trait Headset: Send {
     fn frame_submitted(&self, _frame: u64, _shown: u64) {}
     /// The session's state changed (for the control API).
     fn report_state(&self, _state: &str, _running: bool) {}
+    /// XR_EXT_dpad_binding: the dpads the app read at its last sync (hand,
+    /// input, up/down/left/right/center active), for the Input tab.
+    fn report_dpad(&self, _dpad: Vec<(usize, &'static str, [bool; 5])>) {}
     /// Stop the headset; returns the rest of the work (joining its threads)
     /// to do outside the runtime lock. Later calls return None.
     fn shutdown(&mut self) -> Option<Box<dyn FnOnce() + Send>>;
@@ -167,6 +170,8 @@ pub trait HeadsetControl: Send + Sync {
     fn set_head(&self, position: Option<[f32; 3]>, yaw: Option<f32>, pitch: Option<f32>);
     /// Where the eyes look, relative to the head (radians; None: leave).
     fn set_gaze(&self, yaw: Option<f32>, pitch: Option<f32>);
+    /// Put the headset on or take it off (XR_EXT_user_presence).
+    fn set_present(&self, on: bool);
     /// What the control API holds on a hand.
     fn held_by_control(&self, hand: usize) -> ControllerInput;
     /// Replace what the control API holds on a hand.
@@ -312,6 +317,13 @@ impl Headset for LocalHeadset {
         self.control.clone()
     }
 
+    fn report_dpad(&self, dpad: Vec<(usize, &'static str, [bool; 5])>) {
+        let mut d = self.shared.dpad.lock().unwrap();
+        if *d != dpad {
+            *d = dpad;
+        }
+    }
+
     fn shutdown(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
         let window = self.window.take()?;
         let user = self.user_thread.take();
@@ -372,6 +384,10 @@ impl HeadsetControl for LocalControl {
 
     fn set_gaze(&self, yaw: Option<f32>, pitch: Option<f32>) {
         self.sim.lock().unwrap().set_gaze(yaw, pitch);
+    }
+
+    fn set_present(&self, on: bool) {
+        self.sim.lock().unwrap().user_present = on;
     }
 
     fn held_by_control(&self, hand: usize) -> ControllerInput {

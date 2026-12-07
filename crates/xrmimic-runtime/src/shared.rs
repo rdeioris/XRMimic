@@ -119,6 +119,10 @@ pub struct Shared {
     pub haptics: Mutex<[xrmimic_core::haptics::HapticState; 2]>,
     /// The app has attached its action sets.
     pub attached: AtomicBool,
+    /// XR_EXT_dpad_binding: the dpads the app reads at its last sync, for the
+    /// Input tab: (hand, "thumbstick" or "trackpad", up/down/left/right/center).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub dpad: Mutex<Vec<(usize, &'static str, [bool; 5])>>,
     /// Inputs the control API holds on each hand (crate::control).
     pub control_input: Mutex<[xrmimic_core::sim::ControllerInput; 2]>,
     /// The frame-stepped clock steps the simulated user per frame; its

@@ -73,6 +73,7 @@ profile would be handed to the running one, which keeps its old runtime.
 | Ctrl + wheel | move it nearer / further along the gaze |
 | Ctrl + right drag | turn it: left / right about the vertical, tilt up / down |
 | R | that controller follows the head again |
+| P | take the headset off / put it back on (as the toolbar's **Take off** / **Put on**) |
 | Gamepad | sticks = the two thumbsticks, triggers, bumpers = grips, A/B/X/Y, Start = menu, d-pad walks and turns |
 | Close the window | ends the WebXR session |
 
@@ -176,8 +177,9 @@ outlines), 2.5% without (the near objects and the table's edges shift).
 
 ### The window
 
-The headset view is always on the left, with the runtime list and the
-**Reproject**, **Depth** and **Centre** checkboxes above it. On the right a panel holds three
+The headset view is always on the left, with the runtime list, the **Take
+off** / **Put on** button (see User presence) and the **Reproject**, **Depth**
+and **Centre** checkboxes above it. On the right a panel holds three
 tabs, **Logs**, **Device** and **Input** (Input first); untick **Panel** to give
 the view the whole window. A click in the panel hands the keys back to the
 view, so WASD keeps working.
@@ -251,6 +253,10 @@ row shows the app's actions bound to that input (under its name) and what the
 app reads now (beside each control).
 What the tab holds stays until changed and combines with the keyboard and
 gamepad (the larger value or any press wins); a press counts as a touch.
+Under each hand's haptics the tab shows its palm pose (`XR_EXT_palm_pose`:
+"Palm 0.21, 1.25, -0.35 m / faces right, fingers ahead", in STAGE), and below
+the rows where the eyes look and the dpads the app reads with which of their
+directions are on ("D-pad: right thumbstick up").
 
 `cargo run --release -p xrmimic-runtime --example scene` has controllers to try it
 on: each is drawn at its grip, red as its trigger is pulled, bigger as it is
@@ -313,6 +319,66 @@ for. The simulated eyes look straight ahead until the control API turns them
 direction, yaw positive to the left, each within 60 degrees); the Input tab
 shows where they look.
 
+### Palm pose
+
+`XR_EXT_palm_pose` (spec version 3) adds `/input/palm_ext/pose` to every
+controller profile (refused unless the app enabled the extension), and
+`/input/grip_surface/pose`, OpenXR 1.1's name for the same pose, is accepted
+too. The palm pose is derived from the grip pose: its +X axis is the grip's
+(normal to the palm: away from the palm on the left hand, into it on the
+right), its -Z axis points along the straightened index finger (the aim ray,
+so it is the grip turned 40 degrees back down about X), and it sits 3 cm from
+the grip's origin along X, where the palm meets the handle (-X on the left
+hand, +X on the right). `GET /v1/state` gives each controller's `palm` beside
+`aim` and `grip`.
+
+### User presence
+
+`XR_EXT_user_presence`: `XrSystemUserPresencePropertiesEXT` says presence is
+supported, and the app gets `XrEventDataUserPresenceChangedEXT` at every
+`xrBeginSession` (the presence then, as the specification asks) and whenever
+the user takes the headset off or puts it back on: the toolbar's **Take off**
+/ **Put on** button, the **P** key, or `POST /v1/presence {"present": false}`.
+Taken off, a running session goes from FOCUSED to VISIBLE (it still renders,
+its actions read inactive and `xrSyncActions` says `XR_SESSION_NOT_FOCUSED`),
+as a headset whose proximity sensor sees no face does; put back on, it is
+FOCUSED again. A session begun while the headset is off stops at VISIBLE. The
+session state follows presence whether or not the app enabled the extension;
+only the event needs it.
+
+### Dpad bindings, binding modifications and action set priorities
+
+`XR_KHR_binding_modification` reads an `XrBindingModificationsKHR` chained to
+`xrSuggestInteractionProfileBindings` (a count without an array, or a NULL
+entry, is `XR_ERROR_VALIDATION_FAILURE`). `XR_EXT_dpad_binding` adds
+`/input/thumbstick/dpad_up|down|left|right` and, on trackpads (Index, Vive,
+WMR), `/input/trackpad/dpad_up|down|left|right|center` (a thumbstick has no
+`dpad_center` in the specification): boolean inputs read from the stick or
+pad. An `XrInteractionProfileDpadBindingEXT` in the modifications sets one
+input's parameters for one action set; inputs without one use the
+specification's defaults (forceThreshold 0.5, released 0.4, centerRegion 0.5,
+wedgeAngle pi/2, not sticky). Out-of-range values, a threshold under the
+release threshold, or two for the same input and action set are
+`XR_ERROR_VALIDATION_FAILURE`; an input that is not a stick or trackpad of the
+profile is `XR_ERROR_PATH_UNSUPPORTED`. A stick's deflection works as its
+force: a direction turns on at forceThreshold or more and off under
+forceThresholdReleased, and never within centerRegion. A trackpad is pressed
+by its click, and its centre region is `dpad_center`. Directions are wedges of
+wedgeAngle around up, down, left and right (wider than a quarter turn they
+overlap, narrower they leave gaps); `isSticky` keeps the first region until
+the input lets go; `onHaptic` / `offHaptic` play on that hand when a bound
+direction turns on or off. The Input tab shows which directions are on.
+
+Action sets have priorities (`XrActionSetCreateInfo::priority`): when two
+active sets bind the same input source (the same identifier, whatever the
+component), the higher one takes it and the other's binding is as if it did
+not exist (its action reads inactive and zero if nothing else is bound, and
+it is not a bound source); equal priorities share it.
+`XR_EXT_active_action_set_priority` lets a sync override them: an
+`XrActiveActionSetPrioritiesEXT` chained to `xrSyncActions` sets priorities
+for that sync only (sets that are not active are ignored; one set twice is
+`XR_ERROR_VALIDATION_FAILURE`).
+
 ### Device tab
 
 Sets what the runtime reports about the headset: start from a preset (Quest 2,
@@ -332,9 +398,12 @@ and no bounds), the Quest 3 / Quest Pro / Reverb G2 controller
 extensions, the cylinder, equirect and cube layer extensions (drawn), the
 depth layer extension (shown by the Depth checkbox, used by Centre and
 Reproject), depth-tested layers, hand tracking and the hand profiles, the
-headset's audio devices and eye gaze (`XR_EXT_eye_gaze_interaction`, ticked
-for the Quest Pro). Each preset ticks the
-floor and unbounded spaces, the three layer shapes, depth and its own controllers' extension. Chrome reads the list once per OpenXR instance, which on Windows
+headset's audio devices, eye gaze (`XR_EXT_eye_gaze_interaction`, ticked
+for the Quest Pro), and the input extensions `XR_EXT_palm_pose`,
+`XR_EXT_user_presence`, `XR_KHR_binding_modification`, `XR_EXT_dpad_binding`
+and `XR_EXT_active_action_set_priority`. Each preset ticks the
+floor and unbounded spaces, the three layer shapes, depth, its own controllers'
+extension and the five input extensions. Chrome reads the list once per OpenXR instance, which on Windows
 lives as long as Chrome, so extension changes apply after restarting Chrome.
 Chrome enables what it knows of the list, and WebXR features follow from that
 and Chrome's version: unticking `XR_EXT_local_floor` does not take `local-floor`
@@ -482,9 +551,10 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 
 | Request | Does |
 | --- | --- |
-| `GET /v1/state` | the device; the newest session's state, frame number, app, interaction profile and bindings, the user (head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim and grip poses, inputs, whether it is put down), haptics, the clock |
+| `GET /v1/state` | the device; the newest session's state, frame number, app, interaction profile and bindings, `presence` (the headset is worn), the user (`present`, head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim, grip and palm poses, inputs, whether it is put down), haptics, the clock |
 | `POST /v1/head` `{"position": [x, y, z], "yaw": r, "pitch": r}` | move and turn the head (STAGE, metres, radians; any subset) |
 | `POST /v1/eyes` `{"yaw": r, "pitch": r}` | where the eyes look, relative to the head (radians, either or both; 0/0 is straight ahead; `XR_EXT_eye_gaze_interaction`) |
+| `POST /v1/presence` `{"present": false}` | take the headset off (`true`: put it back on); the session goes VISIBLE while it is off (`XR_EXT_user_presence`) |
 | `POST /v1/controller/left` or `/right` `{"input": {...}, "replace": false, "put": {...}}` | hold inputs (`trigger`, `squeeze`, `thumbstick: [x, y]`, `button_lower` (A/X), `button_upper` (B/Y), `menu`, touches, `trackpad`, `curls: [5]`, `hand_hidden`), added to what is held unless `replace`; `put`: an aim pose `{"position": [...], "orientation": [x, y, z, w]}` to put the controller down at, `null` to give it back to the head |
 | `POST /v1/hands` `{"on": true}` | put the controllers down (tracked hands) or pick them up |
 | `POST /v1/device` `{"preset": "index"}` or `{"settings": "play_area_m=3x3"}` | change the device as the Device tab does |
@@ -507,8 +577,9 @@ test lets them through, one or many at a time.
 
 The API runs where the headset does: in the app's process, or in
 `xrmimic-server` (below). An app in Chrome's sandbox cannot listen on a port,
-so for Chrome use the server. The Python suite's `control`, `control_token`
-and `stepped_clock` tests use the API end to end.
+so for Chrome use the server. The Python suite's `control`, `control_token`,
+`stepped_clock`, `eye_gaze`, `palm_pose`, `user_presence`, `dpad` and
+`action_set_priority` tests use the API end to end.
 
 ## The headset in its own process (xrmimic-server)
 

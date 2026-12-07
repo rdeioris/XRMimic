@@ -282,6 +282,7 @@ impl HeadsetControl for NoControl {
     }
     fn set_head(&self, _: Option<[f32; 3]>, _: Option<f32>, _: Option<f32>) {}
     fn set_gaze(&self, _: Option<f32>, _: Option<f32>) {}
+    fn set_present(&self, _: bool) {}
     fn held_by_control(&self, _: usize) -> ControllerInput {
         ControllerInput::default()
     }
