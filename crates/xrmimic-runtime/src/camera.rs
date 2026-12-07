@@ -5,6 +5,8 @@
 //! XRMIMIC_PASSTHROUGH_CAMERA picks the camera: unset = the first one, a
 //! number = that index, `off` = none (the simulated room only), any other
 //! text = the first camera whose name contains it (ignoring case).
+//! XRMIMIC_PASSTHROUGH_VIDEO=<file> plays a video file instead, in a loop at
+//! its own speed (any format Media Foundation reads: MP4, MOV, WMV, ...).
 
 use crate::xlog;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,12 +19,17 @@ use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize,
 #[derive(Clone, Debug, PartialEq)]
 pub enum Choice {
     Off,
+    /// A video file, played in a loop.
+    Video(std::path::PathBuf),
     First,
     Index(usize),
     Name(String),
 }
 
 pub fn choice() -> Choice {
+    if let Some(v) = std::env::var_os("XRMIMIC_PASSTHROUGH_VIDEO").filter(|v| !v.is_empty()) {
+        return Choice::Video(v.into());
+    }
     match std::env::var("XRMIMIC_PASSTHROUGH_CAMERA") {
         Err(_) => Choice::First,
         Ok(v) => {
@@ -171,6 +178,9 @@ fn e(what: &str) -> impl FnOnce(windows::core::Error) -> String + '_ {
 }
 
 unsafe fn capture(choice: &Choice, stop: &AtomicBool, state: &Mutex<State>) -> Result<(), String> {
+    if let Choice::Video(path) = choice {
+        return play(path, stop, state);
+    }
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 1).map_err(e("MFCreateAttributes"))?;
     let attrs = attrs.ok_or("no attributes")?;
@@ -193,6 +203,7 @@ unsafe fn capture(choice: &Choice, stop: &AtomicBool, state: &Mutex<State>) -> R
     xlog!("cameras: {names:?}");
     let index = match choice {
         Choice::Off => return Err("XRMIMIC_PASSTHROUGH_CAMERA=off".into()),
+        Choice::Video(_) => unreachable!("videos are played above"),
         Choice::First => 0,
         Choice::Index(i) => *i,
         Choice::Name(want) => {
@@ -214,17 +225,47 @@ unsafe fn capture(choice: &Choice, stop: &AtomicBool, state: &Mutex<State>) -> R
     result
 }
 
-unsafe fn read_frames(source: &IMFMediaSource, name: &str, stop: &AtomicBool, state: &Mutex<State>) -> Result<(), String> {
+/// Reader attributes: the reader converts the source's own format (YUY2,
+/// MJPG, H.264, ...) to RGB32 or NV12.
+unsafe fn reader_attributes() -> Result<IMFAttributes, String> {
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 1).map_err(e("MFCreateAttributes"))?;
     let attrs = attrs.ok_or("no attributes")?;
-    // The reader converts the camera's own format (YUY2, MJPG, ...) to RGB32.
     let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
-    let reader = MFCreateSourceReaderFromMediaSource(source, &attrs).map_err(e("MFCreateSourceReaderFromMediaSource"))?;
+    Ok(attrs)
+}
+
+/// A video file, in a loop, each frame shown at its own time.
+unsafe fn play(path: &std::path::Path, stop: &AtomicBool, state: &Mutex<State>) -> Result<(), String> {
+    let url = windows::core::HSTRING::from(path.as_os_str());
+    let reader = MFCreateSourceReaderFromURL(&url, &reader_attributes()?)
+        .map_err(e(&format!("opening the video {}", path.display())))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "video".into());
+    read_frames_from(&reader, &name, true, stop, state)
+}
+
+unsafe fn read_frames(source: &IMFMediaSource, name: &str, stop: &AtomicBool, state: &Mutex<State>) -> Result<(), String> {
+    let reader = MFCreateSourceReaderFromMediaSource(source, &reader_attributes()?)
+        .map_err(e("MFCreateSourceReaderFromMediaSource"))?;
+    read_frames_from(&reader, name, false, stop, state)
+}
+
+/// The reader's frames into `state` until `stop`: a camera's as they come, a
+/// video's (`looped`) at their timestamps and from the start again at its end.
+unsafe fn read_frames_from(
+    reader: &IMFSourceReader,
+    name: &str,
+    looped: bool,
+    stop: &AtomicBool,
+    state: &Mutex<State>,
+) -> Result<(), String> {
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    // The camera's own format nearest 1280 x 720.
+    // The camera's own format nearest 1280 x 720 (a video keeps its own).
     let mut best: Option<(u32, IMFMediaType)> = None;
-    for i in 0.. {
+    for i in if looped { 1.. } else { 0.. } {
+        if looped {
+            break;
+        }
         let Ok(t) = reader.GetNativeMediaType(stream, i) else { break };
         let Some((w, h)) = frame_size(&t) else { continue };
         let score = w.abs_diff(1280) + h.abs_diff(720);
@@ -251,14 +292,39 @@ unsafe fn read_frames(source: &IMFMediaSource, name: &str, stop: &AtomicBool, st
         Ok((w, h, stride))
     };
     let (mut w, mut h, mut stride) = layout(&reader)?;
-    xlog!("passthrough camera \"{name}\" opened: {w}x{h} {}", if nv12 { "NV12" } else { "RGB32" });
+    xlog!(
+        "passthrough {} \"{name}\" opened: {w}x{h} {}",
+        if looped { "video" } else { "camera" },
+        if nv12 { "NV12" } else { "RGB32" }
+    );
     state.lock().unwrap().name = Some(name.to_string());
+    // A video's clock: when its time 0 was, on ours.
+    let mut start = std::time::Instant::now();
     while !stop.load(Ordering::SeqCst) {
         let mut flags = 0u32;
         let mut sample = None;
-        reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).map_err(e("ReadSample"))?;
+        let mut time = 0i64;
+        reader
+            .ReadSample(stream, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))
+            .map_err(e("ReadSample"))?;
+        if looped && flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            // From the start again.
+            let mut zero = windows::Win32::System::Com::StructuredStorage::PROPVARIANT::default();
+            (*zero.Anonymous.Anonymous).vt = windows::Win32::System::Variant::VT_I8;
+            (*zero.Anonymous.Anonymous).Anonymous.hVal = 0;
+            reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &zero).map_err(e("SetCurrentPosition"))?;
+            start = std::time::Instant::now();
+            continue;
+        }
         if flags & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32 != 0 {
             return Err(format!("the camera stopped (flags {flags:#x})"));
+        }
+        if looped && sample.is_some() {
+            // Shown at its time (100 ns units), not as fast as it decodes.
+            let due = start + std::time::Duration::from_nanos(time.max(0) as u64 * 100);
+            while std::time::Instant::now() < due && !stop.load(Ordering::SeqCst) {
+                std::thread::sleep((due - std::time::Instant::now()).min(std::time::Duration::from_millis(20)));
+            }
         }
         if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
             (w, h, stride) = layout(&reader)?;

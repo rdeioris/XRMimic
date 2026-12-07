@@ -199,7 +199,9 @@ camera's true horizontal field of view instead, so it covers only part of the
 eye with the room around it. It is mirrored only with
 `XRMIMIC_PASSTHROUGH_MIRROR=1`. `XRMIMIC_PASSTHROUGH_CAMERA` picks
 the camera: unset = the first, a number = that index, text = the first whose
-name contains it (ignoring case), `off` = none. Around the picture, and
+name contains it (ignoring case), `off` = none. `XRMIMIC_PASSTHROUGH_VIDEO=<file>` plays a video
+file instead of the camera, in a loop at its own speed: any format Media
+Foundation reads (MP4, MOV, WMV, ...), shown head-locked like the camera. Around the picture, and
 instead of it when there is no camera or it fails to open (the log says why),
 the window draws a simulated room, world-locked in STAGE space: a floor
 grid, walls at the play area's edges (4 x 4 m without one), a ceiling, a
