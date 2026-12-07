@@ -726,6 +726,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xrmimic-select"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "windows",
+ "xrmimic-runtime",
+]
+
+[[package]]
 name = "xrmimic-server"
 version = "0.1.0"
 dependencies = [

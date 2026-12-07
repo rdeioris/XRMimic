@@ -12,19 +12,38 @@ move the head and drive the controllers.
 
 ## Install (Windows package)
 
-Unzip `XRMimic-<version>-windows-x64.zip` anywhere; nothing is installed and
-nothing system-wide changes. Then, from that folder in PowerShell:
+Unzip `XRMimic-<version>-windows-x64.zip` anywhere you will keep it, then:
+
+1. Run `xrmimic-select.exe`, pick **XRMimic**, click **Use selected runtime**
+   (Windows asks for administrator approval once).
+2. Start any OpenXR app (Unreal, Unity, Godot, `xrmimic-demo.exe`) or open a
+   WebXR page in Chrome: it runs on XRMimic, with no scripts or environment
+   variables.
+3. Run `xrmimic-select.exe` again to switch back: pick your headset's runtime,
+   or click **Restore previous**.
+
+The selector makes XRMimic the system's OpenXR runtime (`ActiveRuntime` under
+`HKLM\SOFTWARE\Khronos\OpenXR\1`), so every app uses it until you switch back.
+It also lets Chrome's sandbox read the package's folder (`ALL APPLICATION
+PACKAGES`, read and execute), which WebXR in Chrome needs. It lists the runtimes
+from `AvailableRuntimes` (both registry views), SteamVR and the `xrmimic.json`
+beside it; a runtime whose DLL is missing is shown but cannot be made active.
+From a script: `xrmimic-select.exe --list`, `--set <manifest>` (it asks for
+approval itself) and `--restore`.
+
+**Only for one app.** To leave the system's runtime alone, the package's
+scripts run a single app on XRMimic through `XR_RUNTIME_JSON`, from that
+folder in PowerShell:
 
 ```powershell
-.\xrmimic-demo.exe                                    # a small native VR scene: the headset window opens
-.\xrmimic-chrome.ps1 -Minimal                         # WebXR in Chrome, on the minimal app
+.\xrmimic-chrome.ps1 -Minimal                         # a separate Chrome with WebXR on XRMimic, the minimal app
 .\xrmimic-run.ps1 "C:\Path\To\Game.exe" -vr -d3d11    # any OpenXR app, on XRMimic for that run only
 ```
 
-Point any other OpenXR app at XRMimic by setting `XR_RUNTIME_JSON` to the
-package's `xrmimic.json` in the environment it starts from. If PowerShell
-refuses the scripts, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
-once. `tools\package.ps1` builds the package from a checkout.
+Or set `XR_RUNTIME_JSON` to the package's `xrmimic.json` in the environment an
+app starts from. If PowerShell refuses the scripts, run
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
+`tools\package.ps1` builds the package from a checkout.
 
 ## Build
 
@@ -34,7 +53,8 @@ Needs Rust (stable) and Windows 10/11 with a D3D11 GPU.
 cargo build --release
 ```
 
-This builds `target\release\xrmimic_runtime.dll` (the runtime) and
+This builds `target\release\xrmimic_runtime.dll` (the runtime),
+`target\release\xrmimic-select.exe` (the runtime selector) and
 `target\release\xrmimic-launch.exe` (a helper the launcher starts).
 
 ## Run
@@ -515,14 +535,30 @@ the per-eye size, field of view, IPD and frame rate, never the name itself.
 
 ### Switching the system runtime
 
-The list at the top of the window shows the OpenXR runtimes installed on this
+`xrmimic-select.exe` is the way to switch: it lists the runtimes, makes the one
+you pick the system's `ActiveRuntime` (Windows asks for approval), remembers the
+one it replaced for **Restore previous**, and for XRMimic lets Chrome's sandbox
+read its folder (see [Install](#install-windows-package)). It finds the same
+runtimes as the headset window, plus the `xrmimic.json` beside it.
+
+The list at the top of the headset window shows the OpenXR runtimes installed on this
 machine (from `HKLM\SOFTWARE\Khronos\OpenXR\1\AvailableRuntimes`, SteamVR, and
 this checkout's `xrmimic.json`), with the system's active one marked ●. Picking
 another one makes it the system's `ActiveRuntime` for every OpenXR app; Windows
-asks for administrator approval each time. To undo, pick the previous one.
+asks for administrator approval each time. To undo, pick the previous one. When
+`xrmimic-select.exe` sits beside the app's exe or in `XRMIMIC_HOME`, the window
+switches through it (`--set`), so the previous runtime is kept and Chrome's
+sandbox let in as with the selector; otherwise through an elevated `reg add`.
 
 The window runs inside Chrome's sandbox, so the switch is done by the launcher's
 helper (`xrmimic-launch watch`), which runs outside it and exits with Chrome.
+
+`xrmimic-select.exe --list` prints the runtimes; `--set <manifest>` and
+`--restore` switch from a script (exit code 0, or 3 for a manifest or DLL that
+is missing, 4 when the registry write failed, 5 when Chrome's sandbox could not
+be let in, 6 when Windows did not get approval); `--snapshot <out.png>
+[--row <n>]` saves a picture of its window and exits. The elevated half is the
+same exe, run as `--set <manifest> --elevated`.
 
 ## How Chrome uses it
 
@@ -919,6 +955,21 @@ your desktop), and checks that:
 - a runtime-switch request from the sandboxed window reaches the helper
   (dry run: the registry is not touched).
 
+`--system-runtime` leaves `XR_RUNTIME_JSON` unset and copies nothing, so Chrome
+loads the system's active runtime: make it XRMimic with `xrmimic-select.exe`
+first. Built files (the helper, the server, and the DLL it otherwise copies)
+come from `CARGO_TARGET_DIR` when that is set. With the minimal app:
+
+```powershell
+cd tools\webxr-minimal; python -m http.server 8093   # in another shell
+node tools\smoke\smoke.mjs --system-runtime --url http://localhost:8093/ --click "#enter" --read "document.getElementById('status').textContent"
+```
+
+`cargo test -p xrmimic-select` runs `--set`, `--list` and `--restore` against
+a test key: `XRMIMIC_SELECT_REG_ROOT` points every read and write at
+`HKCU\Software\XRMimicTest\OpenXR\1` (or the `HKCU\...` key it names) instead
+of HKLM, which needs no elevation, and keeps the previous runtime there too.
+
 `--webgpu` draws the first session through WebGPU (`XRGPUBinding`) instead of
 WebGL. `--url <page> --click <selector>` drives someone else's page through
 its own Enter VR control instead (standing still: the scripted walk and the
@@ -1051,6 +1102,9 @@ action refused), STAGE's bounds, and that a controller put down by itself
   and its messages are in `pipe.rs`, the app's side in `remote.rs`, and the
   server's side in `server.rs`.
 - `crates/xrmimic-launch`: the out-of-sandbox helper.
+- `crates/xrmimic-select`: the runtime selector (window and command line);
+  the runtime list and registry code it shares with the headset window are in
+  `crates/xrmimic-runtime/src/runtimes.rs`.
 - `crates/xrmimic-minimal`: the smallest runtime that only advertises itself.
 
 ## License

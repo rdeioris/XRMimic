@@ -1,12 +1,16 @@
 // Smoke check: start a WebXR immersive-vr session in Chrome against xrmimic.
 //
-//   node tools/smoke/smoke.mjs [--headless] [--url URL] [--keep]
+//   node tools/smoke/smoke.mjs [--headless] [--url URL] [--keep] [--system-runtime]
 //
 // Starts Chrome with its own profile and XR_RUNTIME_JSON, serves page.html,
 // calls startXR() through the DevTools protocol (a user gesture inside the
 // page, no OS input), then checks the session ran, frames were submitted and
 // the runtime's capture shows the left eye red and the right eye green.
 // With --url it only checks that a session on that page starts and submits frames.
+// With --system-runtime XR_RUNTIME_JSON is left unset and nothing is copied:
+// Chrome loads the system's active runtime (HKLM ActiveRuntime), which must be
+// XRMimic with its folder readable by the sandbox (xrmimic-select does both).
+// Built files come from CARGO_TARGET_DIR when set, else the checkout's target.
 // Runs on Windows (D3D11, headset window) and Linux (Vulkan, headless headset;
 // Chrome 157+ with --enable-features=OpenXR, here unpacked in ~/xrmimic-chrome).
 
@@ -28,6 +32,8 @@ const chrome = opt('--chrome', process.env.CHROME || (win
   ? 'C:/Program Files/Google/Chrome/Application/chrome.exe'
   : path.join(os.homedir(), 'xrmimic-chrome/root/opt/google/chrome/chrome')));
 const lib = win ? 'xrmimic_runtime.dll' : 'libxrmimic_runtime.so';
+const release = path.join(process.env.CARGO_TARGET_DIR || path.join(root, 'target'), 'release');
+const systemRuntime = flag('--system-runtime');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'xrmimic-smoke-'));
 if (win) {
   // Chrome's XR process runs in an AppContainer: let it read the runtime and
@@ -79,11 +85,13 @@ const pageUrl = opt('--url', `http://localhost:${server.address().port}/`);
 
 // 2. Chrome on its own profile with the runtime selected for it alone,
 // loading its own copy of the DLL so cargo can rebuild meanwhile.
-fs.copyFileSync(path.join(root, 'target', 'release', lib), path.join(work, lib));
-fs.writeFileSync(path.join(work, 'xrmimic.json'), JSON.stringify({
-  file_format_version: '1.0.0',
-  runtime: { name: 'xrmimic', library_path: `./${lib}` },
-}));
+if (!systemRuntime) {
+  fs.copyFileSync(path.join(release, lib), path.join(work, lib));
+  fs.writeFileSync(path.join(work, 'xrmimic.json'), JSON.stringify({
+    file_format_version: '1.0.0',
+    runtime: { name: 'xrmimic', library_path: `./${lib}` },
+  }));
+}
 // XRMIMIC_SMOKE_DEVICE: device settings (key=value lines) for this run, written
 // where the sandboxed XR process can read them.
 if (process.env.XRMIMIC_SMOKE_DEVICE) {
@@ -92,7 +100,7 @@ if (process.env.XRMIMIC_SMOKE_DEVICE) {
 const turnRate = 0.5; // rad/s of scripted head yaw (positive turns left)
 const env = {
   ...process.env,
-  XR_RUNTIME_JSON: path.join(work, 'xrmimic.json'),
+  ...(systemRuntime ? {} : { XR_RUNTIME_JSON: path.join(work, 'xrmimic.json') }),
   // The smoke's own page: a scripted turn and walk, and held controller input
   // (left stick pushed, grip squeezed; right trigger and A). Other pages and
   // probes get a user standing still with the controllers at rest.
@@ -116,6 +124,8 @@ const env = {
   XRMIMIC_CAPTURE: bmp,
   XRMIMIC_CAPTURE_FRAME: opt('--capture-frame', '60'),
 };
+// The system's runtime: none of ours in the environment either.
+if (systemRuntime) delete env.XR_RUNTIME_JSON;
 const chromeArgs = [
   `--user-data-dir=${path.join(work, 'profile')}`,
   '--remote-debugging-port=0',
@@ -147,7 +157,7 @@ if (flag('--chrome-log')) chromeArgs.splice(1, 0, '--enable-logging=stderr', '--
 if (win && flag('--server')) {
   env.XRMIMIC_SERVER = 'local';
   env.XRMIMIC_SERVER_PIPE = `xrmimic-smoke-${process.pid}`;
-  headsetServer = spawn(path.join(root, 'target', 'release', 'xrmimic-server.exe'), [], {
+  headsetServer = spawn(path.join(release, 'xrmimic-server.exe'), [], {
     env: { ...env, XRMIMIC_LOG: serverLog },
     stdio: 'ignore',
   });
@@ -155,7 +165,7 @@ if (win && flag('--server')) {
 browser = spawn(chrome, chromeArgs, { env, stdio: ['ignore', chromeLog, chromeLog], detached: !win });
 if (win) {
   // The switch helper, outside the sandbox, in dry-run mode (no UAC, no registry).
-  spawn(path.join(root, 'target', 'release', 'xrmimic-launch.exe'), ['watch', work, String(browser.pid)], {
+  spawn(path.join(release, 'xrmimic-launch.exe'), ['watch', work, String(browser.pid)], {
     env: { ...process.env, XRMIMIC_SWITCH_DRYRUN: '1' },
     stdio: 'ignore',
   });

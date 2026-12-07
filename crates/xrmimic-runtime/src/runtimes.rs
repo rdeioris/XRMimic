@@ -1,7 +1,22 @@
 //! The OpenXR runtimes installed on this machine, and switching the system's
-//! active one (HKLM\SOFTWARE\Khronos\OpenXR\1\ActiveRuntime).
+//! active one (HKLM\SOFTWARE\Khronos\OpenXR\1\ActiveRuntime). Shared by the
+//! headset window's runtime list and `xrmimic-select`.
+
+use std::path::{Path, PathBuf};
 
 pub const KEY: &str = r"SOFTWARE\Khronos\OpenXR\1";
+
+/// Tests: point every read and write at an HKCU key instead of HKLM's.
+pub const TEST_ROOT_VAR: &str = "XRMIMIC_SELECT_REG_ROOT";
+pub const TEST_ROOT_DEFAULT: &str = r"Software\XRMimicTest\OpenXR\1";
+
+/// Where the previous `ActiveRuntime` is kept (HKCU), for "Restore previous".
+pub const PREVIOUS_KEY: &str = r"Software\XRMimic";
+pub const PREVIOUS_VALUE: &str = "PreviousActiveRuntime";
+
+/// The SID of ALL APPLICATION PACKAGES: Chrome's sandboxed XR process
+/// (an AppContainer) can read only what grants it access.
+pub const ALL_APP_PACKAGES: &str = "*S-1-15-2-1";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeEntry {
@@ -16,38 +31,123 @@ impl RuntimeEntry {
     }
 }
 
+/// Where the runtime keys are: HKLM, or (tests) an HKCU key.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Root {
+    Machine,
+    /// A key under HKCU standing in for `HKLM\SOFTWARE\Khronos\OpenXR\1`.
+    Test(String),
+}
+
+impl Root {
+    /// From `XRMIMIC_SELECT_REG_ROOT`: unset or empty is HKLM; a key path
+    /// (`HKCU\...` or a path under HKCU) is that key; any other value is
+    /// `HKCU\Software\XRMimicTest\OpenXR\1`.
+    pub fn from_env() -> Root {
+        Root::parse(std::env::var(TEST_ROOT_VAR).ok().as_deref())
+    }
+
+    pub fn parse(v: Option<&str>) -> Root {
+        let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Root::Machine };
+        let upper = v.to_ascii_uppercase();
+        for prefix in [r"HKCU\", r"HKEY_CURRENT_USER\"] {
+            if upper.starts_with(prefix) {
+                return Root::Test(v[prefix.len()..].trim_matches('\\').to_string());
+            }
+        }
+        if v.contains('\\') {
+            Root::Test(v.trim_matches('\\').to_string())
+        } else {
+            Root::Test(TEST_ROOT_DEFAULT.to_string())
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Root::Machine => format!(r"HKLM\{KEY}"),
+            Root::Test(k) => format!(r"HKCU\{k} (test)"),
+        }
+    }
+}
+
+fn parse_manifest(json: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()
+}
+
 /// `runtime.name` from a manifest's JSON, if present.
 pub fn manifest_name(json: &str) -> Option<String> {
-    let rt = &json[json.find("\"runtime\"")?..];
-    let after = &rt[rt.find("\"name\"")? + 6..];
-    let after = &after[after.find(':')? + 1..];
-    let start = after.find('"')? + 1;
-    let end = start + after[start..].find('"')?;
-    Some(after[start..end].to_string())
+    parse_manifest(json)?.get("runtime")?.get("name")?.as_str().map(String::from)
+}
+
+/// `runtime.library_path` from a manifest's JSON, if present.
+pub fn manifest_library(json: &str) -> Option<String> {
+    parse_manifest(json)?.get("runtime")?.get("library_path")?.as_str().map(String::from)
+}
+
+/// The runtime DLL a manifest names, resolved as the loader does: a relative
+/// path is relative to the manifest's folder.
+pub fn library_path(manifest: &Path, json: &str) -> Option<PathBuf> {
+    let lib = PathBuf::from(manifest_library(json)?);
+    if lib.is_absolute() {
+        return Some(lib);
+    }
+    // Without the "." components: "E:\pkg\./x.dll" is E:\pkg\x.dll.
+    let joined = manifest.parent().unwrap_or(Path::new(".")).join(lib);
+    Some(joined.components().filter(|c| *c != std::path::Component::CurDir).collect())
+}
+
+/// Why a manifest cannot be made active, if it cannot: missing, unreadable,
+/// or naming a runtime DLL that does not exist.
+pub fn manifest_problem(manifest: &str) -> Option<String> {
+    let path = Path::new(manifest);
+    let json = match std::fs::read_to_string(path) {
+        Ok(j) => j,
+        Err(_) if !path.exists() => return Some("manifest not found".into()),
+        Err(e) => return Some(format!("cannot read the manifest: {e}")),
+    };
+    if parse_manifest(&json).is_none() {
+        return Some("the manifest is not valid JSON".into());
+    }
+    let Some(lib) = library_path(path, &json) else {
+        return Some("the manifest has no runtime.library_path".into());
+    };
+    if !lib.is_file() {
+        return Some(format!("its library_path points at {}, which does not exist", lib.display()));
+    }
+    None
+}
+
+/// Whether a manifest is XRMimic's (by its name, its DLL's or its file's).
+pub fn is_xrmimic(manifest: &str, json: Option<&str>) -> bool {
+    let has = |s: &str| s.to_ascii_lowercase().contains("xrmimic");
+    json.and_then(manifest_name).is_some_and(|n| has(&n))
+        || json.and_then(manifest_library).is_some_and(|l| has(&l))
+        || Path::new(manifest).file_name().is_some_and(|f| has(&f.to_string_lossy()))
+}
+
+/// Same path, as Windows compares them.
+pub fn same_path(a: &str, b: &str) -> bool {
+    let norm = |p: &str| p.trim().replace('/', "\\").to_ascii_lowercase();
+    norm(a) == norm(b)
 }
 
 /// SteamVR's runtime folder from openvrpaths.vrpath (`"runtime": ["C:\\...\\SteamVR"]`).
 pub fn steamvr_dir(vrpath_json: &str) -> Option<String> {
-    let rt = &vrpath_json[vrpath_json.find("\"runtime\"")?..];
-    let start = rt.find('[')? + 1;
-    let first = &rt[start..];
-    let q1 = first.find('"')? + 1;
-    let q2 = q1 + first[q1..].find('"')?;
-    Some(first[q1..q2].replace("\\\\", "\\"))
+    let v = parse_manifest(vrpath_json)?;
+    v.get("runtime")?.as_array()?.first()?.as_str().map(String::from)
 }
 
 /// Merge candidate manifest paths into a list without duplicates, active first.
 pub fn build_list(candidates: &[String], active: Option<&str>, read: impl Fn(&str) -> Option<String>) -> Vec<RuntimeEntry> {
-    let norm = |p: &str| p.replace('/', "\\").to_ascii_lowercase();
     let mut out: Vec<RuntimeEntry> = Vec::new();
     for c in active.into_iter().map(str::to_string).chain(candidates.iter().cloned()) {
-        if c.is_empty() || out.iter().any(|e| norm(&e.manifest) == norm(&c)) {
+        if c.is_empty() || out.iter().any(|e| same_path(&e.manifest, &c)) {
             continue;
         }
         let name = read(&c).and_then(|j| manifest_name(&j)).unwrap_or_else(|| {
-            std::path::Path::new(&c).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(c.clone())
+            Path::new(&c).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(c.clone())
         });
-        let is_active = active.is_some_and(|a| norm(a) == norm(&c));
+        let is_active = active.is_some_and(|a| same_path(a, &c));
         out.push(RuntimeEntry { name, manifest: c, active: is_active });
     }
     out
@@ -57,30 +157,71 @@ pub fn build_list(candidates: &[String], active: Option<&str>, read: impl Fn(&st
 mod win {
     use super::*;
     use crate::xlog;
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::*;
     use windows::Win32::System::Registry::*;
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
-    fn open_key() -> Option<HKEY> {
-        let mut k = HKEY::default();
-        let r = unsafe {
-            RegOpenKeyExW(HKEY_LOCAL_MACHINE, &HSTRING::from(KEY), Some(0), KEY_READ | KEY_WOW64_64KEY, &mut k)
-        };
-        (r == ERROR_SUCCESS).then_some(k)
+    /// An open registry key, closed on drop.
+    struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
     }
 
-    pub fn active_runtime() -> Option<String> {
-        let mut buf = vec![0u16; 1024];
+    fn open(base: HKEY, path: &str, access: REG_SAM_FLAGS) -> Result<Key, WIN32_ERROR> {
+        let mut k = HKEY::default();
+        let r = unsafe { RegOpenKeyExW(base, &HSTRING::from(path), Some(0), access, &mut k) };
+        if r == ERROR_SUCCESS {
+            Ok(Key(k))
+        } else {
+            Err(r)
+        }
+    }
+
+    fn create(base: HKEY, path: &str, access: REG_SAM_FLAGS) -> Result<Key, WIN32_ERROR> {
+        let mut k = HKEY::default();
+        let r = unsafe {
+            RegCreateKeyExW(base, &HSTRING::from(path), None, None, REG_OPTION_NON_VOLATILE, access, None, &mut k, None)
+        };
+        if r == ERROR_SUCCESS {
+            Ok(Key(k))
+        } else {
+            Err(r)
+        }
+    }
+
+    fn message(e: WIN32_ERROR) -> String {
+        windows::core::Error::from(e.to_hresult()).message().trim().to_string()
+    }
+
+    /// The root keys to read, as (base, path, view): HKLM's 64-bit view first,
+    /// then its 32-bit one.
+    fn read_roots(root: &Root) -> Vec<(HKEY, String, REG_SAM_FLAGS)> {
+        match root {
+            Root::Machine => vec![
+                (HKEY_LOCAL_MACHINE, KEY.to_string(), KEY_WOW64_64KEY),
+                (HKEY_LOCAL_MACHINE, KEY.to_string(), KEY_WOW64_32KEY),
+            ],
+            Root::Test(k) => vec![(HKEY_CURRENT_USER, k.clone(), REG_SAM_FLAGS(0))],
+        }
+    }
+
+    fn get_string(key: &Key, name: &str) -> Option<String> {
+        let mut buf = vec![0u16; 2048];
         let mut size = (buf.len() * 2) as u32;
         let r = unsafe {
             RegGetValueW(
-                HKEY_LOCAL_MACHINE,
-                &HSTRING::from(KEY),
-                &HSTRING::from("ActiveRuntime"),
-                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_SUBKEY_WOW6464KEY,
+                key.0,
+                None,
+                &HSTRING::from(name),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
                 None,
                 Some(buf.as_mut_ptr() as *mut _),
                 Some(&mut size),
@@ -90,54 +231,90 @@ mod win {
             return None;
         }
         let n = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
-        Some(String::from_utf16_lossy(&buf[..n]))
+        Some(String::from_utf16_lossy(&buf[..n])).filter(|s| !s.is_empty())
     }
 
-    fn available_runtimes() -> Vec<String> {
-        let Some(root) = open_key() else { return Vec::new() };
-        let mut sub = HKEY::default();
-        let mut out = Vec::new();
-        unsafe {
-            if RegOpenKeyExW(root, &HSTRING::from("AvailableRuntimes"), Some(0), KEY_READ | KEY_WOW64_64KEY, &mut sub)
-                == ERROR_SUCCESS
-            {
-                for i in 0.. {
-                    let mut name = vec![0u16; 1024];
-                    let mut len = name.len() as u32;
-                    let mut data = 0u32;
-                    let mut dlen = 4u32;
-                    let r = RegEnumValueW(
-                        sub,
+    fn set_string(key: &Key, name: &str, value: &str) -> Result<(), WIN32_ERROR> {
+        let w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2) };
+        let r = unsafe { RegSetValueExW(key.0, &HSTRING::from(name), None, REG_SZ, Some(bytes)) };
+        if r == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(r)
+        }
+    }
+
+    /// The system's active runtime (`ActiveRuntime`, 64-bit view).
+    pub fn active_runtime() -> Option<String> {
+        active_runtime_in(&Root::from_env())
+    }
+
+    pub fn active_runtime_in(root: &Root) -> Option<String> {
+        let (base, path, view) = read_roots(root).into_iter().next()?;
+        let k = open(base, &path, KEY_READ | view).ok()?;
+        get_string(&k, "ActiveRuntime")
+    }
+
+    /// The enabled manifests under `AvailableRuntimes` (value 0), both views.
+    pub fn available_runtimes(root: &Root) -> Vec<String> {
+        available_in(root, read_roots(root))
+    }
+
+    /// Those listed only in HKLM's 32-bit view: runtimes for 32-bit apps,
+    /// not candidates for the 64-bit `ActiveRuntime`.
+    pub fn available_runtimes_32_only(root: &Root) -> Vec<String> {
+        let roots = read_roots(root);
+        let (wide, narrow): (Vec<_>, Vec<_>) = roots.into_iter().partition(|r| r.2 != KEY_WOW64_32KEY);
+        let wide = available_in(root, wide);
+        available_in(root, narrow).into_iter().filter(|m| !wide.iter().any(|w| same_path(w, m))).collect()
+    }
+
+    fn available_in(_root: &Root, roots: Vec<(HKEY, String, REG_SAM_FLAGS)>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (base, path, view) in roots {
+            let Ok(sub) = open(base, &format!(r"{path}\AvailableRuntimes"), KEY_READ | view) else { continue };
+            for i in 0.. {
+                let mut name = vec![0u16; 1024];
+                let mut len = name.len() as u32;
+                let mut data = 0u32;
+                let mut dlen = 4u32;
+                let r = unsafe {
+                    RegEnumValueW(
+                        sub.0,
                         i,
-                        Some(windows::core::PWSTR(name.as_mut_ptr())),
+                        Some(PWSTR(name.as_mut_ptr())),
                         &mut len,
                         None,
                         None,
                         Some(&mut data as *mut u32 as *mut u8),
                         Some(&mut dlen),
-                    );
-                    if r != ERROR_SUCCESS {
-                        break;
-                    }
-                    // A value of 0 means enabled.
-                    if data == 0 {
-                        out.push(String::from_utf16_lossy(&name[..len as usize]));
-                    }
+                    )
+                };
+                if r == ERROR_NO_MORE_ITEMS || i > 4096 {
+                    break;
                 }
-                let _ = RegCloseKey(sub);
+                // A value of 0 means enabled; skip anything that is not a DWORD.
+                if r != ERROR_SUCCESS || dlen != 4 {
+                    continue;
+                }
+                let m = String::from_utf16_lossy(&name[..len as usize]);
+                if data == 0 && !out.iter().any(|e| same_path(e, &m)) {
+                    out.push(m);
+                }
             }
-            let _ = RegCloseKey(root);
         }
         out
     }
 
-    /// Every runtime manifest we can find, the system's active one marked.
-    pub fn list() -> Vec<RuntimeEntry> {
-        let mut candidates = available_runtimes();
+    /// The manifests the headset window lists besides the registry's:
+    /// SteamVR, the launcher's extras, and `XRMIMIC_HOME`'s.
+    fn local_candidates() -> Vec<String> {
+        let mut candidates = Vec::new();
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let vrpath = std::path::Path::new(&local).join("openvr").join("openvrpaths.vrpath");
+            let vrpath = Path::new(&local).join("openvr").join("openvrpaths.vrpath");
             if let Some(dir) = std::fs::read_to_string(vrpath).ok().and_then(|j| steamvr_dir(&j)) {
-                let m = std::path::Path::new(&dir).join("steamxr_win64.json");
+                let m = Path::new(&dir).join("steamxr_win64.json");
                 if m.exists() {
                     candidates.push(m.display().to_string());
                 }
@@ -149,13 +326,86 @@ mod win {
             candidates.extend(extra.split(';').filter(|s| !s.is_empty()).map(String::from));
         }
         if let Some(home) = std::env::var_os("XRMIMIC_HOME") {
-            let m = std::path::Path::new(&home).join("xrmimic.json");
+            let m = Path::new(&home).join("xrmimic.json");
             if m.exists() {
                 candidates.push(m.display().to_string());
             }
         }
-        let active = active_runtime();
+        candidates
+    }
+
+    /// Every runtime manifest we can find, the system's active one marked.
+    pub fn list() -> Vec<RuntimeEntry> {
+        list_with(&[])
+    }
+
+    /// `list`, plus `extra` manifests (listed even when not registered).
+    pub fn list_with(extra: &[String]) -> Vec<RuntimeEntry> {
+        let root = Root::from_env();
+        let mut candidates = available_runtimes(&root);
+        candidates.extend(local_candidates());
+        candidates.extend(extra.iter().cloned());
+        let active = active_runtime_in(&root);
         build_list(&candidates, active.as_deref(), |p| std::fs::read_to_string(p).ok())
+    }
+
+    /// Why a registry write failed.
+    #[derive(Debug, PartialEq)]
+    pub enum WriteError {
+        /// Not allowed: needs an elevated process.
+        Denied,
+        Other(String),
+    }
+
+    /// Make `manifest` the active runtime in `root` (64-bit view), and list it
+    /// in `AvailableRuntimes` (enabled) if it is not there yet. HKLM needs an
+    /// elevated process.
+    pub fn write_active(root: &Root, manifest: &str) -> Result<(), WriteError> {
+        let (base, path, view) = match root {
+            Root::Machine => (HKEY_LOCAL_MACHINE, KEY.to_string(), KEY_WOW64_64KEY),
+            Root::Test(k) => (HKEY_CURRENT_USER, k.clone(), REG_SAM_FLAGS(0)),
+        };
+        let fail = |what: &str, e: WIN32_ERROR| {
+            if e == ERROR_ACCESS_DENIED {
+                WriteError::Denied
+            } else {
+                WriteError::Other(format!("{what}: {}", message(e)))
+            }
+        };
+        // Open both keys for writing before changing anything.
+        let k = create(base, &path, KEY_READ | KEY_SET_VALUE | view).map_err(|e| fail("cannot open the key", e))?;
+        let avail = create(base, &format!(r"{path}\AvailableRuntimes"), KEY_READ | KEY_SET_VALUE | view)
+            .map_err(|e| fail("cannot open AvailableRuntimes", e))?;
+        set_string(&k, "ActiveRuntime", manifest).map_err(|e| fail("cannot write ActiveRuntime", e))?;
+        let listed = available_runtimes(root).iter().any(|m| same_path(m, manifest));
+        if !listed {
+            let zero = 0u32.to_le_bytes();
+            let r = unsafe { RegSetValueExW(avail.0, &HSTRING::from(manifest), None, REG_DWORD, Some(&zero)) };
+            if r != ERROR_SUCCESS {
+                return Err(fail("cannot add it to AvailableRuntimes", r));
+            }
+        }
+        Ok(())
+    }
+
+    fn previous_key(root: &Root) -> String {
+        match root {
+            Root::Machine => PREVIOUS_KEY.to_string(),
+            Root::Test(k) => k.clone(),
+        }
+    }
+
+    /// The `ActiveRuntime` before the last switch (this user's HKCU).
+    pub fn previous_runtime(root: &Root) -> Option<String> {
+        let k = open(HKEY_CURRENT_USER, &previous_key(root), KEY_READ).ok()?;
+        get_string(&k, PREVIOUS_VALUE)
+    }
+
+    pub fn save_previous(root: &Root, manifest: &str) -> Result<(), String> {
+        let key = previous_key(root);
+        let k = create(HKEY_CURRENT_USER, &key, KEY_READ | KEY_SET_VALUE)
+            .map_err(|e| format!(r"cannot open HKCU\{key}: {}", message(e)))?;
+        set_string(&k, PREVIOUS_VALUE, manifest).map_err(|e| format!("cannot save the previous runtime: {}", message(e)))
     }
 
     pub const REQUEST: &str = "switch-request.txt";
@@ -184,41 +434,83 @@ mod win {
         Err("the launcher's helper did not answer (is xrmimic-launch watch running?)".into())
     }
 
-    /// An elevated `reg add`, so Windows asks the user (UAC) every time.
+    /// `xrmimic-select.exe` beside this process's exe or in `XRMIMIC_HOME`.
+    fn selector() -> Option<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
+            dirs.push(d);
+        }
+        if let Some(h) = std::env::var_os("XRMIMIC_HOME") {
+            dirs.push(PathBuf::from(h));
+        }
+        dirs.into_iter().map(|d| d.join("xrmimic-select.exe")).find(|p| p.is_file())
+    }
+
+    /// Switch, Windows asking the user (UAC) every time: through
+    /// `xrmimic-select --set` when it is at hand (which also keeps the
+    /// previous runtime and lets Chrome's sandbox read XRMimic), else an
+    /// elevated `reg add`.
     pub fn set_active_elevated(manifest: &str) -> Result<(), String> {
-        let params = format!(r#"add "HKLM\{KEY}" /v ActiveRuntime /t REG_EXPAND_SZ /d "{manifest}" /f /reg:64"#);
+        let previous = active_runtime();
+        if let Some(exe) = selector() {
+            let out = std::process::Command::new(&exe)
+                .arg("--set")
+                .arg(manifest)
+                .output()
+                .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+            if !out.status.success() {
+                let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(if msg.is_empty() { format!("xrmimic-select exited with {}", out.status) } else { msg });
+            }
+        } else {
+            let params = format!(r#"add "HKLM\{KEY}" /v ActiveRuntime /t REG_SZ /d "{manifest}" /f /reg:64"#);
+            match run_elevated(&HSTRING::from("reg.exe"), &params, true)? {
+                0 => {}
+                code => return Err(format!("reg.exe exited with {code}")),
+            }
+        }
+        xlog!("ActiveRuntime changed: {previous:?} -> {manifest}");
+        Ok(())
+    }
+
+    /// Run `file` elevated ("runas": Windows asks the user) and wait for it.
+    /// Ok(its exit code); Err when it did not start (e.g. the user said no).
+    pub fn run_elevated(file: &HSTRING, params: &str, hide: bool) -> Result<u32, String> {
         let verb = HSTRING::from("runas");
-        let file = HSTRING::from("reg.exe");
-        let params_w = HSTRING::from(params.as_str());
+        let params_w = HSTRING::from(params);
         let mut info = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOCLOSEPROCESS,
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(file.as_ptr()),
             lpParameters: PCWSTR(params_w.as_ptr()),
-            nShow: SW_HIDE.0,
+            nShow: if hide { SW_HIDE.0 } else { SW_SHOWNORMAL.0 },
             ..Default::default()
         };
-        let previous = active_runtime();
         unsafe {
-            ShellExecuteExW(&mut info).map_err(|e| format!("not switched: {e}"))?;
+            if let Err(e) = ShellExecuteExW(&mut info) {
+                return Err(if e.code() == ERROR_CANCELLED.to_hresult() {
+                    "cancelled: Windows did not get administrator approval".into()
+                } else {
+                    format!("not switched: {}", e.message())
+                });
+            }
             let mut code = 1u32;
             if !info.hProcess.is_invalid() {
                 WaitForSingleObject(info.hProcess, INFINITE);
                 let _ = GetExitCodeProcess(info.hProcess, &mut code);
                 let _ = CloseHandle(info.hProcess);
             }
-            if code != 0 {
-                return Err(format!("reg.exe exited with {code}"));
-            }
+            Ok(code)
         }
-        xlog!("ActiveRuntime changed: {previous:?} -> {manifest}");
-        Ok(())
     }
 }
 
 #[cfg(windows)]
-pub use win::{list, set_active, set_active_elevated, REQUEST, RESULT};
+pub use win::{
+    active_runtime, active_runtime_in, available_runtimes, available_runtimes_32_only, list, list_with, previous_runtime, run_elevated, save_previous,
+    set_active, set_active_elevated, write_active, WriteError, REQUEST, RESULT,
+};
 
 #[cfg(test)]
 mod tests {
@@ -229,6 +521,52 @@ mod tests {
         let j = r#"{ "file_format_version": "1.0.0", "runtime": { "name": "Oculus", "library_path": "x.dll" } }"#;
         assert_eq!(manifest_name(j).as_deref(), Some("Oculus"));
         assert_eq!(manifest_name(r#"{"runtime":{"library_path":"x.dll"}}"#), None);
+        assert_eq!(manifest_name("not json"), None);
+        assert_eq!(manifest_name("\u{feff}{\"runtime\":{\"name\":\"BOM\"}}").as_deref(), Some("BOM"));
+    }
+
+    #[test]
+    fn reads_the_library_path() {
+        let j = r#"{ "runtime": { "name": "SteamVR", "library_path": "C:\\Steam\\bin\\vrclient_x64.dll" } }"#;
+        assert_eq!(manifest_library(j).as_deref(), Some(r"C:\Steam\bin\vrclient_x64.dll"));
+        assert_eq!(library_path(Path::new(r"E:\x\m.json"), j), Some(PathBuf::from(r"C:\Steam\bin\vrclient_x64.dll")));
+        let rel = r#"{ "runtime": { "name": "XRMimic", "library_path": "./xrmimic_runtime.dll" } }"#;
+        assert_eq!(
+            library_path(Path::new(r"E:\pkg\xrmimic.json"), rel),
+            Some(Path::new(r"E:\pkg").join("./xrmimic_runtime.dll"))
+        );
+        assert_eq!(manifest_library(r#"{"runtime":{"name":"x"}}"#), None);
+    }
+
+    #[test]
+    fn spots_problems_with_a_manifest() {
+        let dir = std::env::temp_dir().join(format!("xrmimic-manifest-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = dir.join("xrmimic.json");
+        let ms = m.display().to_string();
+        assert_eq!(manifest_problem(&dir.join("none.json").display().to_string()).as_deref(), Some("manifest not found"));
+        std::fs::write(&m, "{ nope").unwrap();
+        assert!(manifest_problem(&ms).unwrap().contains("not valid JSON"));
+        std::fs::write(&m, r#"{"runtime":{"name":"XRMimic"}}"#).unwrap();
+        assert!(manifest_problem(&ms).unwrap().contains("no runtime.library_path"));
+        std::fs::write(&m, r#"{"runtime":{"name":"XRMimic","library_path":"./xrmimic_runtime.dll"}}"#).unwrap();
+        assert!(manifest_problem(&ms).unwrap().contains("does not exist"));
+        std::fs::write(dir.join("xrmimic_runtime.dll"), b"MZ").unwrap();
+        assert_eq!(manifest_problem(&ms), None);
+        assert!(is_xrmimic(&ms, std::fs::read_to_string(&m).ok().as_deref()));
+        let steam = r#"{"runtime":{"name":"SteamVR","library_path":"vrclient_x64.dll"}}"#;
+        assert!(!is_xrmimic(r"C:\Steam\steamxr_win64.json", Some(steam)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_root_from_the_variable() {
+        assert_eq!(Root::parse(None), Root::Machine);
+        assert_eq!(Root::parse(Some("")), Root::Machine);
+        assert_eq!(Root::parse(Some("1")), Root::Test(TEST_ROOT_DEFAULT.into()));
+        assert_eq!(Root::parse(Some(r"HKCU\Software\X\1")), Root::Test(r"Software\X\1".into()));
+        assert_eq!(Root::parse(Some(r"HKEY_CURRENT_USER\Software\Y")), Root::Test(r"Software\Y".into()));
+        assert_eq!(Root::parse(Some(r"Software\Z\")), Root::Test(r"Software\Z".into()));
     }
 
     #[test]
@@ -247,5 +585,13 @@ mod tests {
         assert!(l[0].active && l[0].name == "XRMimic");
         assert!(!l[1].active && l[1].name == "Meta");
         assert!(l[0].label().starts_with('\u{25CF}'));
+    }
+
+    #[test]
+    fn list_names_unreadable_manifests_by_file() {
+        let c = vec![r"D:\gone\oculus_openxr_64.json".to_string()];
+        let l = build_list(&c, None, |_| None);
+        assert_eq!(l[0].name, "oculus_openxr_64");
+        assert!(!l[0].active);
     }
 }
