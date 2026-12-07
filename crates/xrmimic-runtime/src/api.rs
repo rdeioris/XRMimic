@@ -247,10 +247,23 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
         // Controllers put down or picked up: the interaction profile follows.
         let mine: Vec<u64> =
             rt.sessions.iter().filter(|(_, s)| s.instance == instance.into_raw()).map(|(k, _)| *k).collect();
-        let play_area = headset::device().play_area;
+        let device = headset::device();
+        let play_area = device.play_area;
         for s in mine {
             crate::input::refresh_profile(&mut rt, s, false);
             refresh_presence(&mut rt, s);
+            // The Device tab changed the field of view: so did the visibility mask.
+            let masks = session_has_extension(&rt, s, "XR_KHR_visibility_mask");
+            let sd = rt.sessions.get_mut(&s).unwrap();
+            if sd.mask_fov != device.left_fov {
+                sd.mask_fov = device.left_fov;
+                let instance = sd.instance;
+                if masks {
+                    for view in 0..2 {
+                        rt.push_event(instance, Event::VisibilityMaskChanged { session: s, view });
+                    }
+                }
+            }
             // The Device tab changed the play area: STAGE's bounds change.
             let sd = rt.sessions.get_mut(&s).unwrap();
             if sd.stage_bounds != play_area {
@@ -306,6 +319,16 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
                     is_user_present: present.into(),
                 });
                 xlog!("event: user {}", if present { "present" } else { "not present" });
+            }
+            Event::VisibilityMaskChanged { session, view } => {
+                (buf as *mut xr::EventDataVisibilityMaskChangedKHR).write(xr::EventDataVisibilityMaskChangedKHR {
+                    ty: xr::EventDataVisibilityMaskChangedKHR::TYPE,
+                    next: std::ptr::null(),
+                    session: xr::Session::from_raw(session),
+                    view_configuration_type: xr::ViewConfigurationType::PRIMARY_STEREO,
+                    view_index: view,
+                });
+                xlog!("event: visibility mask of view {view} changed");
             }
         }
         xr::Result::SUCCESS
@@ -499,6 +522,10 @@ pub unsafe extern "system" fn enumerate_views(
             return xr::Result::ERROR_SIZE_INSUFFICIENT;
         }
         let d = headset::device();
+        let epic = rt()
+            .instances
+            .get(&instance.into_raw())
+            .is_some_and(|i| i.extensions.iter().any(|e| e == "XR_EPIC_view_configuration_fov"));
         for i in 0..2 {
             let v = &mut *out.add(i);
             v.recommended_image_rect_width = d.eye_width;
@@ -507,6 +534,14 @@ pub unsafe extern "system" fn enumerate_views(
             v.max_image_rect_height = d.max_eye_height;
             v.recommended_swapchain_sample_count = 1;
             v.max_swapchain_sample_count = 4;
+            // XR_EPIC_view_configuration_fov: the device's field of view (it
+            // cannot change, so the most it allows is the same).
+            let f = find_in_chain(v.next as *const _, xr::StructureType::VIEW_CONFIGURATION_VIEW_FOV_EPIC)
+                as *mut xr::ViewConfigurationViewFovEPIC;
+            if epic && !f.is_null() {
+                (*f).recommended_fov = fov_xr(d.fov(i));
+                (*f).max_mutable_fov = fov_xr(d.fov(i));
+            }
         }
         xr::Result::SUCCESS
     })
@@ -644,6 +679,7 @@ pub unsafe extern "system" fn create_session(
                 dpad_prev: HashMap::new(),
                 presence: None,
                 stage_bounds: headset::device().play_area,
+                mask_fov: headset::device().left_fov,
             },
         );
         if in_process {
@@ -1210,6 +1246,19 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
         }
         let inverted_ok = session_has_extension(&rt, h, "XR_EXT_composition_layer_inverted_alpha");
         let inverted = |f: xr::CompositionLayerFlags| inverted_ok && f.contains(xr::CompositionLayerFlags::INVERTED_ALPHA);
+        // XR_KHR_composition_layer_color_scale_bias, chained on any layer.
+        let color_ok = session_has_extension(&rt, h, "XR_KHR_composition_layer_color_scale_bias");
+        let color = |next: *const std::ffi::c_void| -> Option<crate::shared::ScaleBias> {
+            if !color_ok {
+                return None;
+            }
+            let c = find_in_chain(next, xr::StructureType::COMPOSITION_LAYER_COLOR_SCALE_BIAS_KHR)
+                as *const xr::CompositionLayerColorScaleBiasKHR;
+            (!c.is_null()).then(|| {
+                let (s, b) = ((*c).color_scale, (*c).color_bias);
+                crate::shared::ScaleBias { scale: [s.r, s.g, s.b, s.a], bias: [b.r, b.g, b.b, b.a] }
+            })
+        };
         let mut blend = crate::shared::FrameBlend { env: info.environment_blend_mode.into_raw(), ..Default::default() };
         let mut eyes = Vec::new();
         // The projection layer's eye poses (STAGE space) and fields of view, and
@@ -1295,6 +1344,42 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                                 upper,
                                 lower,
                                 infinite,
+                                uv: [1.0, 1.0, 0.0, 0.0],
+                            },
+                        )
+                    })
+                }
+                xr::StructureType::COMPOSITION_LAYER_EQUIRECT_KHR => {
+                    // v1: scale and bias in texture space, drawn as the
+                    // equirect2 band they amount to (math::equirect1_band).
+                    let e = &*(l as *const xr::CompositionLayerEquirectKHR);
+                    let band = xrmimic_core::math::equirect1_band([e.scale.x, e.scale.y], [e.bias.x, e.bias.y]);
+                    let ok = !e.radius.is_nan() && e.radius >= 0.0 && band.is_some();
+                    if !ok {
+                        layer_dropped(
+                            "equirect",
+                            &format!(
+                                "radius {}, scale {:?}, bias {:?} (radius >= 0 and some of the texture on the sphere needed)",
+                                e.radius, e.scale, e.bias
+                            ),
+                        );
+                    }
+                    let infinite = e.radius == 0.0 || e.radius.is_infinite();
+                    band.filter(|_| ok).map(|b| {
+                        let turn = Pose::new(Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), b.yaw), Vec3::ZERO);
+                        (
+                            e.layer_flags,
+                            e.space,
+                            e.eye_visibility,
+                            e.sub_image,
+                            to_xr(&from_xr(&e.pose).compose(&turn)),
+                            crate::shared::Shape::Equirect {
+                                radius: if infinite { xrmimic_core::math::FAR_SPHERE_RADIUS } else { e.radius },
+                                h_angle: b.h_angle,
+                                upper: b.upper,
+                                lower: b.lower,
+                                infinite,
+                                uv: b.uv,
                             },
                         )
                     })
@@ -1368,6 +1453,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                         blend,
                         inverted: inverted(f),
                         depth_test,
+                        color: color((*l).next),
                     },
                 ));
                 continue;
@@ -1390,6 +1476,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                     Blend::Premultiplied
                 };
                 blend.inverted = inverted(f);
+                blend.color = color(p.next);
             }
             for v in 0..2 {
                 let view = &*p.views.add(v);
@@ -1523,4 +1610,62 @@ pub unsafe extern "system" fn locate_views(
             | xr::ViewStateFlags::POSITION_TRACKED;
         xr::Result::SUCCESS
     })
+}
+
+/// XR_KHR_visibility_mask: the simulated lenses' outline for one eye
+/// (xrmimic_core::mask), from the device's field of view.
+pub unsafe extern "system" fn get_visibility_mask(
+    session: xr::Session,
+    view_configuration_type: xr::ViewConfigurationType,
+    view_index: u32,
+    visibility_mask_type: xr::VisibilityMaskTypeKHR,
+    visibility_mask: *mut xr::VisibilityMaskKHR,
+) -> xr::Result {
+    crate::traced!(
+        "xrGetVisibilityMaskKHR",
+        [session, view_configuration_type, view_index, visibility_mask_type, visibility_mask],
+        || {
+            let rt = rt();
+            let h = session.into_raw();
+            if !rt.sessions.contains_key(&h) {
+                return xr::Result::ERROR_HANDLE_INVALID;
+            }
+            if !session_has_extension(&rt, h, "XR_KHR_visibility_mask") {
+                return xr::Result::ERROR_FUNCTION_UNSUPPORTED;
+            }
+            if view_configuration_type != xr::ViewConfigurationType::PRIMARY_STEREO {
+                return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
+            }
+            if view_index >= 2 || visibility_mask.is_null() {
+                return xr::Result::ERROR_VALIDATION_FAILURE;
+            }
+            let eye = view_index as usize;
+            let Some(m) = xrmimic_core::mask::mask(headset::device().fov(eye), eye, visibility_mask_type.into_raw()) else {
+                return xr::Result::ERROR_VALIDATION_FAILURE;
+            };
+            let out = &mut *visibility_mask;
+            out.vertex_count_output = m.vertices.len() as u32;
+            out.index_count_output = m.indices.len() as u32;
+            // A capacity of 0 asks for that array's size only.
+            let (vc, ic) = (out.vertex_capacity_input as usize, out.index_capacity_input as usize);
+            if (vc != 0 && vc < m.vertices.len()) || (ic != 0 && ic < m.indices.len()) {
+                return xr::Result::ERROR_SIZE_INSUFFICIENT;
+            }
+            if vc != 0 {
+                if out.vertices.is_null() {
+                    return xr::Result::ERROR_VALIDATION_FAILURE;
+                }
+                for (i, v) in m.vertices.iter().enumerate() {
+                    *out.vertices.add(i) = xr::Vector2f { x: v[0], y: v[1] };
+                }
+            }
+            if ic != 0 {
+                if out.indices.is_null() {
+                    return xr::Result::ERROR_VALIDATION_FAILURE;
+                }
+                std::ptr::copy_nonoverlapping(m.indices.as_ptr(), out.indices, m.indices.len());
+            }
+            xr::Result::SUCCESS
+        }
+    )
 }

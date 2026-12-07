@@ -36,6 +36,10 @@ pub const OPTIONAL_EXTENSIONS: &[(&str, u32, &str)] = &[
     ("XR_MSFT_hand_interaction", 1, "Microsoft hand interaction profile: select, squeeze"),
     ("XR_OCULUS_audio_device_guid", 1, "the headset's speakers and microphone: this PC's (Windows)"),
     ("XR_EXT_eye_gaze_interaction", 2, "eye gaze pose (POST /v1/eyes)"),
+    ("XR_KHR_visibility_mask", 2, "the lenses' outline (dimmed by Mask in the toolbar)"),
+    ("XR_EPIC_view_configuration_fov", 2, "field of view with the view configuration"),
+    ("XR_KHR_composition_layer_color_scale_bias", 5, "colour scale and bias on any layer"),
+    ("XR_KHR_composition_layer_equirect", 3, "equirect layers, v1 (scale and bias)"),
     ("XR_EXT_palm_pose", 3, "palm pose on every controller (palm_ext/pose)"),
     ("XR_EXT_user_presence", 1, "headset taken off / put on (P; POST /v1/presence)"),
     ("XR_KHR_binding_modification", 1, "binding modifications (needed for dpad bindings)"),
@@ -402,7 +406,8 @@ impl DeviceProfile {
 
 /// What a preset advertises: the floor and unbounded spaces, cylinder, equirect and cube
 /// layers (all drawn by xrmimic), depth with projection layers (shown by the
-/// window's Depth view), and the extension its own controllers need.
+/// window's Depth view), the visibility mask, the view configuration's field
+/// of view, colour scale and bias, and the extension its own controllers need.
 fn default_extensions(controllers: &str) -> Vec<String> {
     let mut v = vec![
         "XR_EXT_local_floor".to_string(),
@@ -412,6 +417,10 @@ fn default_extensions(controllers: &str) -> Vec<String> {
         "XR_KHR_composition_layer_cube".to_string(),
         "XR_KHR_composition_layer_depth".to_string(),
         "XR_FB_composition_layer_depth_test".to_string(),
+        "XR_KHR_visibility_mask".to_string(),
+        "XR_EPIC_view_configuration_fov".to_string(),
+        "XR_KHR_composition_layer_color_scale_bias".to_string(),
+        "XR_KHR_composition_layer_equirect".to_string(),
     ];
     if let Some((_, _, Some(ext))) = CONTROLLERS.iter().find(|(p, _, _)| *p == controllers) {
         v.push(ext.to_string());
@@ -493,6 +502,10 @@ mod tests {
                 "XR_KHR_composition_layer_cube",
                 "XR_KHR_composition_layer_depth",
                 "XR_FB_composition_layer_depth_test",
+                "XR_KHR_visibility_mask",
+                "XR_EPIC_view_configuration_fov",
+                "XR_KHR_composition_layer_color_scale_bias",
+                "XR_KHR_composition_layer_equirect",
                 "XR_EXT_hand_tracking",
                 "XR_EXT_hand_interaction",
                 "XR_OCULUS_audio_device_guid",

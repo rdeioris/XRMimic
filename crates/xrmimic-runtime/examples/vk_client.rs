@@ -9,6 +9,10 @@
 //!                      as Godot sends it: 4000 m at depth 0, 0.05 m at 1)
 //!   ... -- v1 [mode]  (XR_KHR_vulkan_enable, as Unreal uses it: the client
 //!                      makes its own instance and device)
+//!   ... -- formatlist (XR_KHR_vulkan_swapchain_format_list: R8G8B8A8_UNORM eye
+//!                      swapchains that list UNORM and SRGB, rendered through
+//!                      SRGB views by a render pass; the window must show the
+//!                      sRGB-encoded values, 188 for 0.5)
 //!
 //! It talks to the runtime directly (no loader) and makes its Vulkan instance
 //! and device through xrCreateVulkanInstanceKHR / xrCreateVulkanDeviceKHR, or
@@ -64,6 +68,7 @@ unsafe fn run() -> i32 {
     let depth16 = args.iter().any(|a| a == "depth16");
     let d32s8 = args.iter().any(|a| a == "depth32s8");
     let d24 = args.iter().any(|a| a == "depth24");
+    let format_list = args.iter().any(|a| a == "formatlist");
     let depth_mode = depth16 || d32s8 || d24 || args.iter().any(|a| a == "depth");
     // Linux: no window to photograph; the picture comes from the control API.
     let via_api = cfg!(not(windows));
@@ -119,7 +124,10 @@ unsafe fn run() -> i32 {
     // ------------------------------------------------ instance and system
     let create_instance = func!(xr::Instance::NULL, "xrCreateInstance", xr::pfn::CreateInstance);
     let vk_ext = if v1 { c"XR_KHR_vulkan_enable" } else { c"XR_KHR_vulkan_enable2" };
-    let exts = [vk_ext.as_ptr(), c"XR_KHR_composition_layer_depth".as_ptr()];
+    let mut exts = vec![vk_ext.as_ptr(), c"XR_KHR_composition_layer_depth".as_ptr()];
+    if format_list {
+        exts.push(c"XR_KHR_vulkan_swapchain_format_list".as_ptr());
+    }
     let mut app = xr::ApplicationInfo {
         application_name: [0; xr::MAX_APPLICATION_NAME_SIZE],
         application_version: 1,
@@ -364,10 +372,18 @@ unsafe fn run() -> i32 {
     println!("ok   swapchain formats are Vulkan formats: {formats:?}");
     const EYE: u32 = 256;
     const QUAD: u32 = 64;
-    let make_swapchain = |format: vk::Format, w: u32, samples: u32, usage: xr::SwapchainUsageFlags| {
+    // `formatlist`: the views the eyes' images will have.
+    let view_formats = [vk::Format::R8G8B8A8_UNORM.as_raw() as u32, vk::Format::R8G8B8A8_SRGB.as_raw() as u32];
+    let list = xr::VulkanSwapchainFormatListCreateInfoKHR {
+        ty: xr::VulkanSwapchainFormatListCreateInfoKHR::TYPE,
+        next: std::ptr::null(),
+        view_format_count: view_formats.len() as u32,
+        view_formats: view_formats.as_ptr(),
+    };
+    let make_swapchain = |format: vk::Format, w: u32, samples: u32, usage: xr::SwapchainUsageFlags, listed: bool| {
         let ci = xr::SwapchainCreateInfo {
             ty: xr::SwapchainCreateInfo::TYPE,
-            next: std::ptr::null(),
+            next: if listed { &list as *const _ as *const c_void } else { std::ptr::null() },
             create_flags: xr::SwapchainCreateFlags::EMPTY,
             usage_flags: usage | xr::SwapchainUsageFlags::TRANSFER_DST,
             format: format.as_raw() as i64,
@@ -391,13 +407,74 @@ unsafe fn run() -> i32 {
     };
     let samples = if msaa { 4 } else { 1 };
     let eyes: Vec<_> =
-        (0..2).map(|_| make_swapchain(colour, EYE, samples, xr::SwapchainUsageFlags::COLOR_ATTACHMENT)).collect();
+        (0..2).map(|_| make_swapchain(colour, EYE, samples, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, format_list)).collect();
     let depths: Vec<_> = if depth_mode {
-        (0..2).map(|_| make_swapchain(depth_format, EYE, 1, xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT)).collect()
+        (0..2).map(|_| make_swapchain(depth_format, EYE, 1, xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT, false)).collect()
     } else {
         Vec::new()
     };
-    let quad = make_swapchain(colour, QUAD, 1, xr::SwapchainUsageFlags::COLOR_ATTACHMENT);
+    let quad = make_swapchain(colour, QUAD, 1, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, false);
+
+    // `formatlist`: an SRGB view of every eye image, and a render pass that
+    // clears through it (values are written sRGB-encoded).
+    let srgb_pass = format_list.then(|| {
+        let attachment = [vk::AttachmentDescription::default()
+            .format(vk::Format::R8G8B8A8_SRGB)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let refs = [vk::AttachmentReference { attachment: 0, layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL }];
+        let subpass = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&refs)];
+        device
+            .create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachment).subpasses(&subpass), None)
+            .expect("vkCreateRenderPass")
+    });
+    let framebuffers: Vec<Vec<vk::Framebuffer>> = match srgb_pass {
+        Some(pass) => eyes
+            .iter()
+            .map(|(_, imgs)| {
+                imgs.iter()
+                    .map(|&image| {
+                        let view = device
+                            .create_image_view(
+                                &vk::ImageViewCreateInfo::default()
+                                    .image(image)
+                                    .view_type(vk::ImageViewType::TYPE_2D)
+                                    .format(vk::Format::R8G8B8A8_SRGB)
+                                    .subresource_range(vk::ImageSubresourceRange {
+                                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                                        base_mip_level: 0,
+                                        level_count: 1,
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    }),
+                                None,
+                            )
+                            .expect("an SRGB view of a UNORM swapchain image");
+                        let views = [view];
+                        device
+                            .create_framebuffer(
+                                &vk::FramebufferCreateInfo::default()
+                                    .render_pass(pass)
+                                    .attachments(&views)
+                                    .width(EYE)
+                                    .height(EYE)
+                                    .layers(1),
+                                None,
+                            )
+                            .expect("vkCreateFramebuffer")
+                    })
+                    .collect()
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    // Linear 0.5 through the SRGB view: 188 in the image (128 through a UNORM one).
+    let linear_patterns = [([0.5f32, 0.0, 0.0], [0.5f32, 0.5, 0.0]), ([0.0, 0.5, 0.0], [0.0, 0.5, 0.5])];
 
     // The eyes' pictures: top half and bottom half colours, in host buffers.
     let patterns = [([255u8, 0, 0], [255u8, 255, 0]), ([0u8, 255, 0], [0u8, 255, 255])];
@@ -561,6 +638,39 @@ unsafe fn run() -> i32 {
         device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
         for e in 0..2 {
             let img = eyes[e].1[eye_idx[e]];
+            if let Some(pass) = srgb_pass {
+                // Top half cleared by the pass, bottom half by a clear inside it.
+                let (top, bottom) = linear_patterns[e];
+                let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: EYE, height: EYE } };
+                let clear = [vk::ClearValue { color: vk::ClearColorValue { float32: [top[0], top[1], top[2], 1.0] } }];
+                device.cmd_begin_render_pass(
+                    cmd,
+                    &vk::RenderPassBeginInfo::default()
+                        .render_pass(pass)
+                        .framebuffer(framebuffers[e][eye_idx[e]])
+                        .render_area(area)
+                        .clear_values(&clear),
+                    vk::SubpassContents::INLINE,
+                );
+                device.cmd_clear_attachments(
+                    cmd,
+                    &[vk::ClearAttachment {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        color_attachment: 0,
+                        clear_value: vk::ClearValue { color: vk::ClearColorValue { float32: [bottom[0], bottom[1], bottom[2], 1.0] } },
+                    }],
+                    &[vk::ClearRect {
+                        rect: vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: (EYE / 2) as i32 },
+                            extent: vk::Extent2D { width: EYE, height: EYE / 2 },
+                        },
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }],
+                );
+                device.cmd_end_render_pass(cmd);
+                continue;
+            }
             barrier(to(img, colour_range, attach, dst));
             if msaa {
                 let (top, _) = patterns[e];
@@ -733,6 +843,12 @@ unsafe fn run() -> i32 {
         } else if msaa {
             expect(format!("{} eye (MSAA, resolved)", side[e]), at(e, 0.15, 0.15), patterns[e].0);
             expect(format!("{} eye, lower corner (MSAA)", side[e]), at(e, 0.85, 0.85), patterns[e].0);
+        } else if format_list {
+            // sRGB-encoded 0.5 is 188.
+            let enc = |c: [f32; 3]| c.map(|v| if v > 0.0 { 188u8 } else { 0 });
+            let (top, bottom) = linear_patterns[e];
+            expect(format!("{} eye, top half through the SRGB view", side[e]), at(e, 0.15, 0.15), enc(top));
+            expect(format!("{} eye, bottom half through the SRGB view", side[e]), at(e, 0.15, 0.85), enc(bottom));
         } else {
             expect(format!("{} eye, top half", side[e]), at(e, 0.15, 0.15), patterns[e].0);
             expect(format!("{} eye, bottom half", side[e]), at(e, 0.15, 0.85), patterns[e].1);

@@ -200,6 +200,7 @@ mod exports {
             "xrBeginFrame" => api::begin_frame as xr::pfn::BeginFrame,
             "xrEndFrame" => api::end_frame as xr::pfn::EndFrame,
             "xrLocateViews" => api::locate_views as xr::pfn::LocateViews,
+            "xrGetVisibilityMaskKHR" => api::get_visibility_mask as xr::pfn::GetVisibilityMaskKHR,
             "xrStringToPath" => input::string_to_path as xr::pfn::StringToPath,
             "xrPathToString" => input::path_to_string as xr::pfn::PathToString,
             "xrCreateActionSet" => input::create_action_set as xr::pfn::CreateActionSet,

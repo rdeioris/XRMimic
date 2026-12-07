@@ -17,6 +17,8 @@ pub enum Event {
     StageChanged { session: u64, time: i64 },
     /// XR_EXT_user_presence: the user put the headset on or took it off.
     UserPresence { session: u64, present: bool },
+    /// The field of view changed: so did this view's visibility mask.
+    VisibilityMaskChanged { session: u64, view: u32 },
 }
 
 /// XR_EXT_dpad_binding: what an app asked of one input in one action set.
@@ -108,6 +110,8 @@ pub struct SessionData {
     pub presence: Option<bool>,
     /// The play area the app was last told about (STAGE's bounds).
     pub stage_bounds: [f32; 2],
+    /// The field of view the app's visibility masks were made from (the left eye's).
+    pub mask_fov: xrmimic_core::math::Fov,
 }
 
 /// Where frame time goes, summed over a window of frames (ns).
@@ -232,7 +236,8 @@ impl Runtime {
                 Event::SessionState { session: s, .. }
                 | Event::ProfileChanged { session: s }
                 | Event::StageChanged { session: s, .. }
-                | Event::UserPresence { session: s, .. } => *s != session,
+                | Event::UserPresence { session: s, .. }
+                | Event::VisibilityMaskChanged { session: s, .. } => *s != session,
             });
         }
         crate::control::unregister(session);
