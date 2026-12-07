@@ -1,8 +1,9 @@
-//! Vulkan side: XR_KHR_vulkan_enable2. The runtime creates the app's
-//! VkInstance and VkDevice and hands out swapchain images made on that
-//! device. On Linux this is the whole backend (it can read a submitted frame
-//! back for tests, `XRMIMIC_CAPTURE`); on Windows crate::vkd3d takes the
-//! frames on to the D3D11 window.
+//! Vulkan side: XR_KHR_vulkan_enable2, where the runtime creates the app's
+//! VkInstance and VkDevice, and XR_KHR_vulkan_enable (v1), where the app
+//! creates them with the extensions listed here. Swapchain images are made
+//! on the app's device. On Linux this is the whole backend (it can read a
+//! submitted frame back for tests, `XRMIMIC_CAPTURE`); on Windows
+//! crate::vkd3d takes the frames on to the D3D11 window.
 #![cfg_attr(windows, allow(dead_code))]
 
 use crate::shared::Shared;
@@ -14,7 +15,21 @@ use std::ffi::{c_void, CStr};
 use std::sync::{Arc, Mutex};
 
 /// The extensions this backend adds (Linux; on Windows d3d.rs lists them).
-pub const EXTENSIONS: &[(&str, u32)] = &[("XR_KHR_vulkan_enable2", 2), ("XR_KHR_convert_timespec_time", 1)];
+pub const EXTENSIONS: &[(&str, u32)] =
+    &[("XR_KHR_vulkan_enable", 8), ("XR_KHR_vulkan_enable2", 2), ("XR_KHR_convert_timespec_time", 1)];
+
+/// XR_KHR_vulkan_enable: what the app must enable on the instance and device
+/// it creates (Windows: sharing frames with the D3D11 window).
+#[cfg(windows)]
+const V1_INSTANCE_EXTENSIONS: &str =
+    "VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities VK_KHR_get_physical_device_properties2";
+#[cfg(windows)]
+const V1_DEVICE_EXTENSIONS: &str = "VK_KHR_external_memory VK_KHR_external_memory_win32 VK_KHR_external_semaphore \
+     VK_KHR_external_semaphore_win32 VK_KHR_dedicated_allocation VK_KHR_get_memory_requirements2";
+#[cfg(not(windows))]
+const V1_INSTANCE_EXTENSIONS: &str = "";
+#[cfg(not(windows))]
+const V1_DEVICE_EXTENSIONS: &str = "";
 
 /// Formats offered to apps, preferred first (Chrome takes the first of
 /// BGRA sRGB, BGRA, RGBA sRGB, RGBA that it finds).
@@ -59,13 +74,25 @@ pub struct Slot {
     pub frames: u64,
 }
 
-/// The app's vkGetInstanceProcAddr and the instance created for it.
+/// The app's vkGetInstanceProcAddr and the instance created for it, and the
+/// device the runtime created (xrCreateVulkanDeviceKHR; null for v1 apps,
+/// which create their own).
 struct Globals {
     gipa: Option<vk::PFN_vkGetInstanceProcAddr>,
     instance: vk::Instance,
+    device: vk::Device,
 }
 
-static GLOBALS: Mutex<Globals> = Mutex::new(Globals { gipa: None, instance: vk::Instance::null() });
+static GLOBALS: Mutex<Globals> =
+    Mutex::new(Globals { gipa: None, instance: vk::Instance::null(), device: vk::Device::null() });
+
+/// The runtime created `device` (xrCreateVulkanDeviceKHR), so on Windows it
+/// has timeline semaphores; a v1 app's own device may not.
+#[cfg(windows)]
+pub fn runtime_created(device: vk::Device) -> bool {
+    let g = GLOBALS.lock().unwrap();
+    !device.is_null() && g.device == device
+}
 
 fn entry(gipa: Option<vk::PFN_vkGetInstanceProcAddr>) -> Option<ash::Entry> {
     match gipa {
@@ -89,6 +116,9 @@ pub fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
             "xrCreateVulkanInstanceKHR" => t(create_instance as xr::pfn::CreateVulkanInstanceKHR),
             "xrGetVulkanGraphicsDevice2KHR" => t(graphics_device as xr::pfn::GetVulkanGraphicsDevice2KHR),
             "xrCreateVulkanDeviceKHR" => t(create_device as xr::pfn::CreateVulkanDeviceKHR),
+            "xrGetVulkanInstanceExtensionsKHR" => t(instance_extensions as xr::pfn::GetVulkanInstanceExtensionsKHR),
+            "xrGetVulkanDeviceExtensionsKHR" => t(device_extensions as xr::pfn::GetVulkanDeviceExtensionsKHR),
+            "xrGetVulkanGraphicsDeviceKHR" => t(graphics_device_v1 as xr::pfn::GetVulkanGraphicsDeviceKHR),
             #[cfg(unix)]
             "xrConvertTimespecTimeToTimeKHR" => t(timespec_to_time as xr::pfn::ConvertTimespecTimeToTimeKHR),
             #[cfg(unix)]
@@ -138,9 +168,49 @@ unsafe extern "system" fn requirements(
         if let Some(e) = crate::api::check_system(instance, system) {
             return e;
         }
+        // XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR (v1) and ..._VULKAN2_KHR are one value.
+        if req.is_null() || (*req).ty != xr::StructureType::GRAPHICS_REQUIREMENTS_VULKAN_KHR {
+            return xr::Result::ERROR_VALIDATION_FAILURE;
+        }
         (*req).min_api_version_supported = xr::Version::new(1, 1, 0);
         (*req).max_api_version_supported = xr::Version::new(1, 4, 0);
         xr::Result::SUCCESS
+    })
+}
+
+/// A space-separated extension list, two-call idiom (the count includes the NUL).
+unsafe fn write_list(list: &str, capacity: u32, count: *mut u32, buffer: *mut std::ffi::c_char) -> xr::Result {
+    let bytes: Vec<std::ffi::c_char> = list.bytes().chain(std::iter::once(0)).map(|b| b as std::ffi::c_char).collect();
+    crate::api::fill(capacity, count, buffer, &bytes)
+}
+
+unsafe extern "system" fn instance_extensions(
+    instance: xr::Instance,
+    system: xr::SystemId,
+    capacity: u32,
+    count: *mut u32,
+    buffer: *mut std::ffi::c_char,
+) -> xr::Result {
+    crate::traced!("xrGetVulkanInstanceExtensionsKHR", [instance, system, capacity, count, buffer], || {
+        if let Some(e) = crate::api::check_system(instance, system) {
+            return e;
+        }
+        write_list(V1_INSTANCE_EXTENSIONS, capacity, count, buffer)
+    })
+}
+
+unsafe extern "system" fn device_extensions(
+    instance: xr::Instance,
+    system: xr::SystemId,
+    capacity: u32,
+    count: *mut u32,
+    buffer: *mut std::ffi::c_char,
+) -> xr::Result {
+    crate::traced!("xrGetVulkanDeviceExtensionsKHR", [instance, system, capacity, count, buffer], || {
+        if let Some(e) = crate::api::check_system(instance, system) {
+            return e;
+        }
+        write_list(V1_DEVICE_EXTENSIONS, capacity, count, buffer)
     })
 }
 
@@ -239,20 +309,43 @@ unsafe extern "system" fn graphics_device(
         if let Some(e) = crate::api::check_system(instance, (*info).system_id) {
             return e;
         }
-        let vk_instance = vk::Instance::from_raw((*info).vulkan_instance as u64);
-        let gipa = GLOBALS.lock().unwrap().gipa;
-        let Some(entry) = entry(gipa) else {
-            return xr::Result::ERROR_RUNTIME_FAILURE;
-        };
-        let inst = ash::Instance::load(entry.static_fn(), vk_instance);
-        match pick_physical_device(&inst) {
-            Some(d) => {
-                *out = d.as_raw() as *const c_void;
-                xr::Result::SUCCESS
-            }
-            None => xr::Result::ERROR_RUNTIME_FAILURE,
-        }
+        physical_device_for(vk::Instance::from_raw((*info).vulkan_instance as u64), out)
     })
+}
+
+/// XR_KHR_vulkan_enable: the GPU for the app's own VkInstance.
+unsafe extern "system" fn graphics_device_v1(
+    instance: xr::Instance,
+    system: xr::SystemId,
+    vk_instance: xr::platform::VkInstance,
+    out: *mut xr::platform::VkPhysicalDevice,
+) -> xr::Result {
+    crate::traced!("xrGetVulkanGraphicsDeviceKHR", [instance, system, out], || {
+        if let Some(e) = crate::api::check_system(instance, system) {
+            return e;
+        }
+        if vk_instance.is_null() || out.is_null() {
+            return xr::Result::ERROR_VALIDATION_FAILURE;
+        }
+        physical_device_for(vk::Instance::from_raw(vk_instance as u64), out)
+    })
+}
+
+unsafe fn physical_device_for(vk_instance: vk::Instance, out: *mut xr::platform::VkPhysicalDevice) -> xr::Result {
+    // v1 apps make their instance themselves: no gipa of theirs is known,
+    // so the Vulkan loader's is used.
+    let gipa = GLOBALS.lock().unwrap().gipa;
+    let Some(entry) = entry(gipa) else {
+        return xr::Result::ERROR_RUNTIME_FAILURE;
+    };
+    let inst = ash::Instance::load(entry.static_fn(), vk_instance);
+    match pick_physical_device(&inst) {
+        Some(d) => {
+            *out = d.as_raw() as *const c_void;
+            xr::Result::SUCCESS
+        }
+        None => xr::Result::ERROR_RUNTIME_FAILURE,
+    }
 }
 
 unsafe extern "system" fn create_device(
@@ -294,6 +387,9 @@ unsafe extern "system" fn create_device(
             &mut dev,
         );
         xlog!("vkCreateDevice for the app: extensions {exts:?} -> {r:?}");
+        if r == vk::Result::SUCCESS {
+            GLOBALS.lock().unwrap().device = dev;
+        }
         *vk_result = r.as_raw();
         *out = dev.as_raw() as *const c_void;
         xr::Result::SUCCESS
@@ -459,7 +555,12 @@ impl SessionGfx {
             return Err(xr::Result::ERROR_GRAPHICS_DEVICE_INVALID);
         }
         let b = &*(b as *const xr::GraphicsBindingVulkanKHR);
+        // v2: the gipa the app gave xrCreateVulkanInstanceKHR. v1 apps made
+        // their instance and device themselves: the Vulkan loader's.
         let gipa = GLOBALS.lock().unwrap().gipa;
+        if gipa.is_none() {
+            xlog!("session: the app's own Vulkan instance and device (XR_KHR_vulkan_enable), through the Vulkan loader");
+        }
         let entry = entry(gipa).ok_or(xr::Result::ERROR_RUNTIME_FAILURE)?;
         let inst = ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(b.instance as u64));
         let device = ash::Device::load(inst.fp_v1_0(), vk::Device::from_raw(b.device as u64));

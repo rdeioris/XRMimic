@@ -484,16 +484,21 @@ $env:XRMIMIC_SERVER = "local"
 
 ## Vulkan apps on Windows
 
-Besides `XR_KHR_D3D11_enable`, the Windows runtime offers
-`XR_KHR_vulkan_enable2`, so Vulkan-only engines such as Godot 4 and LÖVR can
-run against it.
+Besides `XR_KHR_D3D11_enable`, the Windows runtime offers both
+`XR_KHR_vulkan_enable` and `XR_KHR_vulkan_enable2`, so Vulkan engines such as
+Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
 
-- The app's Vulkan instance and device are created through
-  `xrCreateVulkanInstanceKHR` and `xrCreateVulkanDeviceKHR`. The physical
-  device is the GPU that D3D11 apps are told to use. XRMimic adds
+- v2: the app's Vulkan instance and device are created through
+  `xrCreateVulkanInstanceKHR` and `xrCreateVulkanDeviceKHR`. XRMimic adds
   `VK_KHR_external_memory_win32`, `VK_KHR_external_semaphore_win32` and
-  timeline semaphores to the device. Apps that create their device themselves
-  (`XR_KHR_vulkan_enable` v1) are not supported.
+  timeline semaphores to the device.
+- v1: the app creates its instance and device itself, with the extensions
+  `xrGetVulkanInstanceExtensionsKHR` and `xrGetVulkanDeviceExtensionsKHR`
+  list (external memory and semaphores, dedicated allocation). Its device
+  has no timeline semaphores, so the copies below are synchronised on the
+  CPU instead of through the shared fence.
+- Either way the physical device (`xrGetVulkanGraphicsDevice2KHR` or
+  `xrGetVulkanGraphicsDeviceKHR`) is the GPU that D3D11 apps are told to use.
 - The app renders into ordinary Vulkan swapchain images. At `xrEndFrame`,
   XRMimic copies the layers it uses (eyes, quads, depth) into D3D11 textures
   imported into the app's device. The copies run on the app's queue: MSAA
@@ -508,7 +513,8 @@ run against it.
   Vulkan client. With `XRMIMIC_TEST_SNAPSHOT=<out.bmp>` it checks the window's
   picture: `-- msaa`, `-- depth`, `-- depth16` and `-- depth32s8` (finite
   reversed Z, as Godot sends it) cover MSAA eyes and the
-  Depth view.
+  Depth view. `-- v1` (alone or with any of those) makes the client create its
+  own instance and device through `XR_KHR_vulkan_enable`.
 
 ## D3D12 apps on Windows
 

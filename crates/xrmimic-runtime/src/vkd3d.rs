@@ -7,6 +7,11 @@
 //! waits for it and then takes the proxies through the D3D11 path as if a
 //! D3D11 app had drawn them, so the window, its views and the server work
 //! unchanged.
+//!
+//! XR_KHR_vulkan_enable (v1) apps create their device themselves, without
+//! timeline semaphores, so the shared fence cannot be imported: the copies
+//! are waited for on the CPU (a VkFence), and the next copy waits on the CPU
+//! for the D3D11 fence to say the proxies have been read.
 
 use crate::d3d::{self, EyeSource, SessionGfx, SwapchainData};
 use crate::shared::Shared;
@@ -21,6 +26,7 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LE
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
 /// Command buffers in flight (one per frame).
 const IN_FLIGHT: usize = 3;
@@ -63,8 +69,12 @@ fn is_depth(f: vk::Format) -> bool {
 pub struct Bridge {
     vk: crate::vk::SessionGfx,
     mem_ext: ash::khr::external_memory_win32::Device,
+    /// The D3D11 fence imported as a timeline semaphore; null when the app
+    /// made the device (v1), and the sync is then on the CPU.
     semaphore: vk::Semaphore,
     fence: ID3D11Fence,
+    /// v1: signalled when the D3D11 fence reaches a value waited for.
+    event: HANDLE,
     ctx4: ID3D11DeviceContext4,
     cmds: [vk::CommandBuffer; IN_FLIGHT],
     done: [vk::Fence; IN_FLIGHT],
@@ -86,10 +96,15 @@ impl Drop for Bridge {
                 d.destroy_fence(f, None);
             }
             d.free_command_buffers(self.vk.pool, &self.cmds);
-            d.destroy_semaphore(self.semaphore, None);
+            if self.semaphore != vk::Semaphore::null() {
+                d.destroy_semaphore(self.semaphore, None);
+            }
             if let Some((b, m, _)) = self.staging.take() {
                 d.destroy_buffer(b, None);
                 d.free_memory(m, None);
+            }
+            if !self.event.is_invalid() {
+                let _ = CloseHandle(self.event);
             }
         }
     }
@@ -246,21 +261,35 @@ pub unsafe fn session(next: *const std::ffi::c_void, shared: Arc<Shared>) -> Res
     let (device, fence, handle) = runtime_device(luid).map_err(|e| fail("D3D11 side", &e))?;
 
     let d = &vkg.device;
-    let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-    let semaphore = d
-        .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None)
-        .map_err(|e| fail("timeline semaphore", &e))?;
-    let sem_ext = ash::khr::external_semaphore_win32::Device::new(&vkg.instance, d);
-    let imported = sem_ext.import_semaphore_win32_handle(
-        &vk::ImportSemaphoreWin32HandleInfoKHR::default()
-            .semaphore(semaphore)
-            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE)
-            .handle(handle.0 as isize),
-    );
-    let _ = CloseHandle(handle);
-    if let Err(e) = imported {
-        d.destroy_semaphore(semaphore, None);
-        return Err(fail("importing the D3D11 fence", &e));
+    // The runtime made the device (v2): it has timeline semaphores, and the
+    // D3D11 fence is imported as one. A v1 app's own device: CPU waits.
+    let timeline = crate::vk::runtime_created(d.handle());
+    let mut semaphore = vk::Semaphore::null();
+    let mut event = HANDLE::default();
+    if timeline {
+        let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+        semaphore = match d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = CloseHandle(handle);
+                return Err(fail("timeline semaphore", &e));
+            }
+        };
+        let sem_ext = ash::khr::external_semaphore_win32::Device::new(&vkg.instance, d);
+        let imported = sem_ext.import_semaphore_win32_handle(
+            &vk::ImportSemaphoreWin32HandleInfoKHR::default()
+                .semaphore(semaphore)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE)
+                .handle(handle.0 as isize),
+        );
+        let _ = CloseHandle(handle);
+        if let Err(e) = imported {
+            d.destroy_semaphore(semaphore, None);
+            return Err(fail("importing the D3D11 fence", &e));
+        }
+    } else {
+        let _ = CloseHandle(handle);
+        event = CreateEventW(None, false, false, None).map_err(|e| fail("fence event", &e))?;
     }
     let cmds: [vk::CommandBuffer; IN_FLIGHT] = d
         .allocate_command_buffers(
@@ -282,15 +311,17 @@ pub unsafe fn session(next: *const std::ffi::c_void, shared: Arc<Shared>) -> Res
     let mut gfx = SessionGfx::new(device, shared);
     let ctx4: ID3D11DeviceContext4 = gfx.context.cast().map_err(|e| fail("ID3D11DeviceContext4", &e))?;
     xlog!(
-        "Vulkan session: frames go through D3D11 on adapter {:#x}:{:#x} (shared textures and fence)",
+        "Vulkan session: frames go through D3D11 on adapter {:#x}:{:#x} (shared textures; {})",
         luid.HighPart,
-        luid.LowPart
+        luid.LowPart,
+        if timeline { "shared fence as a timeline semaphore" } else { "the app's own device: CPU waits" }
     );
     gfx.vk = Some(Box::new(Bridge {
         vk: vkg,
         mem_ext,
         semaphore,
         fence,
+        event,
         ctx4,
         cmds,
         done,
@@ -484,8 +515,11 @@ impl Bridge {
         }
         match unsafe { self.record_and_submit(&copies) } {
             Ok(v) => {
-                unsafe {
-                    let _ = self.ctx4.Wait(&self.fence, v);
+                // v1: the copies are already done (waited for on the CPU).
+                if self.timeline() {
+                    unsafe {
+                        let _ = self.ctx4.Wait(&self.fence, v);
+                    }
                 }
                 Some(v + 1)
             }
@@ -508,6 +542,21 @@ impl Bridge {
     unsafe fn gfx_flush(&self) {
         let ctx: ID3D11DeviceContext = self.ctx4.cast().unwrap();
         ctx.Flush();
+    }
+
+    /// The D3D11 fence is the app device's timeline semaphore (v2).
+    fn timeline(&self) -> bool {
+        self.semaphore != vk::Semaphore::null()
+    }
+
+    /// v1: block until the D3D11 side has read the proxies (its fence at `value`).
+    unsafe fn wait_read(&self, value: u64) {
+        if self.fence.GetCompletedValue() >= value {
+            return;
+        }
+        if self.fence.SetEventOnCompletion(value, self.event).is_ok() {
+            WaitForSingleObject(self.event, INFINITE);
+        }
     }
 
     unsafe fn record_and_submit(&mut self, copies: &[VkCopy]) -> Result<u64, vk::Result> {
@@ -702,8 +751,17 @@ impl Bridge {
         );
         d.end_command_buffer(cmd)?;
 
-        // Wait until the D3D11 side has read the last copies; signal this one.
         self.value = self.value.max(self.read) + 1;
+        if !self.timeline() {
+            // v1: the proxies are free once the D3D11 fence says so; the
+            // copies are then waited for here, so D3D11 reads them at once.
+            self.wait_read(self.read);
+            let cmds = [cmd];
+            d.queue_submit(self.vk.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.done[i])?;
+            d.wait_for_fences(&[self.done[i]], true, u64::MAX)?;
+            return Ok(self.value);
+        }
+        // Wait until the D3D11 side has read the last copies; signal this one.
         let waits = [self.read];
         let signals = [self.value];
         let mut timeline =

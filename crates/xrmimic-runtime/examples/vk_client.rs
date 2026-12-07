@@ -1,4 +1,4 @@
-//! A native Vulkan OpenXR client (XR_KHR_vulkan_enable2) for checking that a
+//! A native Vulkan OpenXR client (XR_KHR_vulkan_enable2, or v1) for checking that a
 //! Vulkan app's frames reach the headset window on Windows.
 //!
 //!   XRMIMIC_TEST_SNAPSHOT=<out.bmp> cargo run --release -p xrmimic-runtime --example vk_client
@@ -7,9 +7,13 @@
 //!   ... -- depth16    (the same with D16_UNORM)
 //!   ... -- depth32s8  (D32_SFLOAT_S8_UINT, the right eye with finite reversed Z
 //!                      as Godot sends it: 4000 m at depth 0, 0.05 m at 1)
+//!   ... -- v1 [mode]  (XR_KHR_vulkan_enable, as Unreal uses it: the client
+//!                      makes its own instance and device)
 //!
 //! It talks to the runtime directly (no loader) and makes its Vulkan instance
-//! and device through xrCreateVulkanInstanceKHR / xrCreateVulkanDeviceKHR.
+//! and device through xrCreateVulkanInstanceKHR / xrCreateVulkanDeviceKHR, or
+//! in `v1` mode itself, with the extensions xrGetVulkanInstanceExtensionsKHR /
+//! xrGetVulkanDeviceExtensionsKHR list and xrGetVulkanGraphicsDeviceKHR's GPU.
 //! Each eye is a 256 x 256 swapchain painted by buffer copies: the left eye
 //! red over yellow, the right eye green over cyan (so a picture upside down
 //! or with the eyes swapped is caught), and a blue quad layer 0.6 m wide sits
@@ -55,6 +59,7 @@ unsafe fn run() -> i32 {
     use xrmimic_core::math::{depth_shade, depth_value};
 
     let args: Vec<String> = std::env::args().collect();
+    let v1 = args.iter().any(|a| a == "v1");
     let msaa = args.iter().any(|a| a == "msaa");
     let depth16 = args.iter().any(|a| a == "depth16");
     let d32s8 = args.iter().any(|a| a == "depth32s8");
@@ -113,7 +118,8 @@ unsafe fn run() -> i32 {
 
     // ------------------------------------------------ instance and system
     let create_instance = func!(xr::Instance::NULL, "xrCreateInstance", xr::pfn::CreateInstance);
-    let exts = [c"XR_KHR_vulkan_enable2".as_ptr(), c"XR_KHR_composition_layer_depth".as_ptr()];
+    let vk_ext = if v1 { c"XR_KHR_vulkan_enable" } else { c"XR_KHR_vulkan_enable2" };
+    let exts = [vk_ext.as_ptr(), c"XR_KHR_composition_layer_depth".as_ptr()];
     let mut app = xr::ApplicationInfo {
         application_name: [0; xr::MAX_APPLICATION_NAME_SIZE],
         application_version: 1,
@@ -137,10 +143,11 @@ unsafe fn run() -> i32 {
     let mut inst = xr::Instance::NULL;
     check!(create_instance(&ci, &mut inst));
     let get_system = func!(inst, "xrGetSystem", xr::pfn::GetSystem);
-    let vk_reqs = func!(inst, "xrGetVulkanGraphicsRequirements2KHR", xr::pfn::GetVulkanGraphicsRequirements2KHR);
-    let create_vk_instance = func!(inst, "xrCreateVulkanInstanceKHR", xr::pfn::CreateVulkanInstanceKHR);
-    let get_vk_device = func!(inst, "xrGetVulkanGraphicsDevice2KHR", xr::pfn::GetVulkanGraphicsDevice2KHR);
-    let create_vk_device = func!(inst, "xrCreateVulkanDeviceKHR", xr::pfn::CreateVulkanDeviceKHR);
+    let vk_reqs = if v1 {
+        func!(inst, "xrGetVulkanGraphicsRequirementsKHR", xr::pfn::GetVulkanGraphicsRequirementsKHR)
+    } else {
+        func!(inst, "xrGetVulkanGraphicsRequirements2KHR", xr::pfn::GetVulkanGraphicsRequirements2KHR)
+    };
     let create_session = func!(inst, "xrCreateSession", xr::pfn::CreateSession);
     let poll_event = func!(inst, "xrPollEvent", xr::pfn::PollEvent);
     let begin_session = func!(inst, "xrBeginSession", xr::pfn::BeginSession);
@@ -171,56 +178,102 @@ unsafe fn run() -> i32 {
     gr.ty = xr::GraphicsRequirementsVulkanKHR::TYPE;
     check!(vk_reqs(inst, system, &mut gr));
 
-    // ------------------------------------------------ Vulkan through the runtime
+    // ------------------------------------------------ Vulkan instance and device
     let entry = ash::Entry::load().expect("vulkan-1.dll");
     let vk_gipa: xr::platform::VkGetInstanceProcAddr = std::mem::transmute(entry.static_fn().get_instance_proc_addr);
     let app_info = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 1, 0));
-    let vk_ici = vk::InstanceCreateInfo::default().application_info(&app_info);
-    let xr_ici = xr::VulkanInstanceCreateInfoKHR {
-        ty: xr::VulkanInstanceCreateInfoKHR::TYPE,
-        next: std::ptr::null(),
-        system_id: system,
-        create_flags: xr::VulkanInstanceCreateFlagsKHR::EMPTY,
-        pfn_get_instance_proc_addr: Some(vk_gipa),
-        vulkan_create_info: &vk_ici as *const _ as *const c_void,
-        vulkan_allocator: std::ptr::null(),
+    let graphics_family = |instance: &ash::Instance, physical: vk::PhysicalDevice| {
+        instance
+            .get_physical_device_queue_family_properties(physical)
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .expect("a graphics queue") as u32
     };
-    let mut raw_instance: xr::platform::VkInstance = std::ptr::null();
-    let mut vk_result: xr::platform::VkResult = 0;
-    check!(create_vk_instance(inst, &xr_ici, &mut raw_instance, &mut vk_result));
-    assert_eq!(vk_result, 0, "vkCreateInstance");
-    let instance = ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(raw_instance as u64));
-    let dgi = xr::VulkanGraphicsDeviceGetInfoKHR {
-        ty: xr::VulkanGraphicsDeviceGetInfoKHR::TYPE,
-        next: std::ptr::null(),
-        system_id: system,
-        vulkan_instance: raw_instance,
-    };
-    let mut raw_physical: xr::platform::VkPhysicalDevice = std::ptr::null();
-    check!(get_vk_device(inst, &dgi, &mut raw_physical));
-    let physical = vk::PhysicalDevice::from_raw(raw_physical as u64);
-    let family = instance
-        .get_physical_device_queue_family_properties(physical)
-        .iter()
-        .position(|q| q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-        .expect("a graphics queue") as u32;
     let priorities = [1.0f32];
-    let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
-    let vk_dci = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
-    let xr_dci = xr::VulkanDeviceCreateInfoKHR {
-        ty: xr::VulkanDeviceCreateInfoKHR::TYPE,
-        next: std::ptr::null(),
-        system_id: system,
-        create_flags: xr::VulkanDeviceCreateFlagsKHR::EMPTY,
-        pfn_get_instance_proc_addr: Some(vk_gipa),
-        vulkan_physical_device: raw_physical,
-        vulkan_create_info: &vk_dci as *const _ as *const c_void,
-        vulkan_allocator: std::ptr::null(),
+    let (instance, raw_physical, device, family) = if v1 {
+        // XR_KHR_vulkan_enable: the client makes both itself, with the
+        // extensions the runtime lists.
+        let list = |f: xr::pfn::GetVulkanInstanceExtensionsKHR, what: &str| {
+            let mut n = 0u32;
+            check!(f(inst, system, 0, &mut n, std::ptr::null_mut()));
+            let mut buf = vec![0 as c_char; n as usize];
+            check!(f(inst, system, n, &mut n, buf.as_mut_ptr()));
+            assert!(n > 0 && buf[n as usize - 1] == 0, "{what}: the count includes the NUL");
+            let s = std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+            println!("ok   {what}: {s:?}");
+            s.split(' ').filter(|e| !e.is_empty()).map(|e| std::ffi::CString::new(e).unwrap()).collect::<Vec<_>>()
+        };
+        let inst_exts = list(
+            func!(inst, "xrGetVulkanInstanceExtensionsKHR", xr::pfn::GetVulkanInstanceExtensionsKHR),
+            "instance extensions",
+        );
+        let dev_exts = list(
+            func!(inst, "xrGetVulkanDeviceExtensionsKHR", xr::pfn::GetVulkanDeviceExtensionsKHR),
+            "device extensions",
+        );
+        let get_vk_device = func!(inst, "xrGetVulkanGraphicsDeviceKHR", xr::pfn::GetVulkanGraphicsDeviceKHR);
+        let ptrs: Vec<*const c_char> = inst_exts.iter().map(|e| e.as_ptr()).collect();
+        let ici = vk::InstanceCreateInfo::default().application_info(&app_info).enabled_extension_names(&ptrs);
+        let instance = entry.create_instance(&ici, None).expect("vkCreateInstance");
+        let mut raw_physical: xr::platform::VkPhysicalDevice = std::ptr::null();
+        check!(get_vk_device(inst, system, instance.handle().as_raw() as xr::platform::VkInstance, &mut raw_physical));
+        let physical = vk::PhysicalDevice::from_raw(raw_physical as u64);
+        let family = graphics_family(&instance, physical);
+        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+        let ptrs: Vec<*const c_char> = dev_exts.iter().map(|e| e.as_ptr()).collect();
+        let dci = vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&ptrs);
+        let device = instance.create_device(physical, &dci, None).expect("vkCreateDevice");
+        (instance, raw_physical, device, family)
+    } else {
+        // XR_KHR_vulkan_enable2: the runtime makes both.
+        let create_vk_instance = func!(inst, "xrCreateVulkanInstanceKHR", xr::pfn::CreateVulkanInstanceKHR);
+        let get_vk_device = func!(inst, "xrGetVulkanGraphicsDevice2KHR", xr::pfn::GetVulkanGraphicsDevice2KHR);
+        let create_vk_device = func!(inst, "xrCreateVulkanDeviceKHR", xr::pfn::CreateVulkanDeviceKHR);
+        let vk_ici = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let xr_ici = xr::VulkanInstanceCreateInfoKHR {
+            ty: xr::VulkanInstanceCreateInfoKHR::TYPE,
+            next: std::ptr::null(),
+            system_id: system,
+            create_flags: xr::VulkanInstanceCreateFlagsKHR::EMPTY,
+            pfn_get_instance_proc_addr: Some(vk_gipa),
+            vulkan_create_info: &vk_ici as *const _ as *const c_void,
+            vulkan_allocator: std::ptr::null(),
+        };
+        let mut raw_instance: xr::platform::VkInstance = std::ptr::null();
+        let mut vk_result: xr::platform::VkResult = 0;
+        check!(create_vk_instance(inst, &xr_ici, &mut raw_instance, &mut vk_result));
+        assert_eq!(vk_result, 0, "vkCreateInstance");
+        let instance = ash::Instance::load(entry.static_fn(), vk::Instance::from_raw(raw_instance as u64));
+        let dgi = xr::VulkanGraphicsDeviceGetInfoKHR {
+            ty: xr::VulkanGraphicsDeviceGetInfoKHR::TYPE,
+            next: std::ptr::null(),
+            system_id: system,
+            vulkan_instance: raw_instance,
+        };
+        let mut raw_physical: xr::platform::VkPhysicalDevice = std::ptr::null();
+        check!(get_vk_device(inst, &dgi, &mut raw_physical));
+        let family = graphics_family(&instance, vk::PhysicalDevice::from_raw(raw_physical as u64));
+        let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
+        let vk_dci = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        let xr_dci = xr::VulkanDeviceCreateInfoKHR {
+            ty: xr::VulkanDeviceCreateInfoKHR::TYPE,
+            next: std::ptr::null(),
+            system_id: system,
+            create_flags: xr::VulkanDeviceCreateFlagsKHR::EMPTY,
+            pfn_get_instance_proc_addr: Some(vk_gipa),
+            vulkan_physical_device: raw_physical,
+            vulkan_create_info: &vk_dci as *const _ as *const c_void,
+            vulkan_allocator: std::ptr::null(),
+        };
+        let mut raw_device: xr::platform::VkDevice = std::ptr::null();
+        check!(create_vk_device(inst, &xr_dci, &mut raw_device, &mut vk_result));
+        assert_eq!(vk_result, 0, "vkCreateDevice");
+        let device = ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(raw_device as u64));
+        (instance, raw_physical, device, family)
     };
-    let mut raw_device: xr::platform::VkDevice = std::ptr::null();
-    check!(create_vk_device(inst, &xr_dci, &mut raw_device, &mut vk_result));
-    assert_eq!(vk_result, 0, "vkCreateDevice");
-    let device = ash::Device::load(instance.fp_v1_0(), vk::Device::from_raw(raw_device as u64));
+    let raw_instance = instance.handle().as_raw() as xr::platform::VkInstance;
+    let raw_device = device.handle().as_raw() as xr::platform::VkDevice;
+    let physical = vk::PhysicalDevice::from_raw(raw_physical as u64);
     let queue = device.get_device_queue(family, 0);
     let mem_props = instance.get_physical_device_memory_properties(physical);
     let pool = device

@@ -19,7 +19,9 @@ pub const EXTENSIONS: &[(&str, u32)] = &[
     ("XR_KHR_D3D11_enable", 9),
     // D3D12 apps: their frames reach the window through crate::d3d12.
     ("XR_KHR_D3D12_enable", 9),
-    // Vulkan apps: their frames reach the window through crate::vkd3d.
+    // Vulkan apps: their frames reach the window through crate::vkd3d. v1
+    // apps (Unreal) create their own instance and device.
+    ("XR_KHR_vulkan_enable", 8),
     ("XR_KHR_vulkan_enable2", 2),
     ("XR_KHR_win32_convert_performance_counter_time", 1),
 ];
