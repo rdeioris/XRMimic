@@ -155,6 +155,41 @@ nearer), so a panel behind a wall the app drew is hidden by it. Without depth
 from that eye the layer is drawn over as usual. `depthMask` is accepted; layers
 write no depth of their own.
 
+**Mask** (toolbar checkbox, on by default): dims, in the normal view, what
+each eye's lenses would hide, the part of the picture outside the
+visibility mask the runtime gives apps (`XR_KHR_visibility_mask`), so you
+see what the app need not draw (and what a headset would not show). The
+mask comes from the device's field of view: per eye, the ellipse inscribed
+in its tangent rectangle with the lower corner on the nose side cut off.
+`xrGetVisibilityMaskKHR` returns it for both views of PRIMARY_STEREO as a
+hidden triangle mesh, a visible triangle mesh and a line loop, in view-space
+tangent coordinates (z = -1), counter-clockwise, all from the same outline;
+when the Device tab changes the field of view, sessions that enabled the
+extension get `XrEventDataVisibilityMaskChangedKHR` for each view. The
+Centre, Reproject and Depth views draw no mask. Tests that photograph the
+window start with it off (`XRMIMIC_TEST_MASK=1` turns it on).
+
+**Colour scale and bias** (`XR_KHR_composition_layer_color_scale_bias`):
+an `XrCompositionLayerColorScaleBiasKHR` chained on any layer (projection,
+quad, cylinder, equirect or cube) changes its colour as the window
+composites it: colour * scale + bias, on RGBA as sampled (after an inverted
+alpha is turned back), before the layer is blended. It travels with the
+frame to `xrmimic-server`.
+
+**Equirect layers, v1** (`XR_KHR_composition_layer_equirect`): the older
+`XrCompositionLayerEquirectKHR` gives a radius and a scale and bias in
+texture space (the whole sphere maps to (0, 0)..(1, 1), straight ahead at
+u = 0.5, straight up at v = 0; the texture is read at uv * scale + bias).
+The window draws it as the equirect2 band it amounts to: the part of the
+sphere whose texture coordinates fall inside the image, turned to its centre;
+where the scale is negative or the image covers less than that band, the
+shader reads the texture through the same scale and bias.
+
+**The view configuration's field of view** (`XR_EPIC_view_configuration_fov`):
+`xrEnumerateViewConfigurationViews` fills a chained
+`XrViewConfigurationViewFovEPIC` with each eye's field of view from the
+device (recommended and maximum alike: it cannot change).
+
 A native 3D scene to look at it with, depth included (a room with a table,
 pillars, far boxes, a cube 35 cm and a rod 50 cm from the eyes; WASD and
 the mouse move you; it runs until the window is closed):
@@ -171,7 +206,7 @@ outlines), 2.5% without (the near objects and the table's edges shift).
 ### The window
 
 The headset view is always on the left, with the runtime list and the
-**Reproject**, **Depth** and **Centre** checkboxes above it. On the right a panel holds three
+**Mask**, **Reproject**, **Depth** and **Centre** checkboxes above it. On the right a panel holds three
 tabs, **Logs**, **Device** and **Input** (Input first); untick **Panel** to give
 the view the whole window. A click in the panel hands the keys back to the
 view, so WASD keeps working.
@@ -324,9 +359,13 @@ and no bounds), the Quest 3 / Quest Pro / Reverb G2 controller
 extensions, the cylinder, equirect and cube layer extensions (drawn), the
 depth layer extension (shown by the Depth checkbox, used by Centre and
 Reproject), depth-tested layers, hand tracking and the hand profiles, the
-headset's audio devices and eye gaze (`XR_EXT_eye_gaze_interaction`, ticked
-for the Quest Pro). Each preset ticks the
-floor and unbounded spaces, the three layer shapes, depth and its own controllers' extension. Chrome reads the list once per OpenXR instance, which on Windows
+headset's audio devices, eye gaze (`XR_EXT_eye_gaze_interaction`, ticked
+for the Quest Pro), the visibility mask (`XR_KHR_visibility_mask` v2, shown by
+Mask), the view configuration's field of view (`XR_EPIC_view_configuration_fov`
+v2), colour scale and bias (`XR_KHR_composition_layer_color_scale_bias` v5)
+and v1 equirect layers (`XR_KHR_composition_layer_equirect` v3). Each preset ticks the
+floor and unbounded spaces, the layer shapes, depth, the visibility mask, the
+field of view, colour scale and bias and its own controllers' extension. Chrome reads the list once per OpenXR instance, which on Windows
 lives as long as Chrome, so extension changes apply after restarting Chrome.
 Chrome enables what it knows of the list, and WebXR features follow from that
 and Chrome's version: unticking `XR_EXT_local_floor` does not take `local-floor`
@@ -559,12 +598,21 @@ Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
 - Formats: `B8G8R8A8` and `R8G8B8A8` (UNORM and sRGB), `R16G16B16A16_SFLOAT`,
   and for depth `D32_SFLOAT`, `D16_UNORM` and `D32_SFLOAT_S8_UINT`.
   `D24_UNORM_S8_UINT` and MSAA depth swapchains are not offered yet.
+- `XR_KHR_vulkan_swapchain_format_list` (v4, offered wherever Vulkan is, on
+  Windows and Linux): an `XrVulkanSwapchainFormatListCreateInfoKHR` chained on
+  `xrCreateSwapchain` makes the images `MUTABLE_FORMAT`, with a
+  `VkImageFormatListCreateInfo` listing those formats (on Vulkan 1.2 GPUs), so
+  the app can view a UNORM swapchain as sRGB. Formats of another size class
+  are refused (`XR_ERROR_VALIDATION_FAILURE`).
 - `cargo run --release -p xrmimic-runtime --example vk_client` is a small
   Vulkan client. With `XRMIMIC_TEST_SNAPSHOT=<out.bmp>` it checks the window's
   picture: `-- msaa`, `-- depth`, `-- depth16` and `-- depth32s8` (finite
   reversed Z, as Godot sends it) cover MSAA eyes and the
   Depth view. `-- v1` (alone or with any of those) makes the client create its
-  own instance and device through `XR_KHR_vulkan_enable`.
+  own instance and device through `XR_KHR_vulkan_enable`. `-- formatlist`
+  makes R8G8B8A8_UNORM eye swapchains that list UNORM and SRGB, clears them
+  through SRGB views in a render pass, and checks the window shows the
+  sRGB-encoded values (188 for 0.5, where a UNORM view would give 128).
 
 ## D3D12 apps on Windows
 
@@ -594,12 +642,13 @@ node tools\smoke\smoke.mjs
 `tests/xrmimic_test.py` checks every feature from Python with nothing but the
 standard library: `ctypes` loads `xrmimic_runtime.dll` the way the OpenXR
 loader does, makes a D3D11 device through `d3d11.dll`, and renders with plain
-clears and texture uploads; `unittest` runs 19 tests (about a minute), each
+clears and texture uploads; `unittest` runs 27 tests (about a minute and a half), each
 in its own process because XRMimic reads some settings once per process. They
 cover the API (extensions, properties, strings and paths, the session's
 states, reference spaces and STAGE bounds, swapchain formats and the errors a
 runtime must give, frame pacing, time conversion, actions, bound sources,
-haptics), the simulated head motion, a controller put down by itself, the
+haptics, the visibility mask's three meshes per eye and its change event,
+the EPIC field of view), the simulated head motion, a controller put down by itself, the
 Input tab, hands, a device preset and a play-area change, and in the window's
 snapshots: projection, quad (both eyes, one eye), cylinder, equirect and cube
 layers, MSAA colour and depth, the Depth and Centre views, reprojection with
@@ -667,6 +716,15 @@ half shows the backdrop; `-- passthrough-additive` checks ADDITIVE adds the
 backdrop to the red, and `-- passthrough-inverted` sends the alphas inverted
 (`XR_EXT_composition_layer_inverted_alpha`). Run them with
 `XRMIMIC_PASSTHROUGH_CAMERA=off` so the picture does not depend on a camera.
+`-- mask` turns the window's Mask on, sends the blue projection layer alone,
+asks the runtime for each eye's line loop (`xrGetVisibilityMaskKHR`) and
+checks a grid of points: blue inside the loop, dimmed to 40% outside it.
+`-- scalebias` chains `XrCompositionLayerColorScaleBiasKHR` on quad A (scale
+(0.5, 1, 1, 1), bias (0, 0, 0.5, 0): its yellow and red become (128, 255, 128)
+and (128, 0, 128)) and on the projection layer (blue to (64, 0, 128)).
+`-- equirect1` sends the equirect band as an `XR_KHR_composition_layer_equirect`
+(v1) layer, its angles turned into a scale and bias, and runs the same checks:
+it must land where the equirect2 layer does.
 `msaa` added to any mode makes every swapchain
 but the cube map 4x MSAA, colour and depth, and the same checks must pass.
 
@@ -692,7 +750,8 @@ action refused), STAGE's bounds, and that a controller put down by itself
   the room); Linux draws no backdrop.
 - Layers drawn in the headset window: one projection layer and up to eight
   quad, cylinder, equirect and cube layers in submission order (opaque,
-  premultiplied or straight alpha, per-eye visibility), drawn from the eye
+  premultiplied or straight alpha, per-eye visibility, colour scale and
+  bias; equirect layers v1 or v2), drawn from the eye
   poses of the frame they came with. An equirect layer at infinity (radius 0
   or +inf) and every cube layer are drawn 500 m away, centred on each eye;
   cube maps use the standard Vulkan / D3D face lookup. Quad, cylinder and
