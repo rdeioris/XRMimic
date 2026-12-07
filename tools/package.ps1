@@ -1,0 +1,61 @@
+# Build the Windows package: XRMimic-<version>-windows-x64.zip in target\package.
+#
+#   .\tools\package.ps1 [-NoBuild]
+#
+# The package is a flat folder that works where it is unzipped: the runtime and
+# its manifest, the helper and the server, the two launch scripts, the WebXR test
+# page, a small native demo, the README and the licences.
+param([switch]$NoBuild)
+$ErrorActionPreference = "Stop"
+$root = Split-Path $PSScriptRoot -Parent
+Push-Location $root
+try {
+    $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+    if (-not $NoBuild) {
+        cargo build --release
+        if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+        cargo build --release -p xrmimic-runtime --example scene
+        if ($LASTEXITCODE -ne 0) { throw "cargo build of the demo failed" }
+    }
+    $name = "XRMimic-$version-windows-x64"
+    $out = Join-Path $root "target\package"
+    $stage = Join-Path $out $name
+    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+    New-Item -ItemType Directory -Force $stage | Out-Null
+
+    $rel = Join-Path $root "target\release"
+    Copy-Item (Join-Path $rel "xrmimic_runtime.dll") $stage
+    Copy-Item (Join-Path $rel "xrmimic-launch.exe") $stage
+    Copy-Item (Join-Path $rel "xrmimic-server.exe") $stage
+    Copy-Item (Join-Path $rel "examples\scene.exe") (Join-Path $stage "xrmimic-demo.exe")
+    Copy-Item xrmimic-chrome.ps1, xrmimic-run.ps1, README.md, LICENSE-MIT, LICENSE-APACHE $stage
+    New-Item -ItemType Directory -Force (Join-Path $stage "tools") | Out-Null
+    Copy-Item -Recurse tools\testpage (Join-Path $stage "tools\testpage")
+    # The manifest: the runtime next to it (the loader reads the path relative to the file).
+    @'
+{
+    "file_format_version": "1.0.0",
+    "runtime": { "name": "XRMimic", "library_path": "./xrmimic_runtime.dll" }
+}
+'@ | Set-Content -Encoding ascii (Join-Path $stage "xrmimic.json")
+    @"
+XRMimic $version for Windows x64: an OpenXR runtime that simulates a headset.
+
+  xrmimic-demo.exe         a small native VR scene: run it to see the headset window
+  xrmimic-run.ps1 <app>    run any OpenXR app (Unreal, Unity, Godot, ...) on XRMimic
+  xrmimic-chrome.ps1       Chrome with WebXR on XRMimic (the test page, or -Url <page>)
+  xrmimic.json             the runtime's manifest, for XR_RUNTIME_JSON
+  xrmimic-server.exe       the headset in a process of its own (XRMIMIC_SERVER=local)
+
+PowerShell may need: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+Everything else is in README.md.
+"@ | Set-Content -Encoding utf8 (Join-Path $stage "READ ME FIRST.txt")
+
+    $zip = Join-Path $out "$name.zip"
+    if (Test-Path $zip) { Remove-Item -Force $zip }
+    Compress-Archive -Path $stage -DestinationPath $zip
+    $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+    "$zip ($size MB)"
+} finally {
+    Pop-Location
+}

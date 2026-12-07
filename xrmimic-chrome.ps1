@@ -18,8 +18,11 @@ param(
     [switch]$NoSandbox
 )
 
-$dll = Join-Path $PSScriptRoot "target\release\xrmimic_runtime.dll"
-$helper = Join-Path $PSScriptRoot "target\release\xrmimic-launch.exe"
+# The binaries: next to this script in a release package, or in a checkout's build.
+$bin = $PSScriptRoot
+if (-not (Test-Path (Join-Path $bin "xrmimic_runtime.dll"))) { $bin = Join-Path $PSScriptRoot "target\release" }
+$dll = Join-Path $bin "xrmimic_runtime.dll"
+$helper = Join-Path $bin "xrmimic-launch.exe"
 if (-not (Test-Path $dll) -or -not (Test-Path $helper)) {
     Write-Error "Not built: run 'cargo build --release' in $PSScriptRoot"
     exit 1
