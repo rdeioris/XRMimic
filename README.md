@@ -758,7 +758,7 @@ so the same script on the same app sees the same frames every time.
 | `pixel(eye, x, y)` | `[r, g, b, a]` of the app's last frame (`eye`: 0 / 1 or `"left"` / `"right"`, pixels of that eye) |
 | `capture("eyes.png")` | the eyes side by side as PNG (`.bmp`: BMP); relative paths are next to the script |
 | `haptics("right")` | that hand's haptics: `amplitude` now, `last` vibration, `count` |
-| `called("xrLocateHandJointsEXT")` | how many times the app called that function |
+| `called("xrLocateHandJointsEXT")` | how many times the app called that function (counted where the script runs: with `xrmimic-server`, the app's calls are in its own process and this reads 0) |
 | `fps()` | frames per wall-clock second since the last `fps()` (or the start) |
 | `expect(cond, "msg")` | a check: recorded, and the script goes on |
 | `require(cond, "msg")` | a check that ends the script when it fails |
@@ -927,7 +927,7 @@ node tools\smoke\smoke.mjs
 `tests/xrmimic_test.py` checks every feature from Python with nothing but the
 standard library: `ctypes` loads `xrmimic_runtime.dll` the way the OpenXR
 loader does, makes a D3D11 device through `d3d11.dll`, and renders with plain
-clears and texture uploads; `unittest` runs 31 tests (about a minute and a half), each
+clears and texture uploads; `unittest` runs 35 tests (about a minute and a half), each
 in its own process because XRMimic reads some settings once per process. They
 cover the API (extensions, properties, strings and paths, the session's
 states, reference spaces and STAGE bounds, swapchain formats and the errors a
@@ -938,6 +938,11 @@ Input tab, hands, a device preset and a play-area change, and in the window's
 snapshots: projection, quad (both eyes, one eye), cylinder, equirect and cube
 layers, MSAA colour and depth, the Depth and Centre views, reprojection with
 and without depth, depth-tested layers, the boundary and the haptics bar.
+Test scripts are covered over `/v1/script` (`script_api`: checks, errors,
+hooks, pixels, `/v1/user`, a recording replayed) and on the native demo
+(`DemoScriptTest`, which needs `cargo build --release --examples`): a passing
+script, a failing one (report and exit code 1), and a recording of the demo
+replayed twice with identical eye captures.
 `XRMIMIC_PY_SERVER=1` runs every test with its headset in an
 `xrmimic-server` started for that test. `-v -k <name>` runs one; `--scenario <name>` runs one scenario in this process
 and prints its checks; `XRMIMIC_TEST_DLL` points it at another build (a build
@@ -1097,7 +1102,9 @@ action refused), STAGE's bounds, and that a controller put down by itself
   Windows, `d3d12.rs`, which does the same for D3D12 apps, and `opengl.rs`
   for OpenGL apps), and the simulated headset behind `headset.rs` (the
   simulated user's thread, the window and its tabs). The OpenXR side reaches the
-  headset only through `headset.rs`.
+  headset only through `headset.rs`. `control.rs` is the control API (its
+  operations are plain functions over JSON), `script.rs` the test scripts
+  that call them, `record.rs` the recordings.
 - `crates/xrmimic-server`: the headset in a process of its own. The pipe
   and its messages are in `pipe.rs`, the app's side in `remote.rs`, and the
   server's side in `server.rs`.
