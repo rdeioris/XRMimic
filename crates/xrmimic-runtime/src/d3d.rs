@@ -17,6 +17,8 @@ pub const EXTENSIONS: &[(&str, u32)] = &[
     // AppContainer. xrmimic does: it needs no IPC, only its own folder's files.
     ("XR_EXT_win32_appcontainer_compatible", 1),
     ("XR_KHR_D3D11_enable", 9),
+    // D3D12 apps: their frames reach the window through crate::d3d12.
+    ("XR_KHR_D3D12_enable", 9),
     // Vulkan apps: their frames reach the window through crate::vkd3d.
     ("XR_KHR_vulkan_enable2", 2),
     ("XR_KHR_win32_convert_performance_counter_time", 1),
@@ -29,6 +31,9 @@ pub fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
         Some(match name {
             "xrGetD3D11GraphicsRequirementsKHR" => {
                 t(d3d11_requirements as xr::pfn::GetD3D11GraphicsRequirementsKHR)
+            }
+            "xrGetD3D12GraphicsRequirementsKHR" => {
+                t(d3d12_requirements as xr::pfn::GetD3D12GraphicsRequirementsKHR)
             }
             "xrConvertWin32PerformanceCounterToTimeKHR" => {
                 t(qpc_to_time as xr::pfn::ConvertWin32PerformanceCounterToTimeKHR)
@@ -56,6 +61,26 @@ pub unsafe extern "system" fn d3d11_requirements(
         (*req).adapter_luid = xr::platform::LUID { LowPart: luid.LowPart, HighPart: luid.HighPart };
         (*req).min_feature_level = 0xb000; // D3D_FEATURE_LEVEL_11_0
         xlog!("D3D11 requirements: adapter luid {:#x}:{:#x}", luid.HighPart, luid.LowPart);
+        xr::Result::SUCCESS
+    })
+}
+
+/// D3D12 apps get the same adapter as D3D11 ones (crate::d3d12).
+pub unsafe extern "system" fn d3d12_requirements(
+    instance: xr::Instance,
+    system: xr::SystemId,
+    req: *mut xr::GraphicsRequirementsD3D12KHR,
+) -> xr::Result {
+    crate::traced!("xrGetD3D12GraphicsRequirementsKHR", [instance, system, req], || {
+        if let Some(e) = crate::api::check_system(instance, system) {
+            return e;
+        }
+        let Some(luid) = default_adapter_luid() else {
+            return xr::Result::ERROR_RUNTIME_FAILURE;
+        };
+        (*req).adapter_luid = xr::platform::LUID { LowPart: luid.LowPart, HighPart: luid.HighPart };
+        (*req).min_feature_level = 0xb000; // D3D_FEATURE_LEVEL_11_0
+        xlog!("D3D12 requirements: adapter luid {:#x}:{:#x}", luid.HighPart, luid.LowPart);
         xr::Result::SUCCESS
     })
 }
@@ -90,6 +115,9 @@ pub unsafe fn write_images(sc: &SwapchainData, out: *mut xr::SwapchainImageBaseH
     if let Some(v) = &sc.vk {
         return crate::vkd3d::write_images(v, out);
     }
+    if let Some(d) = &sc.d12 {
+        return crate::d3d12::write_images(d, out);
+    }
     let out = out as *mut xr::SwapchainImageD3D11KHR;
     for (i, img) in sc.images.iter().enumerate() {
         let o = &mut *out.add(i);
@@ -110,6 +138,7 @@ pub fn eye_source(sc: &SwapchainData, idx: u32, sub: &xr::SwapchainSubImage) -> 
         format: sc.format,
         sample_count: sc.sample_count,
         vk: sc.vk.as_ref().map(|v| crate::vkd3d::copy_for(v, idx, sub.image_array_index)),
+        d12: sc.d12.as_ref().map(|d| crate::d3d12::copy_for(d, idx, sub.image_array_index)),
     }
 }
 
@@ -295,6 +324,8 @@ pub struct SessionGfx {
     depth_resolver: Option<DepthResolver>,
     /// A Vulkan app's session (this device is then the runtime's own).
     pub vk: Option<Box<crate::vkd3d::Bridge>>,
+    /// A D3D12 app's session (this device is then the runtime's own).
+    pub d12: Option<Box<crate::d3d12::Bridge>>,
 }
 
 // The app's device is free-threaded; its immediate context is only used from
@@ -318,6 +349,8 @@ pub struct SwapchainData {
     pub last_released: Option<u32>,
     /// A Vulkan app's swapchain: its images (`images` are their proxies).
     pub vk: Option<crate::vkd3d::Images>,
+    /// A D3D12 app's swapchain: its images (`images` are their proxies).
+    pub d12: Option<crate::d3d12::Images>,
 }
 
 unsafe impl Send for SwapchainData {}
@@ -333,6 +366,8 @@ pub struct EyeSource {
     pub sample_count: u32,
     /// A Vulkan app's image: copied into `texture` (its proxy) first.
     pub vk: Option<crate::vkd3d::VkCopy>,
+    /// A D3D12 app's image: copied into `texture` (its proxy) first.
+    pub d12: Option<crate::d3d12::D12Copy>,
 }
 
 /// Reads sample 0 of an MSAA depth image into an R32_FLOAT texture, on the
@@ -420,6 +455,9 @@ impl SessionGfx {
         if !crate::api::find_in_chain(next, xr::StructureType::GRAPHICS_BINDING_VULKAN_KHR).is_null() {
             return crate::vkd3d::session(next, shared);
         }
+        if !crate::api::find_in_chain(next, xr::StructureType::GRAPHICS_BINDING_D3D12_KHR).is_null() {
+            return crate::d3d12::session(next, shared);
+        }
         let b = crate::api::find_in_chain(next, xr::StructureType::GRAPHICS_BINDING_D3D11_KHR);
         if b.is_null() {
             xlog!("xrCreateSession: no D3D11 graphics binding");
@@ -454,6 +492,7 @@ impl SessionGfx {
             msaa_depth: Vec::new(),
             depth_resolver: None,
             vk: None,
+            d12: None,
         }
     }
 
@@ -461,6 +500,8 @@ impl SessionGfx {
     pub fn swapchain_formats(&self) -> Vec<i64> {
         if let Some(b) = &self.vk {
             b.swapchain_formats()
+        } else if self.d12.is_some() {
+            crate::d3d12::swapchain_formats()
         } else {
             swapchain_formats()
         }
@@ -468,6 +509,9 @@ impl SessionGfx {
 
     pub fn create_swapchain(&self, session: u64, ci: &xr::SwapchainCreateInfo) -> Result<SwapchainData, xr::Result> {
         if let Some(b) = &self.vk {
+            return b.create_swapchain(&self.device, session, ci);
+        }
+        if let Some(b) = &self.d12 {
             return b.create_swapchain(&self.device, session, ci);
         }
         let format = DXGI_FORMAT(ci.format as i32);
@@ -597,6 +641,7 @@ impl SessionGfx {
             acquired: Default::default(),
             last_released: None,
             vk: None,
+            d12: None,
         })
     }
 
@@ -882,16 +927,18 @@ impl SessionGfx {
         depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
         frame: u64,
     ) {
-        // A Vulkan app: its images go into their proxies first (on its queue;
-        // this context waits for that), and the proxies are free again once
-        // the copies below are done.
-        let read = self.vk.as_mut().and_then(|b| {
-            let all: Vec<&EyeSource> =
-                eyes.iter().chain(quads.iter().map(|q| &q.0)).chain(depths.iter().map(|d| &d.1)).collect();
-            b.copy(&all)
-        });
+        // A Vulkan or D3D12 app: its images go into their proxies first (on
+        // its queue; this context waits for that), and the proxies are free
+        // again once the copies below are done.
+        let all: Vec<&EyeSource> =
+            eyes.iter().chain(quads.iter().map(|q| &q.0)).chain(depths.iter().map(|d| &d.1)).collect();
+        let read = self.vk.as_mut().and_then(|b| b.copy(&all));
+        let read12 = self.d12.as_mut().and_then(|b| b.copy(&all));
         self.submit_frame(eyes, views, quads, depths, frame);
         if let (Some(v), Some(b)) = (read, self.vk.as_mut()) {
+            b.read_done(v);
+        }
+        if let (Some(v), Some(b)) = (read12, self.d12.as_mut()) {
             b.read_done(v);
         }
     }

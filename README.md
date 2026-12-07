@@ -510,6 +510,23 @@ run against it.
   reversed Z, as Godot sends it) cover MSAA eyes and the
   Depth view.
 
+## D3D12 apps on Windows
+
+The Windows runtime also offers `XR_KHR_D3D12_enable`. It takes frames the
+same way as for Vulkan apps. Swapchain images are D3D12 committed resources
+on the app's device, in `RENDER_TARGET` (colour) or `DEPTH_WRITE` (depth)
+state. Each image has a shared D3D11 texture as its proxy, opened in the
+app's device. At `xrEndFrame`, XRMimic copies the used layers into the
+proxies on the app's queue: MSAA colour is resolved, and depth goes through
+a buffer. A shared fence then hands the proxies to the D3D11 path.
+`xrGetD3D12GraphicsRequirementsKHR` names the same adapter as the D3D11
+requirements, at feature level 11_0. Formats: the D3D11 colour formats, and
+for depth `D32_FLOAT`, `D16_UNORM` and `D32_FLOAT_S8X24_UINT`.
+`D24_UNORM_S8_UINT` (its depth plane would need unpacking) and MSAA depth
+swapchains are not offered. `--example d3d12_client` is the D3D12 twin of
+`vk_client`, with the same modes and checks. `XRMIMIC_D3D12_DEBUG=1` turns
+on the D3D12 debug layer and prints its messages.
+
 ## Tests
 
 ```powershell
@@ -636,8 +653,8 @@ action refused), STAGE's bounds, and that a controller put down by itself
   simulated user and binding paths.
 - `crates/xrmimic-runtime`: the runtime DLL: the OpenXR entry points
   (`api.rs`, `input.rs`, `handtrack.rs`), the graphics backends (`d3d.rs`,
-  `vk.rs`, and `vkd3d.rs`, which takes a Vulkan app's frames on to D3D11 on
-  Windows), and the simulated headset behind `headset.rs` (the simulated
+  `vk.rs`, `vkd3d.rs`, which takes a Vulkan app's frames on to D3D11 on
+  Windows, and `d3d12.rs`, which does the same for D3D12 apps), and the simulated headset behind `headset.rs` (the simulated
   user's thread, the window and its tabs). The OpenXR side reaches the
   headset only through `headset.rs`.
 - `crates/xrmimic-server`: the headset in a process of its own. The pipe

@@ -173,19 +173,12 @@ unsafe fn device_luid(inst: &ash::Instance, pd: vk::PhysicalDevice) -> Option<LU
     })
 }
 
-/// A Vulkan session: the app's device (crate::vk), a D3D11 device of the
-/// runtime's own on the same adapter, and the fence shared between them.
-pub unsafe fn session(next: *const std::ffi::c_void, shared: Arc<Shared>) -> Result<SessionGfx, xr::Result> {
-    let fail = |what: &str, e: &dyn std::fmt::Debug| {
-        xlog!("Vulkan session: {what}: {e:?}");
-        xr::Result::ERROR_RUNTIME_FAILURE
-    };
-    let vkg = crate::vk::SessionGfx::from_session_create(next, shared.clone())?;
-    let luid = device_luid(&vkg.instance, vkg.physical)
-        .or_else(d3d::default_adapter_luid)
-        .ok_or_else(|| fail("no adapter", &()))?;
-    let factory: IDXGIFactory4 = CreateDXGIFactory1().map_err(|e| fail("DXGI factory", &e))?;
-    let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid).map_err(|e| fail("adapter by LUID", &e))?;
+/// The runtime's own D3D11 device on the adapter `luid`, a shared fence on it
+/// and an NT handle to that fence (the caller closes it). Also used by
+/// crate::d3d12.
+pub unsafe fn runtime_device(luid: LUID) -> Result<(ID3D11Device, ID3D11Fence, HANDLE), String> {
+    let factory: IDXGIFactory4 = CreateDXGIFactory1().map_err(|e| format!("DXGI factory: {e}"))?;
+    let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid).map_err(|e| format!("adapter by LUID: {e}"))?;
     let mut device = None;
     D3D11CreateDevice(
         &adapter,
@@ -198,13 +191,59 @@ pub unsafe fn session(next: *const std::ffi::c_void, shared: Arc<Shared>) -> Res
         None,
         None,
     )
-    .map_err(|e| fail("D3D11 device", &e))?;
-    let device: ID3D11Device = device.ok_or_else(|| fail("D3D11 device", &()))?;
-    let device5: ID3D11Device5 = device.cast().map_err(|e| fail("ID3D11Device5", &e))?;
+    .map_err(|e| format!("D3D11 device: {e}"))?;
+    let device: ID3D11Device = device.ok_or("no D3D11 device")?;
+    let device5: ID3D11Device5 = device.cast().map_err(|e| format!("ID3D11Device5: {e}"))?;
     let mut fence: Option<ID3D11Fence> = None;
-    device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence).map_err(|e| fail("D3D11 fence", &e))?;
-    let fence = fence.ok_or_else(|| fail("D3D11 fence", &()))?;
-    let handle = fence.CreateSharedHandle(None, GENERIC_ALL.0, None).map_err(|e| fail("fence handle", &e))?;
+    device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence).map_err(|e| format!("D3D11 fence: {e}"))?;
+    let fence = fence.ok_or("no D3D11 fence")?;
+    let handle = fence.CreateSharedHandle(None, GENERIC_ALL.0, None).map_err(|e| format!("fence handle: {e}"))?;
+    Ok((device, fence, handle))
+}
+
+/// A proxy's D3D11 side: a shared single-sample texture with one mip, and an
+/// NT handle to it (the caller closes it).
+pub unsafe fn shared_texture(
+    device: &ID3D11Device,
+    w: u32,
+    h: u32,
+    layers: u32,
+    dxgi: DXGI_FORMAT,
+) -> Result<(ID3D11Texture2D, HANDLE), String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: layers,
+        Format: dxgi,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+    };
+    let mut tex = None;
+    device.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(|e| format!("CreateTexture2D: {e}"))?;
+    let tex: ID3D11Texture2D = tex.ok_or("no texture")?;
+    let res: IDXGIResource1 = tex.cast().map_err(|e| e.to_string())?;
+    let handle = res
+        .CreateSharedHandle(None, (DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0) as u32, None)
+        .map_err(|e| format!("CreateSharedHandle: {e}"))?;
+    Ok((tex, handle))
+}
+
+/// A Vulkan session: the app's device (crate::vk), a D3D11 device of the
+/// runtime's own on the same adapter, and the fence shared between them.
+pub unsafe fn session(next: *const std::ffi::c_void, shared: Arc<Shared>) -> Result<SessionGfx, xr::Result> {
+    let fail = |what: &str, e: &dyn std::fmt::Debug| {
+        xlog!("Vulkan session: {what}: {e:?}");
+        xr::Result::ERROR_RUNTIME_FAILURE
+    };
+    let vkg = crate::vk::SessionGfx::from_session_create(next, shared.clone())?;
+    let luid = device_luid(&vkg.instance, vkg.physical)
+        .or_else(d3d::default_adapter_luid)
+        .ok_or_else(|| fail("no adapter", &()))?;
+    let (device, fence, handle) = runtime_device(luid).map_err(|e| fail("D3D11 side", &e))?;
 
     let d = &vkg.device;
     let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
@@ -322,6 +361,7 @@ impl Bridge {
             acquired: Default::default(),
             last_released: None,
             vk: Some(images),
+            d12: None,
         })
     }
 
@@ -335,25 +375,7 @@ impl Bridge {
         dxgi: DXGI_FORMAT,
         format: vk::Format,
     ) -> Result<(ID3D11Texture2D, (vk::Image, vk::DeviceMemory)), String> {
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: layers,
-            Format: dxgi,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
-        };
-        let mut tex = None;
-        device.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(|e| format!("CreateTexture2D: {e}"))?;
-        let tex: ID3D11Texture2D = tex.ok_or("no texture")?;
-        let res: IDXGIResource1 = tex.cast().map_err(|e| e.to_string())?;
-        let handle = res
-            .CreateSharedHandle(None, (DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0) as u32, None)
-            .map_err(|e| format!("CreateSharedHandle: {e}"))?;
+        let (tex, handle) = shared_texture(device, w, h, layers, dxgi)?;
         let r = self.import(handle, w, h, layers, format);
         let _ = CloseHandle(handle);
         Ok((tex, r?))

@@ -704,6 +704,25 @@ impl TraceArg for *mut xr::GraphicsRequirementsD3D11KHR {
     }
 }
 
+#[cfg(windows)]
+impl TraceArg for *mut xr::GraphicsRequirementsD3D12KHR {
+    fn before(&self) -> String {
+        ptr(*self)
+    }
+    fn after(&self) -> Option<String> {
+        if self.is_null() {
+            return None;
+        }
+        unsafe {
+            let r = &**self;
+            Some(format!(
+                "{{adapter_luid={:#x}:{:#x}, min_feature_level={:#x}}}",
+                r.adapter_luid.HighPart, r.adapter_luid.LowPart, r.min_feature_level
+            ))
+        }
+    }
+}
+
 impl TraceArg for *mut c_char {
     fn before(&self) -> String {
         ptr(*self)
