@@ -372,6 +372,7 @@ impl Bridge {
                 fence: self.fence12.clone(),
                 last: self.last.clone(),
             }),
+            gl: None,
         })
     }
 

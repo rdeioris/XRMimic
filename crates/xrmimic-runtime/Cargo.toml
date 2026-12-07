@@ -42,6 +42,8 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    # Only gl_client calls into it; the runtime loads opengl32.dll at run time.
+    "Win32_Graphics_OpenGL",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

@@ -43,6 +43,9 @@ mod vkd3d;
 // D3D12 apps on Windows: their frames taken on to the D3D11 window.
 #[cfg(windows)]
 mod d3d12;
+// OpenGL apps on Windows: the same, through WGL_NV_DX_interop2.
+#[cfg(windows)]
+mod opengl;
 #[cfg(target_os = "linux")]
 use vk as gfx;
 

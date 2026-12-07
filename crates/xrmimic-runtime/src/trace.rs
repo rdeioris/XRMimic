@@ -667,6 +667,7 @@ out_by_debug!(
     xr::Extent2Df,
     xr::FrameState,
     xr::GraphicsRequirementsVulkanKHR,
+    xr::GraphicsRequirementsOpenGLKHR,
     xr::Instance,
     xr::ReferenceSpaceType,
     xr::Session,

@@ -393,6 +393,7 @@ impl Bridge {
             last_released: None,
             vk: Some(images),
             d12: None,
+            gl: None,
         })
     }
 
