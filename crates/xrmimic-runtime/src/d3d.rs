@@ -19,6 +19,8 @@ pub const EXTENSIONS: &[(&str, u32)] = &[
     ("XR_KHR_D3D11_enable", 9),
     // D3D12 apps: their frames reach the window through crate::d3d12.
     ("XR_KHR_D3D12_enable", 9),
+    // OpenGL apps: their frames reach the window through crate::opengl.
+    ("XR_KHR_opengl_enable", 10),
     // Vulkan apps: their frames reach the window through crate::vkd3d. v1
     // apps (Unreal) create their own instance and device.
     ("XR_KHR_vulkan_enable", 8),
@@ -38,6 +40,9 @@ pub fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
             }
             "xrGetD3D12GraphicsRequirementsKHR" => {
                 t(d3d12_requirements as xr::pfn::GetD3D12GraphicsRequirementsKHR)
+            }
+            "xrGetOpenGLGraphicsRequirementsKHR" => {
+                t(crate::opengl::requirements as xr::pfn::GetOpenGLGraphicsRequirementsKHR)
             }
             "xrConvertWin32PerformanceCounterToTimeKHR" => {
                 t(qpc_to_time as xr::pfn::ConvertWin32PerformanceCounterToTimeKHR)
@@ -122,6 +127,9 @@ pub unsafe fn write_images(sc: &SwapchainData, out: *mut xr::SwapchainImageBaseH
     if let Some(d) = &sc.d12 {
         return crate::d3d12::write_images(d, out);
     }
+    if let Some(g) = &sc.gl {
+        return crate::opengl::write_images(g, out);
+    }
     let out = out as *mut xr::SwapchainImageD3D11KHR;
     for (i, img) in sc.images.iter().enumerate() {
         let o = &mut *out.add(i);
@@ -138,11 +146,15 @@ pub fn eye_source(sc: &SwapchainData, idx: u32, sub: &xr::SwapchainSubImage) -> 
         texture: sc.images[idx as usize].clone(),
         subresource: sub.image_array_index * sc.mip_count, // D3D11CalcSubresource(0, slice, mips)
         mips: sc.mip_count,
-        rect: sub.image_rect,
+        rect: match &sc.gl {
+            Some(g) => crate::opengl::flip_rect(g, sub.image_rect),
+            None => sub.image_rect,
+        },
         format: sc.format,
         sample_count: sc.sample_count,
         vk: sc.vk.as_ref().map(|v| crate::vkd3d::copy_for(v, idx, sub.image_array_index)),
         d12: sc.d12.as_ref().map(|d| crate::d3d12::copy_for(d, idx, sub.image_array_index)),
+        gl: sc.gl.as_ref().map(|g| crate::opengl::copy_for(g, idx, sub.image_array_index)),
     }
 }
 
@@ -332,6 +344,8 @@ pub struct SessionGfx {
     pub vk: Option<Box<crate::vkd3d::Bridge>>,
     /// A D3D12 app's session (this device is then the runtime's own).
     pub d12: Option<Box<crate::d3d12::Bridge>>,
+    /// An OpenGL app's session (this device is then the runtime's own).
+    pub gl: Option<Box<crate::opengl::Bridge>>,
 }
 
 // The app's device is free-threaded; its immediate context is only used from
@@ -357,6 +371,8 @@ pub struct SwapchainData {
     pub vk: Option<crate::vkd3d::Images>,
     /// A D3D12 app's swapchain: its images (`images` are their proxies).
     pub d12: Option<crate::d3d12::Images>,
+    /// An OpenGL app's swapchain: its textures (`images` are their proxies).
+    pub gl: Option<crate::opengl::Images>,
 }
 
 unsafe impl Send for SwapchainData {}
@@ -374,6 +390,8 @@ pub struct EyeSource {
     pub vk: Option<crate::vkd3d::VkCopy>,
     /// A D3D12 app's image: copied into `texture` (its proxy) first.
     pub d12: Option<crate::d3d12::D12Copy>,
+    /// An OpenGL app's texture: copied into `texture` (its proxy) first.
+    pub gl: Option<crate::opengl::GlCopy>,
 }
 
 /// Reads sample 0 of an MSAA depth image into an R32_FLOAT texture, on the
@@ -464,6 +482,9 @@ impl SessionGfx {
         if !crate::api::find_in_chain(next, xr::StructureType::GRAPHICS_BINDING_D3D12_KHR).is_null() {
             return crate::d3d12::session(next, shared);
         }
+        if !crate::api::find_in_chain(next, xr::StructureType::GRAPHICS_BINDING_OPENGL_WIN32_KHR).is_null() {
+            return crate::opengl::session(next, shared);
+        }
         let b = crate::api::find_in_chain(next, xr::StructureType::GRAPHICS_BINDING_D3D11_KHR);
         if b.is_null() {
             xlog!("xrCreateSession: no D3D11 graphics binding");
@@ -499,6 +520,7 @@ impl SessionGfx {
             depth_resolver: None,
             vk: None,
             d12: None,
+            gl: None,
         }
     }
 
@@ -508,6 +530,8 @@ impl SessionGfx {
             b.swapchain_formats()
         } else if self.d12.is_some() {
             crate::d3d12::swapchain_formats()
+        } else if self.gl.is_some() {
+            crate::opengl::swapchain_formats()
         } else {
             swapchain_formats()
         }
@@ -518,6 +542,9 @@ impl SessionGfx {
             return b.create_swapchain(&self.device, session, ci);
         }
         if let Some(b) = &self.d12 {
+            return b.create_swapchain(&self.device, session, ci);
+        }
+        if let Some(b) = &self.gl {
             return b.create_swapchain(&self.device, session, ci);
         }
         let format = DXGI_FORMAT(ci.format as i32);
@@ -648,6 +675,7 @@ impl SessionGfx {
             last_released: None,
             vk: None,
             d12: None,
+            gl: None,
         })
     }
 
@@ -936,11 +964,15 @@ impl SessionGfx {
     ) {
         // A Vulkan or D3D12 app: its images go into their proxies first (on
         // its queue; this context waits for that), and the proxies are free
-        // again once the copies below are done.
+        // again once the copies below are done. An OpenGL app's go in here,
+        // in its context, under the interop lock.
         let all: Vec<&EyeSource> =
             eyes.iter().chain(quads.iter().map(|q| &q.0)).chain(depths.iter().map(|d| &d.1)).collect();
         let read = self.vk.as_mut().and_then(|b| b.copy(&all));
         let read12 = self.d12.as_mut().and_then(|b| b.copy(&all));
+        if let Some(b) = self.gl.as_mut() {
+            b.copy(&all, &self.context);
+        }
         self.submit_frame(eyes, views, quads, depths, blend, frame);
         if let (Some(v), Some(b)) = (read, self.vk.as_mut()) {
             b.read_done(v);

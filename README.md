@@ -591,6 +591,29 @@ swapchains are not offered. `--example d3d12_client` is the D3D12 twin of
 `vk_client`, with the same modes and checks. `XRMIMIC_D3D12_DEBUG=1` turns
 on the D3D12 debug layer and prints its messages.
 
+## OpenGL apps on Windows
+
+The Windows runtime also offers `XR_KHR_opengl_enable`, for apps that bind
+a WGL context (`XrGraphicsBindingOpenGLWin32KHR`). It needs GL 4.5
+(`xrGetOpenGLGraphicsRequirementsKHR`) and `WGL_NV_DX_interop2`, so in
+practice an NVIDIA or AMD driver. Swapchain images are GL textures made in
+the app's context (`GL_TEXTURE_2D`, `GL_TEXTURE_2D_ARRAY`, or their
+multisample kinds). Each image has a D3D11 proxy on XRMimic's own device,
+opened in GL through the interop. At `xrEndFrame`, on the app's thread and
+in its context, XRMimic locks the proxies, copies the used layers in and
+unlocks them; the lock is the sync. The copy turns the picture the right
+way up, since GL's rows start at the bottom: colour goes by a blit (MSAA is
+resolved first), and depth is drawn into a float proxy (sample 0 for MSAA).
+Sub-image rectangles count from the bottom, as in GL. The GL state the
+copy touches is put back. Formats: `GL_SRGB8_ALPHA8`, `GL_RGBA8` and
+`GL_RGBA16F`, and for depth `GL_DEPTH_COMPONENT32F`, `GL_DEPTH24_STENCIL8`,
+`GL_DEPTH_COMPONENT16` and `GL_DEPTH32F_STENCIL8`. Cube map swapchains are
+not offered, only mip 0 is shown, and the session's context must be the
+current one at `xrEndFrame` (frames from another, shared, context are not
+shown). `--example gl_client` is the GL twin of `d3d12_client`, with the
+modes `msaa`, `array`, `depth`, `depth16` and `depth24`; its debug context
+fails the run on GL errors.
+
 ## Tests
 
 ```powershell
@@ -693,7 +716,7 @@ action refused), STAGE's bounds, and that a controller put down by itself
 
 ## Limits
 
-- Windows (D3D11 and Vulkan apps, headset window) and Linux (Vulkan, headless only).
+- Windows (D3D11, D3D12, Vulkan and OpenGL apps, headset window) and Linux (Vulkan, headless only).
 - The headset runs at 90 Hz (`XRMIMIC_REFRESH=72` for 72) independently of the
   desktop monitor; the window shows the newest frame at the monitor's rate.
 - Passthrough: one camera for both eyes, without depth (no parallax against
@@ -727,8 +750,9 @@ action refused), STAGE's bounds, and that a controller put down by itself
 - `crates/xrmimic-runtime`: the runtime DLL: the OpenXR entry points
   (`api.rs`, `input.rs`, `handtrack.rs`), the graphics backends (`d3d.rs`,
   `vk.rs`, `vkd3d.rs`, which takes a Vulkan app's frames on to D3D11 on
-  Windows, and `d3d12.rs`, which does the same for D3D12 apps), and the simulated headset behind `headset.rs` (the simulated
-  user's thread, the window and its tabs). The OpenXR side reaches the
+  Windows, `d3d12.rs`, which does the same for D3D12 apps, and `opengl.rs`
+  for OpenGL apps), and the simulated headset behind `headset.rs` (the
+  simulated user's thread, the window and its tabs). The OpenXR side reaches the
   headset only through `headset.rs`.
 - `crates/xrmimic-server`: the headset in a process of its own. The pipe
   and its messages are in `pipe.rs`, the app's side in `remote.rs`, and the
