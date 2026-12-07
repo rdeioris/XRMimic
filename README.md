@@ -1,14 +1,30 @@
 # XRMimic
 
 An OpenXR runtime for Windows that simulates a headset in a desktop window, so
-WebXR pages in desktop Chrome (`immersive-vr`) and native OpenXR apps (D3D11 or
-Vulkan) can be tested without hardware.
+WebXR pages in desktop Chrome (`immersive-vr`) and native OpenXR apps (D3D11,
+D3D12, Vulkan or OpenGL) can be tested without hardware.
 It pretends to be a Quest 2: 1832×1920 per eye, its field of view, a 63 mm IPD,
 90 Hz and two Touch controllers.
 
 Chrome renders into XRMimic's swapchains as it would for a real headset; the
 headset window shows both eyes side by side, and mouse, keyboard or a gamepad
 move the head and drive the controllers.
+
+## Install (Windows package)
+
+Unzip `XRMimic-<version>-windows-x64.zip` anywhere; nothing is installed and
+nothing system-wide changes. Then, from that folder in PowerShell:
+
+```powershell
+.\xrmimic-demo.exe                                    # a small native VR scene: the headset window opens
+.\xrmimic-chrome.ps1 -Minimal                         # WebXR in Chrome, on the minimal app
+.\xrmimic-run.ps1 "C:\Path\To\Game.exe" -vr -d3d11    # any OpenXR app, on XRMimic for that run only
+```
+
+Point any other OpenXR app at XRMimic by setting `XR_RUNTIME_JSON` to the
+package's `xrmimic.json` in the environment it starts from. If PowerShell
+refuses the scripts, run `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`
+once. `tools\package.ps1` builds the package from a checkout.
 
 ## Build
 

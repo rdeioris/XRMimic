@@ -54,7 +54,10 @@ Everything else is in README.md.
 
     $zip = Join-Path $out "$name.zip"
     if (Test-Path $zip) { Remove-Item -Force $zip }
-    Compress-Archive -Path $stage -DestinationPath $zip
+    # Windows' own tar writes a standard zip; Compress-Archive in PowerShell 5.1
+    # stores backslashes in the paths, which other unzip tools mishandle.
+    & "$env:SystemRoot\System32\tar.exe" -a -c -f $zip -C $out $name
+    if ($LASTEXITCODE -ne 0) { throw "tar failed" }
     $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)
     "$zip ($size MB)"
 } finally {
