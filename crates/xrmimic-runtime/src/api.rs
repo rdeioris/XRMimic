@@ -465,6 +465,33 @@ pub unsafe extern "system" fn system_properties(
     })
 }
 
+/// XR_VARJO_quad_views: the instance enabled it (the device offers it then).
+fn has_quad_views(rt: &Runtime, instance: u64) -> bool {
+    rt.instances.get(&instance).is_some_and(|i| i.extensions.iter().any(|e| e == "XR_VARJO_quad_views"))
+}
+
+/// The views of a view configuration this instance may use, or None if it
+/// may not: stereo, and with XR_VARJO_quad_views the quad configuration.
+fn view_count(rt: &Runtime, instance: u64, ty: xr::ViewConfigurationType) -> Option<usize> {
+    match ty {
+        xr::ViewConfigurationType::PRIMARY_STEREO => Some(2),
+        xr::ViewConfigurationType::PRIMARY_QUAD_VARJO if has_quad_views(rt, instance) => Some(4),
+        _ => None,
+    }
+}
+
+/// View `v` of a view configuration: the eye it belongs to, and its field
+/// of view (views 2 and 3 of the quad configuration are the focus views:
+/// the eye's own pose, the middle of its field of view).
+pub fn view_fov(device: &xrmimic_core::device::DeviceProfile, v: usize) -> Fov {
+    let f = device.fov(v % 2);
+    if v >= 2 {
+        xrmimic_core::math::focus_fov(f)
+    } else {
+        f
+    }
+}
+
 pub unsafe extern "system" fn enumerate_view_configurations(
     instance: xr::Instance,
     system: xr::SystemId,
@@ -476,7 +503,11 @@ pub unsafe extern "system" fn enumerate_view_configurations(
         if let Some(e) = check_system(instance, system) {
             return e;
         }
-        fill(capacity, count, out, &[xr::ViewConfigurationType::PRIMARY_STEREO])
+        if has_quad_views(&rt(), instance.into_raw()) {
+            fill(capacity, count, out, &[xr::ViewConfigurationType::PRIMARY_STEREO, xr::ViewConfigurationType::PRIMARY_QUAD_VARJO])
+        } else {
+            fill(capacity, count, out, &[xr::ViewConfigurationType::PRIMARY_STEREO])
+        }
     })
 }
 
@@ -490,7 +521,7 @@ pub unsafe extern "system" fn view_configuration_properties(
         if let Some(e) = check_system(instance, system) {
             return e;
         }
-        if ty != xr::ViewConfigurationType::PRIMARY_STEREO {
+        if view_count(&rt(), instance.into_raw(), ty).is_none() {
             return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
         }
         (*props).view_configuration_type = ty;
@@ -511,14 +542,14 @@ pub unsafe extern "system" fn enumerate_views(
         if let Some(e) = check_system(instance, system) {
             return e;
         }
-        if ty != xr::ViewConfigurationType::PRIMARY_STEREO {
+        let Some(n) = view_count(&rt(), instance.into_raw(), ty) else {
             return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
-        }
-        *count = 2;
+        };
+        *count = n as u32;
         if capacity == 0 {
             return xr::Result::SUCCESS;
         }
-        if capacity < 2 {
+        if (capacity as usize) < n {
             return xr::Result::ERROR_SIZE_INSUFFICIENT;
         }
         let d = headset::device();
@@ -526,10 +557,19 @@ pub unsafe extern "system" fn enumerate_views(
             .instances
             .get(&instance.into_raw())
             .is_some_and(|i| i.extensions.iter().any(|e| e == "XR_EPIC_view_configuration_fov"));
-        for i in 0..2 {
+        for i in 0..n {
             let v = &mut *out.add(i);
-            v.recommended_image_rect_width = d.eye_width;
-            v.recommended_image_rect_height = d.eye_height;
+            // Focus views: twice the context views' pixels per tangent over
+            // FOCUS_SCALE of their span.
+            let size = |s: u32| {
+                if i >= 2 {
+                    ((s as f32 * 2.0 * xrmimic_core::math::FOCUS_SCALE).round() as u32).max(1)
+                } else {
+                    s
+                }
+            };
+            v.recommended_image_rect_width = size(d.eye_width);
+            v.recommended_image_rect_height = size(d.eye_height);
             v.max_image_rect_width = d.max_eye_width;
             v.max_image_rect_height = d.max_eye_height;
             v.recommended_swapchain_sample_count = 1;
@@ -539,8 +579,8 @@ pub unsafe extern "system" fn enumerate_views(
             let f = find_in_chain(v.next as *const _, xr::StructureType::VIEW_CONFIGURATION_VIEW_FOV_EPIC)
                 as *mut xr::ViewConfigurationViewFovEPIC;
             if epic && !f.is_null() {
-                (*f).recommended_fov = fov_xr(d.fov(i));
-                (*f).max_mutable_fov = fov_xr(d.fov(i));
+                (*f).recommended_fov = fov_xr(view_fov(&d, i));
+                (*f).max_mutable_fov = fov_xr(view_fov(&d, i));
             }
         }
         xr::Result::SUCCESS
@@ -566,7 +606,7 @@ pub unsafe extern "system" fn enumerate_blend_modes(
         if let Some(e) = check_system(instance, system) {
             return e;
         }
-        if ty != xr::ViewConfigurationType::PRIMARY_STEREO {
+        if view_count(&rt(), instance.into_raw(), ty).is_none() {
             return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
         }
         // Opaque first (the default), then the passthrough modes: the window
@@ -680,6 +720,7 @@ pub unsafe extern "system" fn create_session(
                 presence: None,
                 stage_bounds: headset::device().play_area,
                 mask_fov: headset::device().left_fov,
+                view_count: 2,
             },
         );
         if in_process {
@@ -725,8 +766,14 @@ pub unsafe extern "system" fn begin_session(session: xr::Session, info: *const x
         if s.state != xr::SessionState::READY {
             return xr::Result::ERROR_SESSION_NOT_READY;
         }
-        if (*info).primary_view_configuration_type != xr::ViewConfigurationType::PRIMARY_STEREO {
+        let instance = s.instance;
+        let Some(n) = view_count(&rt, instance, (*info).primary_view_configuration_type) else {
             return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
+        };
+        let s = rt.sessions.get_mut(&h).unwrap();
+        s.view_count = n;
+        if n == 4 {
+            xlog!("session {h} begins with quad views (XR_VARJO_quad_views)");
         }
         s.running = true;
         // A headset nobody wears shows the app but does not give it focus.
@@ -1462,7 +1509,10 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 continue;
             }
             let p = &*(l as *const xr::CompositionLayerProjection);
-            if p.view_count != 2 {
+            // As many views as the session's view configuration has (a
+            // quad-views session may also send just its context views).
+            let n = p.view_count as usize;
+            if n != 2 && n != s.view_count {
                 return xr::Result::ERROR_VALIDATION_FAILURE;
             }
             {
@@ -1478,7 +1528,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 blend.inverted = inverted(f);
                 blend.color = color(p.next);
             }
-            for v in 0..2 {
+            for v in 0..n {
                 let view = &*p.views.add(v);
                 let sub = &view.sub_image;
                 let Some(sc) = rt.swapchains.get(&sub.swapchain.into_raw()) else {
@@ -1583,14 +1633,14 @@ pub unsafe extern "system" fn locate_views(
             return xr::Result::ERROR_HANDLE_INVALID;
         };
         let info = &*info;
-        if info.view_configuration_type != xr::ViewConfigurationType::PRIMARY_STEREO {
+        let Some(n) = view_count(&rt, s.instance, info.view_configuration_type) else {
             return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
-        }
-        *count = 2;
+        };
+        *count = n as u32;
         if capacity == 0 {
             return xr::Result::SUCCESS;
         }
-        if capacity < 2 {
+        if (capacity as usize) < n {
             return xr::Result::ERROR_SIZE_INSUFFICIENT;
         }
         let Some(base) = space_pose(&rt, info.space.into_raw()) else {
@@ -1599,10 +1649,11 @@ pub unsafe extern "system" fn locate_views(
         // IPD and field of view follow the Device tab at once.
         let device = headset::device();
         let eyes = s.headset.eye_poses();
-        for (eye, pose) in eyes.iter().enumerate() {
-            let v = &mut *views.add(eye);
-            v.pose = to_xr(&Pose::relative(&base, pose));
-            v.fov = fov_xr(device.fov(eye));
+        // Quad views: the focus views (2, 3) look from the eyes (0, 1).
+        for i in 0..n {
+            let v = &mut *views.add(i);
+            v.pose = to_xr(&Pose::relative(&base, &eyes[i % 2]));
+            v.fov = fov_xr(view_fov(&device, i));
         }
         (*state).view_state_flags = xr::ViewStateFlags::ORIENTATION_VALID
             | xr::ViewStateFlags::POSITION_VALID
@@ -1633,14 +1684,22 @@ pub unsafe extern "system" fn get_visibility_mask(
             if !session_has_extension(&rt, h, "XR_KHR_visibility_mask") {
                 return xr::Result::ERROR_FUNCTION_UNSUPPORTED;
             }
-            if view_configuration_type != xr::ViewConfigurationType::PRIMARY_STEREO {
+            let instance = rt.sessions[&h].instance;
+            let Some(n) = view_count(&rt, instance, view_configuration_type) else {
                 return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
-            }
-            if view_index >= 2 || visibility_mask.is_null() {
+            };
+            if view_index as usize >= n || visibility_mask.is_null() {
                 return xr::Result::ERROR_VALIDATION_FAILURE;
             }
             let eye = view_index as usize;
-            let Some(m) = xrmimic_core::mask::mask(headset::device().fov(eye), eye, visibility_mask_type.into_raw()) else {
+            // A focus view sits well inside the lenses: nothing of it is hidden.
+            let m = if eye >= 2 {
+                xrmimic_core::mask::mask(headset::device().fov(eye % 2), eye % 2, visibility_mask_type.into_raw())
+                    .map(|_| xrmimic_core::mask::Mask { vertices: Vec::new(), indices: Vec::new() })
+            } else {
+                xrmimic_core::mask::mask(headset::device().fov(eye), eye, visibility_mask_type.into_raw())
+            };
+            let Some(m) = m else {
                 return xr::Result::ERROR_VALIDATION_FAILURE;
             };
             let out = &mut *visibility_mask;

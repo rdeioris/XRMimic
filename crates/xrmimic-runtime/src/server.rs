@@ -308,6 +308,11 @@ fn take_handles(s: &ServerSession, client: &Client, slot: &mut crate::gfx::Slot)
             take(d.generation, h)?;
         }
     }
+    if let Some(f) = slot.focus.as_mut() {
+        for h in f.handles.iter_mut() {
+            take(f.generation, h)?;
+        }
+    }
     Ok(())
 }
 

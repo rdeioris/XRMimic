@@ -393,6 +393,19 @@ pub fn depth_shade(distance: f32) -> f32 {
     1.0 / (1.0 + 0.5 * distance.max(0.0))
 }
 
+/// XR_VARJO_quad_views: how much of a context view's tangent span its focus
+/// view covers, along each axis.
+pub const FOCUS_SCALE: f32 = 0.4;
+
+/// A focus view's field of view: FOCUS_SCALE of the context view's tangents,
+/// centred in them (so the inset sits in the middle of the eye's picture).
+pub fn focus_fov(context: Fov) -> Fov {
+    let (l, r, u, d) = (context.left.tan(), context.right.tan(), context.up.tan(), context.down.tan());
+    let (cx, cy) = ((l + r) * 0.5, (u + d) * 0.5);
+    let (hx, hy) = ((r - l) * 0.5 * FOCUS_SCALE, (u - d) * 0.5 * FOCUS_SCALE);
+    Fov { left: (cx - hx).atan(), right: (cx + hx).atan(), up: (cy + hy).atan(), down: (cy - hy).atan() }
+}
+
 /// The camera of the headset window's centre view: halfway between the two
 /// eyes, looking where the left eye looks (the eyes share an orientation),
 /// and wide enough to cover both eyes' fields of view (each eye sees further
@@ -680,5 +693,18 @@ mod tests {
         let f = Fov { left: -0.94, right: 0.70, up: 0.84, down: -0.87 };
         let m = f.mirrored();
         assert_eq!((m.left, m.right), (-0.70, 0.94));
+    }
+
+    #[test]
+    fn focus_fov_is_centred_and_scaled_in_tangents() {
+        let c = Fov { left: -0.9, right: 0.7, up: 0.8, down: -0.85 };
+        let f = focus_fov(c);
+        let t = |a: f32| a.tan();
+        let span = |a: f32, b: f32| t(b) - t(a);
+        assert!((span(f.left, f.right) - FOCUS_SCALE * span(c.left, c.right)).abs() < 1e-5);
+        assert!((span(f.down, f.up) - FOCUS_SCALE * span(c.down, c.up)).abs() < 1e-5);
+        assert!(((t(f.left) + t(f.right)) - (t(c.left) + t(c.right))).abs() < 1e-5);
+        assert!(((t(f.up) + t(f.down)) - (t(c.up) + t(c.down))).abs() < 1e-5);
+        assert!(f.left > c.left && f.right < c.right && f.up < c.up && f.down > c.down);
     }
 }

@@ -45,6 +45,7 @@ pub const OPTIONAL_EXTENSIONS: &[(&str, u32, &str)] = &[
     ("XR_KHR_binding_modification", 1, "binding modifications (needed for dpad bindings)"),
     ("XR_EXT_dpad_binding", 1, "thumbsticks and trackpads as dpads"),
     ("XR_EXT_active_action_set_priority", 1, "action set priorities per xrSyncActions"),
+    ("XR_VARJO_quad_views", 1, "four views: a sharper focus inset in each eye (Varjo)"),
 ];
 
 /// Input extensions every preset offers: they work with any controllers.
@@ -190,6 +191,21 @@ impl DeviceProfile {
                 CONTROLLERS[4].0,
             )
             .room_scale(),
+            // Varjo's published XR-4 figures: 3840 x 3744 per eye, 120 x 105
+            // degrees, 90 Hz; SteamVR-tracked (Index controllers). Quad views:
+            // a focus view inside each eye's context view.
+            Self::make(
+                "varjoxr4",
+                "Varjo XR-4",
+                0,
+                (3840, 3744),
+                fov_deg(-60.0, 50.0, 52.5, -52.5),
+                &[90.0],
+                90.0,
+                CONTROLLERS[3].0,
+            )
+            .room_scale()
+            .quad_views(),
             Self::make(
                 "reverbg2",
                 "HP Reverb G2",
@@ -206,6 +222,12 @@ impl DeviceProfile {
     /// Presets with eye tracking (the Quest Pro) offer the eye gaze profile.
     fn eye_tracked(mut self) -> DeviceProfile {
         self.extensions.push("XR_EXT_eye_gaze_interaction".to_string());
+        self
+    }
+
+    /// Varjo's headsets render four views (XR_VARJO_quad_views).
+    fn quad_views(mut self) -> DeviceProfile {
+        self.extensions.push("XR_VARJO_quad_views".to_string());
         self
     }
 
@@ -530,6 +552,9 @@ mod tests {
         assert!(!ext("index").iter().any(|e| e.contains("hand")), "an Index does not track hands");
         assert!(ext("quest3").contains(&"XR_EXT_hand_tracking".to_string()));
         assert!(ext("index").iter().any(|e| e.contains("depth")), "shown, so on");
+        let quad = |id: &str| ext(id).iter().any(|e| e == "XR_VARJO_quad_views");
+        assert!(quad("varjoxr4"), "a Varjo renders four views");
+        assert!(DeviceProfile::presets().iter().filter(|p| p.preset != "varjoxr4").all(|p| !quad(&p.preset)), "off elsewhere");
         let gaze = |id: &str| ext(id).iter().any(|e| e == "XR_EXT_eye_gaze_interaction");
         assert!(gaze("questpro"), "the Quest Pro tracks the eyes");
         assert!(!gaze("quest2") && !gaze("quest3") && !gaze("index"), "the others do not");

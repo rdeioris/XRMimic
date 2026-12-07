@@ -128,6 +128,9 @@ const ID_PRESENCE: usize = 120;
 /// Width of the toolbar's Take off / Put on button.
 const PRESENCE_W: i32 = 70;
 const ID_MASK: usize = 110;
+/// Quad views: the width of the soft edge where a focus view blends into its
+/// context view, as a fraction of the inset (the shader's fe.y).
+const FOCUS_EDGE: f32 = 0.06;
 /// The visibility mask's hidden mesh as the window draws it: its triangles'
 /// corners (the shader's `mv` array) and how dark it leaves what it covers.
 const MASK_VERTICES: usize = xrmimic_core::mask::SEGMENTS * 6;
@@ -698,6 +701,29 @@ float4 cps(V i) : SV_Target {
     if (wr < 1) c += (1 - wr) * eye_colour(0, ul).rgb;
     if (wr > 0) c += wr * eye_colour(1, ur).rgb;
     return float4(c, 1);
+}
+// Quad views (XR_VARJO_quad_views): one eye's focus view over its context
+// view, at the field of view it was rendered for. fct / fft = the context and
+// focus views' tangents (left, right, up, down), fq = the turn from the
+// context eye's space to the focus eye's, fe.x = which half of `tex` holds
+// this eye's focus view, fe.y = the soft edge's width (a fraction of the
+// inset). The projection layer's colour scale and bias apply (psc, pbi).
+cbuffer Focus : register(b7) { float4 fct; float4 fft; float4 fq; float4 fe; };
+float4 fps(V i) : SV_Target {
+    float2 p = saturate(i.uv);
+    float3 d = qrot(fq, float3(lerp(fct.x, fct.y, p.x), lerp(fct.z, fct.w, p.y), -1));
+    if (d.z > -1e-6) discard;
+    float2 tn = d.xy / -d.z;
+    float2 uv = float2((tn.x - fft.x) / (fft.y - fft.x), (fft.z - tn.y) / (fft.z - fft.w));
+    if (any(uv < 0) || any(uv > 1)) discard;
+    float2 m = min(uv, 1 - uv);
+    float a = smoothstep(0, fe.y, min(m.x, m.y));
+    uint w, h;
+    tex.GetDimensions(w, h);
+    float hw = w * 0.5;
+    float2 t = clamp(uv, float2(0.5 / hw, 0.5 / h), float2(1 - 0.5 / hw, 1 - 0.5 / h));
+    float4 c = tex.SampleLevel(smp, float2((fe.x + t.x) * 0.5, t.y), 0) * psc + pbi;
+    return float4(c.rgb, a);
 }
 // shape2.w = 1: XR_EXT_composition_layer_inverted_alpha (alpha is 1 - a).
 float4 inv_alpha(float4 c) { return (shape2.w > 0.5 ? float4(c.rgb, 1 - c.a) : c) * csc + cbi; }
@@ -1373,6 +1399,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
         let bps_code = compile(s!("bps"), s!("ps_5_0"))?;
         let mvs_code = compile(s!("mvs"), s!("vs_5_0"))?;
         let mps_code = compile(s!("mps"), s!("ps_5_0"))?;
+        let fps_code = compile(s!("fps"), s!("ps_5_0"))?;
         // The centre view's shader is compiled the first time it is needed.
         let mut cps: Option<ID3D11PixelShader> = None;
         let mut centre_cb = None;
@@ -1552,6 +1579,11 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
         device.CreateVertexShader(&mvs_code, None, Some(&mut mvs))?;
         device.CreatePixelShader(&mps_code, None, Some(&mut mps))?;
         let backdrop_cb = dynamic_cb(5 * 16)?;
+        // Quad views: the focus views' pass, its constants, and their textures.
+        let mut fps = None;
+        device.CreatePixelShader(&fps_code, None, Some(&mut fps))?;
+        let focus_cb = dynamic_cb(4 * 16)?;
+        let mut opened_focus: Option<OpenedQuad> = None;
         let mut passthrough = Passthrough::new();
         let straight = blend_state(D3D11_BLEND_SRC_ALPHA)?;
         let mut opened_quads: Vec<Option<OpenedQuad>> = Vec::new();
@@ -1675,6 +1707,28 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             // Depth buffers' textures, likewise, read through their depth format.
             let depth = shared.slot.lock().unwrap().depth.clone();
             let blend = shared.slot.lock().unwrap().blend;
+            let focus = shared.slot.lock().unwrap().focus.clone();
+            // The focus views' textures (XR_VARJO_quad_views), likewise.
+            if let Some(f) = &focus {
+                if opened_focus.as_ref().map(|o| o.generation) != Some(f.generation) {
+                    let mut srvs = Vec::new();
+                    for h in &f.handles {
+                        let srv = device1.OpenSharedResource1::<ID3D11Texture2D>(HANDLE(*h as _)).and_then(|tex| {
+                            let mut srv = None;
+                            device.CreateShaderResourceView(&tex, None, Some(&mut srv)).map(|()| srv.unwrap())
+                        });
+                        match srv {
+                            Ok(s) => srvs.push(s),
+                            Err(e) => {
+                                xlog!("opening the focus views failed: {e:?}");
+                                break;
+                            }
+                        }
+                    }
+                    opened_focus =
+                        (srvs.len() == f.handles.len()).then_some(OpenedQuad { generation: f.generation, srvs });
+                }
+            }
             passthrough.tick(&device, blend, frames, blend_label);
             opened_depth.resize_with(depth.len(), || None);
             for (i, d) in depth.iter().enumerate() {
@@ -1953,6 +2007,41 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     context.PSSetShaderResources(0, Some(&[Some(o.srvs[latest % o.srvs.len()].clone())]));
                     context.Draw(3, 0);
                     context.OMSetBlendState(None, None, 0xffff_ffff);
+                    // Quad views: each eye's focus view over its context view
+                    // (view 2 over 0, 3 over 1), where it was rendered, its
+                    // edge blended softly into the context view.
+                    if let (Some(f), Some(of)) = (&focus, &opened_focus) {
+                        if views.len() == 2 && f.views.len() == 2 && of.generation == f.generation {
+                            use xrmimic_core::math::Fov;
+                            let tans = |f: Fov| [f.left.tan(), f.right.tan(), f.up.tan(), f.down.tan()];
+                            context.PSSetShader(fps.as_ref(), None);
+                            context.PSSetConstantBuffers(7, Some(&[Some(focus_cb.clone())]));
+                            context.OMSetBlendState(straight.as_ref(), None, 0xffff_ffff);
+                            context.PSSetShaderResources(0, Some(&[Some(of.srvs[latest % of.srvs.len()].clone())]));
+                            for e in 0..2 {
+                                context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                                    TopLeftX: vp.TopLeftX + e as f32 * vp.Width * 0.5,
+                                    Width: vp.Width * 0.5,
+                                    ..vp
+                                }]));
+                                let ((cp, cf), (fp, ff)) = (views[e], f.views[e]);
+                                let q = fp.orientation.conjugate() * cp.orientation;
+                                let mut values = [0f32; 16];
+                                values[..4].copy_from_slice(&tans(cf));
+                                values[4..8].copy_from_slice(&tans(ff));
+                                values[8..12].copy_from_slice(&[q.x, q.y, q.z, q.w]);
+                                values[12..14].copy_from_slice(&[e as f32, FOCUS_EDGE]);
+                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                if context.Map(&focus_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_ok() {
+                                    std::ptr::copy_nonoverlapping(values.as_ptr(), mapped.pData as *mut f32, 16);
+                                    context.Unmap(&focus_cb, 0);
+                                }
+                                context.Draw(3, 0);
+                            }
+                            context.OMSetBlendState(None, None, 0xffff_ffff);
+                            context.RSSetViewports(Some(&[vp]));
+                        }
+                    }
                     // Quad layers, in order, over each eye, from that eye's pose.
                     if views.len() == 2 && !quads.is_empty() {
                         // Fill each layer's mip chain from its newest picture.

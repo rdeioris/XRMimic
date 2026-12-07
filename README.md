@@ -200,6 +200,23 @@ shader reads the texture through the same scale and bias.
 `XrViewConfigurationViewFovEPIC` with each eye's field of view from the
 device (recommended and maximum alike: it cannot change).
 
+**Quad views** (`XR_VARJO_quad_views` v1, ticked by the Varjo XR-4 preset
+only, or by hand in the Device tab): an app that enables it also finds
+`XR_VIEW_CONFIGURATION_TYPE_PRIMARY_QUAD_VARJO` in
+`xrEnumerateViewConfigurations`, and may begin its session with it. That
+configuration has four views: 0 and 1 are the stereo context views, as in
+PRIMARY_STEREO; 2 and 3 are the focus views, at the left and right eyes'
+poses, with a field of view 40% of the context views' tangents, centred in
+them, and their own recommended size (0.8 of the context views', so twice
+their pixels per degree). `xrLocateViews` returns four views, and
+`xrEndFrame` takes a projection layer of four views (or of the two context
+views alone). The window draws each eye's focus view over its context view
+(view 2 over 0, 3 over 1) at the field of view it was rendered for, its edge
+blended softly into the context view over the inset's outer 6%. The Depth,
+Centre and Reproject views use the context views only, and the visibility
+mask of a focus view is empty. The focus views travel to `xrmimic-server`
+with the frame. `--example quad_views_client` is a fake Varjo app (below).
+
 A native 3D scene to look at it with, depth included (a room with a table,
 pillars, far boxes, a cube 35 cm and a rod 50 cm from the eyes; WASD and
 the mouse move you; it runs until the window is closed):
@@ -420,7 +437,9 @@ for that sync only (sets that are not active are ignored; one set twice is
 ### Device tab
 
 Sets what the runtime reports about the headset: start from a preset (Quest 2,
-Quest 3, Quest Pro, Valve Index, Vive Pro 2, Reverb G2; figures approximate) or
+Quest 3, Quest Pro, Valve Index, Vive Pro 2, Varjo XR-4, Reverb G2; figures
+approximate; the Varjo's from its published 3840 x 3744 per eye, 120 x 105
+degrees, 90 Hz, with Index controllers and no vendor ID) or
 edit the system name, vendor ID, per-eye size, field of view, IPD, eye height,
 refresh rate, play area and the controllers' interaction profile, then **Apply**. The
 settings are saved (`%LOCALAPPDATA%\xrmimic\runtime\device.ini` from the
@@ -442,8 +461,9 @@ for the Quest Pro), the input extensions `XR_EXT_palm_pose`,
 and `XR_EXT_active_action_set_priority`, the visibility mask
 (`XR_KHR_visibility_mask` v2, shown by Mask), the view configuration's field of
 view (`XR_EPIC_view_configuration_fov` v2), colour scale and bias
-(`XR_KHR_composition_layer_color_scale_bias` v5) and v1 equirect layers
-(`XR_KHR_composition_layer_equirect` v3). Each preset ticks the
+(`XR_KHR_composition_layer_color_scale_bias` v5), v1 equirect layers
+(`XR_KHR_composition_layer_equirect` v3) and quad views
+(`XR_VARJO_quad_views` v1, ticked for the Varjo XR-4 only). Each preset ticks the
 floor and unbounded spaces, the layer shapes, depth, the visibility mask, the
 field of view, colour scale and bias, its own controllers' extension and the
 five input extensions. Chrome reads the list once per OpenXR instance, which on Windows
@@ -835,6 +855,22 @@ and (128, 0, 128)) and on the projection layer (blue to (64, 0, 128)).
 it must land where the equirect2 layer does.
 `msaa` added to any mode makes every swapchain
 but the cube map 4x MSAA, colour and depth, and the same checks must pass.
+
+Quad views (`XR_VARJO_quad_views`) have a fake Varjo app of their own:
+
+```powershell
+$env:XRMIMIC_TEST_SNAPSHOT = "$env:TEMP\quad-views.bmp"; cargo run --release -p xrmimic-runtime --example quad_views_client
+```
+
+It picks the Varjo XR-4 preset (`XRMIMIC_DEVICE=varjoxr4` unless set),
+checks the API (the quad configuration listed only with the extension
+enabled, four views with the focus views' own size, four located views at
+the eyes' poses with 40% of the tangents, centred; a three-view layer
+refused), begins a PRIMARY_QUAD_VARJO session and renders the context views
+red over yellow (left) and green over cyan (right), and the focus views
+magenta (left) and blue (right) with a white border one texel wide. From the
+window's snapshot it checks the inset colour in the middle of each eye,
+inside the focus field of view, and the context colours around it.
 
 The scene's `-- depthview [flipdepth]` test photographs the Depth view after
 4 s (`XRMIMIC_TEST_SNAPSHOT_DELAY`) and checks the floor (near) is at the

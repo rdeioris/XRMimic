@@ -184,6 +184,22 @@ pub struct Slot {
     pub depth: Vec<DepthSlot>,
     /// The newest frame's environment blend mode and projection-layer alpha.
     pub blend: crate::shared::FrameBlend,
+    /// XR_VARJO_quad_views: the newest frame's focus views, if it sent them.
+    #[serde(default)]
+    pub focus: Option<FocusSlot>,
+}
+
+/// The focus views of a quad-views frame (XR_VARJO_quad_views) as the window
+/// sees them: their own ring of shared textures (same ring index and fence as
+/// the eyes), the two focus views side by side, left then right, each
+/// `eye_w` x `eye_h`; and their poses (STAGE) and fields of view.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FocusSlot {
+    pub handles: Vec<usize>,
+    pub generation: u64,
+    pub eye_w: u32,
+    pub eye_h: u32,
+    pub views: Vec<(xrmimic_core::math::Pose, xrmimic_core::math::Fov)>,
 }
 
 /// One eye's depth buffer as the window sees it: a ring of shared textures
@@ -334,6 +350,8 @@ pub struct SessionGfx {
     compositor: Option<Compositor>,
     generation: u64,
     quad_rings: Vec<QuadRing>,
+    /// The focus views' ring (XR_VARJO_quad_views), both side by side.
+    focus_ring: Option<QuadRing>,
     depth_rings: Vec<Option<QuadRing>>,
     capture: Option<(std::path::PathBuf, u64)>,
     /// MSAA colour images resolve here first (one per eye or layer slot).
@@ -515,6 +533,7 @@ impl SessionGfx {
             compositor: None,
             generation: 0,
             quad_rings: Vec::new(),
+            focus_ring: None,
             depth_rings: Vec::new(),
             capture,
             resolves: Vec::new(),
@@ -955,6 +974,8 @@ impl SessionGfx {
 
     /// Copy the eyes of the projection layer and each quad layer's image into
     /// the shared textures, signal the fence, and tell the window where things are.
+    /// `eyes` and `views`: the projection layer's views, 2, or 4 with quad
+    /// views (the two context views, then the two focus views).
     pub fn submit(
         &mut self,
         eyes: &[EyeSource],
@@ -996,6 +1017,9 @@ impl SessionGfx {
         if eyes.is_empty() {
             return;
         }
+        // Quad views: the focus views go round a ring of their own.
+        let (eyes, focus) = eyes.split_at(eyes.len().min(2));
+        let (views, focus_views) = views.split_at(views.len().min(2));
         let flipped = self.depth_flipped();
         // Depth rings: typeless textures the size of the app's whole depth
         // image (a depth copy must take the whole subresource).
@@ -1036,11 +1060,26 @@ impl SessionGfx {
                 }
             }
         }
+        // The focus views' ring: both side by side, each as wide as the wider.
+        let focus_size = (!focus.is_empty()).then(|| {
+            let w = focus.iter().map(|e| e.rect.extent.width.max(1) as u32).max().unwrap();
+            let h = focus.iter().map(|e| e.rect.extent.height.max(1) as u32).max().unwrap();
+            (w, h)
+        });
+        if let Some((w, h)) = focus_size {
+            let fits = self.focus_ring.as_ref().is_some_and(|r| r.w == w * 2 && r.h == h && r.format == focus[0].format);
+            if !fits {
+                self.focus_ring = self.make_ring(w * 2, h, focus[0].format, 0);
+            }
+        }
         // MSAA colour images resolve first; everything below copies from these.
         let eye_src: Vec<Option<(ID3D11Texture2D, u32)>> =
             eyes.iter().enumerate().take(2).map(|(i, e)| self.single_sample(i, e)).collect();
         let quad_src: Vec<Option<(ID3D11Texture2D, u32)>> =
             quads.iter().enumerate().map(|(i, (e, _))| self.single_sample(2 + i, e)).collect();
+        // (Quad layers take slots 2..10.)
+        let focus_src: Vec<Option<(ID3D11Texture2D, u32)>> =
+            focus.iter().enumerate().map(|(i, e)| self.single_sample(10 + i, e)).collect();
         let eye_w = eyes.iter().map(|e| e.rect.extent.width.max(1) as u32).max().unwrap();
         let eye_h = eyes.iter().map(|e| e.rect.extent.height.max(1) as u32).max().unwrap();
         let format = eyes[0].format;
@@ -1075,6 +1114,24 @@ impl SessionGfx {
                 };
                 let Some(Some((tex, sub))) = eye_src.get(i) else { continue };
                 self.context.CopySubresourceRegion(&c.texs[k], 0, i as u32 * c.eye_w, 0, 0, tex, *sub, Some(&b));
+            }
+            if let (Some(ring), Some((fw, _))) = (&self.focus_ring, focus_size) {
+                for (i, e) in focus.iter().enumerate() {
+                    if e.format != ring.format {
+                        continue;
+                    }
+                    let r = e.rect;
+                    let b = D3D11_BOX {
+                        left: r.offset.x.max(0) as u32,
+                        top: r.offset.y.max(0) as u32,
+                        front: 0,
+                        right: (r.offset.x + r.extent.width) as u32,
+                        bottom: (r.offset.y + r.extent.height) as u32,
+                        back: 1,
+                    };
+                    let Some(Some((tex, sub))) = focus_src.get(i) else { continue };
+                    self.context.CopySubresourceRegion(&ring.texs[k], 0, i as u32 * fw, 0, 0, tex, *sub, Some(&b));
+                }
             }
             for (i, (src, meta)) in quads.iter().enumerate() {
                 let Some(Some((tex, sub))) = quad_src.get(i) else { continue };
@@ -1141,6 +1198,16 @@ impl SessionGfx {
         slot.frames += 1;
         slot.views = views.to_vec();
         slot.blend = blend;
+        slot.focus = match (&self.focus_ring, focus_size) {
+            (Some(r), Some((w, h))) if focus.len() == 2 && focus_views.len() == 2 => Some(FocusSlot {
+                handles: r.handles.iter().map(|h| h.0 as usize).collect(),
+                generation: r.generation,
+                eye_w: w,
+                eye_h: h,
+                views: focus_views.to_vec(),
+            }),
+            _ => None,
+        };
         slot.quads = quads
             .iter()
             .enumerate()

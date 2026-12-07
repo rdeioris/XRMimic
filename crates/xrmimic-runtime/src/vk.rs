@@ -1005,6 +1005,8 @@ impl SessionGfx {
         if eyes.is_empty() {
             return Err("the frame has no projection layer".into());
         }
+        // Quad views: only the context views (the first two) are pictured.
+        let eyes = &eyes[..eyes.len().min(2)];
         if eyes.iter().any(|e| e.samples > 1) {
             return Err("MSAA eyes are not resolved on Linux".into());
         }

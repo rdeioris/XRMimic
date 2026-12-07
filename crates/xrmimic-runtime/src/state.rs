@@ -112,6 +112,9 @@ pub struct SessionData {
     pub stage_bounds: [f32; 2],
     /// The field of view the app's visibility masks were made from (the left eye's).
     pub mask_fov: xrmimic_core::math::Fov,
+    /// Views in the session's primary view configuration: 2 (stereo), or 4
+    /// (XR_VARJO_quad_views: two context views, then two focus views).
+    pub view_count: usize,
 }
 
 /// Where frame time goes, summed over a window of frames (ns).
