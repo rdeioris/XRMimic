@@ -201,12 +201,34 @@ unsafe fn run() -> i32 {
 
     // ------------------------------------------------ instance, system, device
     let create_instance = func!(xr::Instance::NULL, "xrCreateInstance", xr::pfn::CreateInstance);
-    let exts = [
-        c"XR_KHR_D3D11_enable".as_ptr(),
-        c"XR_KHR_composition_layer_depth".as_ptr(),
-        c"XR_EXT_hand_tracking".as_ptr(),
-        c"XR_EXT_hand_interaction".as_ptr(),
-    ];
+    // Hands only where the headset tracks them (the Meta presets): every
+    // other preset runs the scene with controllers alone.
+    let offered: Vec<String> = {
+        let enumerate = func!(
+            xr::Instance::NULL,
+            "xrEnumerateInstanceExtensionProperties",
+            xr::pfn::EnumerateInstanceExtensionProperties
+        );
+        let mut n = 0u32;
+        check!(enumerate(std::ptr::null(), 0, &mut n, std::ptr::null_mut()));
+        let mut props = vec![
+            xr::ExtensionProperties {
+                ty: xr::ExtensionProperties::TYPE,
+                next: std::ptr::null_mut(),
+                extension_name: [0; xr::MAX_EXTENSION_NAME_SIZE],
+                extension_version: 0
+            };
+            n as usize
+        ];
+        check!(enumerate(std::ptr::null(), n, &mut n, props.as_mut_ptr()));
+        props.iter().map(|p| std::ffi::CStr::from_ptr(p.extension_name.as_ptr()).to_string_lossy().into_owned()).collect()
+    };
+    let has_hands = ["XR_EXT_hand_tracking", "XR_EXT_hand_interaction"].iter().all(|e| offered.iter().any(|o| o == e));
+    let mut exts = vec![c"XR_KHR_D3D11_enable".as_ptr(), c"XR_KHR_composition_layer_depth".as_ptr()];
+    if has_hands {
+        exts.push(c"XR_EXT_hand_tracking".as_ptr());
+        exts.push(c"XR_EXT_hand_interaction".as_ptr());
+    }
     let mut app = xr::ApplicationInfo {
         application_name: [0; xr::MAX_APPLICATION_NAME_SIZE],
         application_version: 1,
@@ -260,8 +282,8 @@ unsafe fn run() -> i32 {
     let get_vec2 = func!(inst, "xrGetActionStateVector2f", xr::pfn::GetActionStateVector2f);
     let create_action_space = func!(inst, "xrCreateActionSpace", xr::pfn::CreateActionSpace);
     let locate_space = func!(inst, "xrLocateSpace", xr::pfn::LocateSpace);
-    let create_hand_tracker = func!(inst, "xrCreateHandTrackerEXT", xr::pfn::CreateHandTrackerEXT);
-    let locate_joints = func!(inst, "xrLocateHandJointsEXT", xr::pfn::LocateHandJointsEXT);
+    let create_hand_tracker = has_hands.then(|| func!(inst, "xrCreateHandTrackerEXT", xr::pfn::CreateHandTrackerEXT));
+    let locate_joints = has_hands.then(|| func!(inst, "xrLocateHandJointsEXT", xr::pfn::LocateHandJointsEXT));
     let current_profile = func!(inst, "xrGetCurrentInteractionProfile", xr::pfn::GetCurrentInteractionProfile);
     let path_to_string = func!(inst, "xrPathToString", xr::pfn::PathToString);
     let apply_haptic = func!(inst, "xrApplyHapticFeedback", xr::pfn::ApplyHapticFeedback);
@@ -515,7 +537,9 @@ unsafe fn run() -> i32 {
         hand.push(bind(squeeze, &format!("/user/hand/{side}/input/grasp_ext/value")));
         hand.push(bind(grip, &format!("/user/hand/{side}/input/grip/pose")));
     }
-    suggest_for("/interaction_profiles/ext/hand_interaction_ext", hand);
+    if has_hands {
+        suggest_for("/interaction_profiles/ext/hand_interaction_ext", hand);
+    }
     let sai = xr::SessionActionSetsAttachInfo {
         ty: xr::SessionActionSetsAttachInfo::TYPE,
         next: std::ptr::null(),
@@ -547,7 +571,9 @@ unsafe fn run() -> i32 {
             hand_joint_set: xr::HandJointSetEXT::DEFAULT,
         };
         let mut t = xr::HandTrackerEXT::NULL;
-        check!(create_hand_tracker(session, &ci, &mut t));
+        if let Some(create) = create_hand_tracker {
+            check!(create(session, &ci, &mut t));
+        }
         t
     });
     // What the actions read on each hand: (trigger, squeeze, stick, primary).
@@ -819,7 +845,9 @@ unsafe fn run() -> i32 {
                 base_space: stage,
                 time: fs.predicted_display_time,
             };
-            let _ = locate_joints(trackers[hand], &li, &mut hl);
+            if let Some(locate) = locate_joints {
+                let _ = locate(trackers[hand], &li, &mut hl);
+            }
             joints[hand] = (hl.is_active == xr::TRUE).then(|| {
                 locs.iter().map(|l| (Vec3::new(l.pose.position.x, l.pose.position.y, l.pose.position.z), l.radius)).collect()
             });

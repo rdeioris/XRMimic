@@ -1730,6 +1730,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                 }
             }
             passthrough.tick(&device, blend, frames, blend_label);
+            crate::devicetab::sync();
             opened_depth.resize_with(depth.len(), || None);
             for (i, d) in depth.iter().enumerate() {
                 if opened_depth[i].as_ref().map(|o| o.generation) == Some(d.generation) {

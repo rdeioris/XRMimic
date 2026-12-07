@@ -31,6 +31,15 @@ fn file() -> Option<std::path::PathBuf> {
     std::env::var_os("XRMIMIC_DEVICE_FILE").map(std::path::PathBuf::from)
 }
 
+/// Bumped on every change, so views of the device (the Device tab) can see
+/// that one came from elsewhere (the control API, a test hook).
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn current() -> DeviceProfile {
     DEVICE.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
@@ -42,6 +51,7 @@ pub fn set(d: DeviceProfile) -> Result<Option<std::path::PathBuf>, String> {
     xlog!("device changed: {} ({}), {}x{} per eye, controllers {}", d.name, d.preset, d.eye_width, d.eye_height, d.controllers);
     let text = d.to_ini();
     *DEVICE.write().unwrap_or_else(|e| e.into_inner()) = d;
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     match file() {
         Some(p) => std::fs::write(&p, text).map(|()| Some(p.clone())).map_err(|e| format!("{}: {e}", p.display())),
         None => Ok(None),

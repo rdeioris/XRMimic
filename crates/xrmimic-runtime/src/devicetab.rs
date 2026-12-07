@@ -180,6 +180,20 @@ pub unsafe fn create(frame: HWND, hinst: HINSTANCE, font: HFONT) -> windows::cor
     Ok(())
 }
 
+thread_local! {
+    /// The device store's generation the form last showed.
+    static SHOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Once per window frame: show the device again if it changed elsewhere
+/// (the control API's POST /v1/device, a test hook), not only by Apply.
+pub unsafe fn sync() {
+    let now = crate::devstore::generation();
+    if SHOWN.with(|s| s.replace(now)) != now {
+        load(&crate::devstore::current());
+    }
+}
+
 /// Put a device's values into the form.
 unsafe fn load(d: &DeviceProfile) {
     UI.with(|u| {
