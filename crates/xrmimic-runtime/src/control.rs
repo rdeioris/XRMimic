@@ -23,6 +23,13 @@
 //! | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=` | until the app has ended frame N and/or the session is in that state |
 //! | `GET /v1/capture/eyes?format=png\|bmp` | the next frame's eyes side by side, as the app drew them |
 //! | `GET /v1/capture/window?format=png\|bmp` | the headset window (Windows) |
+//! | `POST /v1/user` `{head?, yaw?, pitch?, eyes?, present?, hands?, left?, right?}` | set the user exactly (what a recording's `set_user` lines do): head position, yaw and pitch, the eyes' `[yaw, pitch]`, worn, hands; per hand `{put?: pose\|null, input?}` |
+//! | `POST /v1/script` `{source? \| path?, async?}` | run a test script (crate::script); the report when it ends, or `{running}` at once with `async` |
+//! | `GET /v1/script` | whether a script runs, and the last report |
+//! | `POST /v1/record` `{on, path?}` | record the user as frames end; off: write the recording (a script) and return its path and text |
+//!
+//! The same operations are plain functions over JSON ([`call`]) that test
+//! scripts call directly.
 
 use crate::headset::{self, FrameGate, HeadsetControl};
 use crate::state::rt;
@@ -88,6 +95,41 @@ fn error(status: u16, message: impl Into<String>) -> Reply {
     json_reply(status, json!({ "error": message.into() }))
 }
 
+/// A failed operation: the HTTP status and the JSON body to answer with.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl ApiError {
+    pub fn new(status: u16, message: impl Into<String>) -> ApiError {
+        ApiError { status, body: json!({ "error": message.into() }) }
+    }
+
+    /// The error's text (its body's "error", or the whole body).
+    pub fn message(&self) -> String {
+        match self.body["error"].as_str() {
+            Some(m) => m.to_string(),
+            None => self.body.to_string(),
+        }
+    }
+}
+
+impl From<String> for ApiError {
+    fn from(message: String) -> ApiError {
+        ApiError::new(400, message)
+    }
+}
+
+impl From<&str> for ApiError {
+    fn from(message: &str) -> ApiError {
+        ApiError::new(400, message)
+    }
+}
+
+pub type ApiResult = Result<Value, ApiError>;
+
 fn respond(mut request: tiny_http::Request, token: Option<&str>) {
     let reply = handle(&mut request, token);
     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], reply.content_type.as_bytes()).unwrap();
@@ -123,13 +165,38 @@ fn handle(request: &mut tiny_http::Request, token: Option<&str>) -> Reply {
         }
     };
     let method = request.method().as_str().to_string();
-    match (method.as_str(), path) {
-        ("GET", "/v1/state") => json_reply(200, state()),
-        ("POST", "/v1/head") => with_headset(|c| {
+    let result = match (method.as_str(), path) {
+        ("GET", "/v1/capture/eyes") => return capture_reply(&query, false),
+        ("GET", "/v1/capture/window") => return capture_reply(&query, true),
+        // GET: the query's values as JSON (numbers where they read as numbers).
+        ("GET", p) if p.starts_with("/v1/") && matches!(&p[4..], "state" | "wait" | "script") => {
+            let args: serde_json::Map<String, Value> = query
+                .iter()
+                .map(|(k, v)| (k.clone(), v.parse::<f64>().map(|n| json!(n)).unwrap_or_else(|_| json!(v))))
+                .collect();
+            let op = if &p[4..] == "script" { "script/status" } else { &p[4..] };
+            call(op, &Value::Object(args))
+        }
+        ("POST", p) if p.starts_with("/v1/") && !matches!(&p[4..], "state" | "wait" | "script/status") => call(&p[4..], &body),
+        _ => return error(404, format!("no {method} {path}; see GET /v1/state and the list in control.rs")),
+    };
+    match result {
+        Ok(v) => json_reply(200, v),
+        Err(e) => json_reply(e.status, e.body),
+    }
+}
+
+/// One operation of the control API: `op` is the request's path after
+/// `/v1/` (`head`, `controller/right`, `wait`...), `body` its JSON (a GET's
+/// query as an object). The HTTP server and test scripts both call this.
+pub fn call(op: &str, body: &Value) -> ApiResult {
+    match op {
+        "state" => Ok(state()),
+        "head" => with_headset(|c| {
             c.set_head(vec3(&body["position"]), f32_of(&body["yaw"]), f32_of(&body["pitch"]));
             Ok(json!({ "ok": true }))
         }),
-        ("POST", "/v1/eyes") => with_headset(|c| {
+        "eyes" => with_headset(|c| {
             let (yaw, pitch) = (&body["yaw"], &body["pitch"]);
             if (!yaw.is_null() && !yaw.is_number()) || (!pitch.is_null() && !pitch.is_number()) {
                 return Err("eyes: {\"yaw\": radians, \"pitch\": radians}".into());
@@ -138,34 +205,41 @@ fn handle(request: &mut tiny_http::Request, token: Option<&str>) -> Reply {
             let user = c.user();
             Ok(json!({ "ok": true, "gaze": gaze_json(&user) }))
         }),
-        ("POST", "/v1/presence") => with_headset(|c| {
+        "presence" => with_headset(|c| {
             let on = body["present"].as_bool().ok_or("presence: {\"present\": true|false}")?;
             c.set_present(on);
             Ok(json!({ "ok": true, "present": on }))
         }),
-        ("POST", p) if p.starts_with("/v1/controller/") => {
-            let hand = match &p["/v1/controller/".len()..] {
-                "left" => LEFT,
-                "right" => RIGHT,
-                other => return error(404, format!("no hand {other:?}: left or right")),
-            };
-            with_headset(|c| set_controller(c, hand, &body))
+        p if p.starts_with("controller/") => {
+            let hand = hand_of(&p["controller/".len()..]).map_err(|e| ApiError::new(404, e))?;
+            with_headset(|c| set_controller(c, hand, body))
         }
-        ("POST", "/v1/hands") => with_headset(|c| {
+        "hands" => with_headset(|c| {
             let on = body["on"].as_bool().ok_or("hands: {\"on\": true|false}")?;
             c.set_hands(on);
             Ok(json!({ "ok": true, "hands": on }))
         }),
-        ("POST", "/v1/device") => set_device(&body),
-        ("POST", "/v1/views") => with_headset(|c| {
+        "device" => set_device(body),
+        "views" => with_headset(|c| {
             c.set_views([body["depth"].as_bool(), body["centre"].as_bool(), body["reproject"].as_bool()]);
             Ok(json!({ "ok": true }))
         }),
-        ("POST", "/v1/clock") => clock(&body),
-        ("GET", "/v1/wait") => wait(&query),
-        ("GET", "/v1/capture/eyes") => capture(&query, false),
-        ("GET", "/v1/capture/window") => capture(&query, true),
-        _ => error(404, format!("no {method} {path}; see GET /v1/state and the list in control.rs")),
+        "clock" => clock(body),
+        "wait" => wait(body),
+        "user" => with_headset(|c| set_user(c, body)),
+        "script" => crate::script::run_request(body),
+        "script/status" => Ok(crate::script::status()),
+        "record" => crate::record::request(body),
+        _ => Err(ApiError::new(404, format!("no operation {op:?}; see the list in control.rs"))),
+    }
+}
+
+/// "left" or "right" to a hand index.
+pub fn hand_of(name: &str) -> Result<usize, String> {
+    match name {
+        "left" => Ok(LEFT),
+        "right" => Ok(RIGHT),
+        other => Err(format!("no hand {other:?}: left or right")),
     }
 }
 
@@ -198,9 +272,13 @@ static SESSIONS: std::sync::Mutex<Vec<(u64, Arc<dyn ControlledSession>)>> = std:
 
 /// Make a session the control API's newest.
 pub fn register(key: u64, session: Arc<dyn ControlledSession>) {
-    let mut s = SESSIONS.lock().unwrap();
-    s.retain(|(k, _)| *k != key);
-    s.push((key, session));
+    {
+        let mut s = SESSIONS.lock().unwrap();
+        s.retain(|(k, _)| *k != key);
+        s.push((key, session));
+    }
+    // XRMIMIC_SCRIPT starts with the first session.
+    crate::script::session_started();
 }
 
 pub fn unregister(key: u64) {
@@ -208,7 +286,7 @@ pub fn unregister(key: u64) {
 }
 
 /// The newest session.
-fn current() -> Option<Arc<dyn ControlledSession>> {
+pub fn current() -> Option<Arc<dyn ControlledSession>> {
     SESSIONS.lock().unwrap().last().map(|(_, s)| s.clone())
 }
 
@@ -255,25 +333,24 @@ impl ControlledSession for InProcessSession {
     }
 }
 
-fn current_control() -> Option<Arc<dyn HeadsetControl>> {
+pub fn current_control() -> Option<Arc<dyn HeadsetControl>> {
     current()?.control()
 }
 
-fn with_headset(f: impl FnOnce(&dyn HeadsetControl) -> Result<Value, String>) -> Reply {
-    let Some(control) = current_control() else {
-        return error(409, "no session");
-    };
-    match f(control.as_ref()) {
-        Ok(v) => json_reply(200, v),
-        Err(e) => error(400, e),
-    }
+fn no_session() -> ApiError {
+    ApiError::new(409, "no session")
 }
 
-fn f32_of(v: &Value) -> Option<f32> {
+fn with_headset(f: impl FnOnce(&dyn HeadsetControl) -> Result<Value, String>) -> ApiResult {
+    let control = current_control().ok_or_else(no_session)?;
+    f(control.as_ref()).map_err(ApiError::from)
+}
+
+pub fn f32_of(v: &Value) -> Option<f32> {
     v.as_f64().map(|x| x as f32)
 }
 
-fn vec3(v: &Value) -> Option<[f32; 3]> {
+pub fn vec3(v: &Value) -> Option<[f32; 3]> {
     let a = v.as_array()?;
     if a.len() != 3 {
         return None;
@@ -281,7 +358,7 @@ fn vec3(v: &Value) -> Option<[f32; 3]> {
     Some([f32_of(&a[0])?, f32_of(&a[1])?, f32_of(&a[2])?])
 }
 
-fn pose_json(p: &Pose) -> Value {
+pub fn pose_json(p: &Pose) -> Value {
     let (o, q) = (p.position, p.orientation);
     json!({ "position": [o.x, o.y, o.z], "orientation": [q.x, q.y, q.z, q.w] })
 }
@@ -292,7 +369,7 @@ fn gaze_json(user: &xrmimic_core::sim::SimState) -> Value {
 }
 
 /// `{position: [x, y, z], orientation?: [x, y, z, w]}`.
-fn pose_of(v: &Value) -> Result<Pose, String> {
+pub fn pose_of(v: &Value) -> Result<Pose, String> {
     let p = vec3(&v["position"]).ok_or("a pose needs \"position\": [x, y, z]")?;
     let q = match v["orientation"].as_array() {
         Some(a) if a.len() == 4 => {
@@ -331,7 +408,15 @@ pub fn apply_input_json(c: &mut ControllerInput, v: &Value) -> Result<(), String
             let a = x.as_array().filter(|a| a.len() == 2).ok_or_else(|| format!("{k}: [x, y]"))?;
             Ok([f32_of(&a[0]).ok_or(format!("{k}: numbers"))?, f32_of(&a[1]).ok_or(format!("{k}: numbers"))?])
         };
-        match k.as_str() {
+        // Short names: a / x and b / y (the lower and upper buttons), grip, stick.
+        let name = match k.as_str() {
+            "a" | "x" => "button_lower",
+            "b" | "y" => "button_upper",
+            "grip" => "squeeze",
+            "stick" => "thumbstick",
+            other => other,
+        };
+        match name {
             "thumbstick" => c.thumbstick = pair()?,
             "trackpad" => c.trackpad = pair()?,
             "trigger" => c.trigger = num()?.clamp(0.0, 1.0),
@@ -380,30 +465,69 @@ fn set_controller(c: &dyn HeadsetControl, hand: usize, body: &Value) -> Result<V
     Ok(json!({ "ok": true, "aim": pose_json(&user.aim_pose(hand)), "input": input_json(&user.controllers[hand]) }))
 }
 
-fn set_device(body: &Value) -> Reply {
+fn set_device(body: &Value) -> ApiResult {
     let mut d = headset::device();
     let mut problems = Vec::new();
     if let Some(p) = body["preset"].as_str() {
-        if let Err(e) = d.set("preset", p) {
-            return error(400, e);
-        }
+        d.set("preset", p)?;
     }
     if let Some(text) = body["settings"].as_str() {
         problems = d.apply_ini(text);
     }
     if !problems.is_empty() {
-        return error(400, problems.join("; "));
+        return Err(problems.join("; ").into());
     }
     let name = d.name.clone();
     match crate::devstore::set(d) {
-        Ok(_) => json_reply(200, json!({ "ok": true, "device": name })),
-        Err(e) => error(500, e),
+        Ok(_) => Ok(json!({ "ok": true, "device": name })),
+        Err(e) => Err(ApiError::new(500, e)),
     }
 }
 
-fn clock(body: &Value) -> Reply {
-    let Some(session) = current() else { return error(409, "no session") };
-    let (Some(gate), Some(info)) = (session.gate(), session.info()) else { return error(409, "no session") };
+/// Set the user exactly (`POST /v1/user`, a recording's `set_user`): each
+/// key given is set, the rest left as they are. A hand's `input` is merged
+/// into what the control API holds on it.
+fn set_user(c: &dyn HeadsetControl, body: &Value) -> Result<Value, String> {
+    if !body.is_object() {
+        return Err("user: an object".into());
+    }
+    let head = &body["head"];
+    if !head.is_null() && vec3(head).is_none() {
+        return Err("head: [x, y, z]".into());
+    }
+    c.set_head(vec3(head), f32_of(&body["yaw"]), f32_of(&body["pitch"]));
+    if let Some(e) = body["eyes"].as_array() {
+        let (Some(y), Some(p)) = (e.first().and_then(f32_of), e.get(1).and_then(f32_of)) else {
+            return Err("eyes: [yaw, pitch]".into());
+        };
+        c.set_gaze(Some(y), Some(p));
+    }
+    if let Some(on) = body["present"].as_bool() {
+        c.set_present(on);
+    }
+    if let Some(on) = body["hands"].as_bool() {
+        c.set_hands(on);
+    }
+    for (name, hand) in [("left", LEFT), ("right", RIGHT)] {
+        let h = &body[name];
+        if h.is_null() {
+            continue;
+        }
+        if !h["input"].is_null() {
+            let mut held = c.held_by_control(hand);
+            apply_input_json(&mut held, &h["input"])?;
+            c.hold_input(hand, held);
+        }
+        if let Some(put) = h.as_object().and_then(|o| o.get("put")) {
+            c.place_controller(hand, if put.is_null() { None } else { Some(pose_of(put)?) });
+        }
+    }
+    Ok(json!({ "ok": true }))
+}
+
+fn clock(body: &Value) -> ApiResult {
+    let session = current().ok_or_else(no_session)?;
+    let (Some(gate), Some(info)) = (session.gate(), session.info()) else { return Err(no_session()) };
     let frame_before = info.frame;
     if let Some(p) = body["paused"].as_bool() {
         gate.set_paused(p);
@@ -426,7 +550,7 @@ fn clock(body: &Value) -> Reply {
         }
     }
     let (paused, allowed) = gate.status();
-    json_reply(200, json!({ "ok": true, "paused": paused, "allowed": allowed, "frame": frame }))
+    Ok(json!({ "ok": true, "paused": paused, "allowed": allowed, "frame": frame }))
 }
 
 pub fn state_name(s: xr::SessionState) -> &'static str {
@@ -443,7 +567,7 @@ pub fn state_name(s: xr::SessionState) -> &'static str {
     }
 }
 
-fn state() -> Value {
+pub fn state() -> Value {
     let d = headset::device();
     let device = json!({
         "name": d.name, "preset": d.preset, "refresh_hz": d.default_refresh, "ipd": d.ipd,
@@ -511,10 +635,12 @@ fn state() -> Value {
     })
 }
 
-fn wait(query: &HashMap<String, String>) -> Reply {
-    let frame: Option<u64> = query.get("frame").and_then(|v| v.parse().ok());
-    let want_state = query.get("state").map(|s| s.to_ascii_uppercase());
-    let timeout = Duration::from_millis(query.get("timeout_ms").and_then(|v| v.parse().ok()).unwrap_or(10_000));
+/// `{frame?, state?, timeout_ms?}`: until the app has ended that frame and/or
+/// the session is in that state (408 with where it got to, on time-out).
+fn wait(args: &Value) -> ApiResult {
+    let frame: Option<u64> = args["frame"].as_f64().map(|f| f as u64);
+    let want_state = args["state"].as_str().map(|s| s.to_ascii_uppercase());
+    let timeout = Duration::from_millis(args["timeout_ms"].as_f64().map(|t| t as u64).unwrap_or(10_000));
     let deadline = Instant::now() + timeout;
     loop {
         let (now_frame, now_state) = match current().and_then(|s| s.info()) {
@@ -523,26 +649,31 @@ fn wait(query: &HashMap<String, String>) -> Reply {
         };
         let ok = frame.is_none_or(|f| now_frame >= f) && want_state.as_deref().is_none_or(|w| w == now_state.as_str());
         if ok {
-            return json_reply(200, json!({ "ok": true, "frame": now_frame, "state": now_state }));
+            return Ok(json!({ "ok": true, "frame": now_frame, "state": now_state }));
         }
         if Instant::now() > deadline {
-            return json_reply(408, json!({ "ok": false, "frame": now_frame, "state": now_state }));
+            return Err(ApiError { status: 408, body: json!({ "ok": false, "frame": now_frame, "state": now_state }) });
         }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
-fn capture(query: &HashMap<String, String>, window: bool) -> Reply {
+/// The next frame's eyes side by side, or the headset window.
+pub fn capture(window: bool, timeout: Duration) -> Result<crate::shared::Image, ApiError> {
+    let control = current_control().ok_or_else(no_session)?;
+    let image = if window { control.capture_window(timeout) } else { control.capture_eyes(timeout) };
+    image.map_err(|e| ApiError::new(504, e))
+}
+
+fn capture_reply(query: &HashMap<String, String>, window: bool) -> Reply {
     let timeout = Duration::from_millis(query.get("timeout_ms").and_then(|v| v.parse().ok()).unwrap_or(5_000));
     let format = query.get("format").map(String::as_str).unwrap_or("png");
     if format != "png" && format != "bmp" {
         return error(400, "format: png or bmp");
     }
-    let Some(control) = current_control() else { return error(409, "no session") };
-    let image = if window { control.capture_window(timeout) } else { control.capture_eyes(timeout) };
-    let image = match image {
+    let image = match capture(window, timeout) {
         Ok(i) => i,
-        Err(e) => return error(504, e),
+        Err(e) => return json_reply(e.status, e.body),
     };
     if format == "bmp" {
         return Reply { status: 200, content_type: "image/bmp", body: bmp_bytes(&image) };
@@ -553,7 +684,7 @@ fn capture(query: &HashMap<String, String>, window: bool) -> Reply {
     }
 }
 
-fn bmp_bytes(i: &crate::shared::Image) -> Vec<u8> {
+pub fn bmp_bytes(i: &crate::shared::Image) -> Vec<u8> {
     let mut out = Vec::with_capacity(54 + i.bgra.len());
     out.extend_from_slice(b"BM");
     out.extend_from_slice(&(54 + i.bgra.len() as u32).to_le_bytes());
@@ -569,7 +700,7 @@ fn bmp_bytes(i: &crate::shared::Image) -> Vec<u8> {
     out
 }
 
-fn png_bytes(i: &crate::shared::Image) -> Result<Vec<u8>, String> {
+pub fn png_bytes(i: &crate::shared::Image) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     {
         let mut e = png::Encoder::new(&mut out, i.width, i.height);

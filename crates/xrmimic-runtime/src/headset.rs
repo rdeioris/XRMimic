@@ -105,29 +105,40 @@ pub trait Headset: Send {
 /// is allowed (`step`), so a test decides exactly when each frame happens.
 #[derive(Default)]
 pub struct FrameGate {
-    /// (paused, frames still allowed while paused, open for good: shut down).
-    state: Mutex<(bool, u64, bool)>,
+    state: Mutex<GateState>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    paused: bool,
+    /// Frames still allowed while paused.
+    allowed: u64,
+    /// Open for good: shut down.
+    open: bool,
+    /// Frames that went through, ever.
+    passed: u64,
 }
 
 impl FrameGate {
     /// Wait until a frame may start; while paused that takes one allowed frame.
     pub fn pass(&self) {
         let mut s = self.state.lock().unwrap();
-        while s.0 && s.1 == 0 && !s.2 {
+        while s.paused && s.allowed == 0 && !s.open {
             s = self.changed.wait(s).unwrap();
         }
-        if s.0 && s.1 > 0 {
-            s.1 -= 1;
+        if s.paused && s.allowed > 0 {
+            s.allowed -= 1;
         }
+        s.passed += 1;
         self.changed.notify_all();
     }
 
     pub fn set_paused(&self, paused: bool) {
         let mut s = self.state.lock().unwrap();
-        s.0 = paused;
+        s.paused = paused;
         if !paused {
-            s.1 = 0;
+            s.allowed = 0;
         }
         self.changed.notify_all();
     }
@@ -135,28 +146,33 @@ impl FrameGate {
     /// Allow `frames` more frames while paused.
     pub fn step(&self, frames: u64) {
         let mut s = self.state.lock().unwrap();
-        s.1 += frames;
+        s.allowed += frames;
         self.changed.notify_all();
     }
 
     /// Wait until the allowed frames have started, up to `timeout`; true if they did.
     pub fn wait_drained(&self, timeout: Duration) -> bool {
         let s = self.state.lock().unwrap();
-        let (s, r) = self.changed.wait_timeout_while(s, timeout, |s| s.1 > 0 && !s.2).unwrap();
+        let (s, r) = self.changed.wait_timeout_while(s, timeout, |s| s.allowed > 0 && !s.open).unwrap();
         drop(s);
         !r.timed_out()
     }
 
     /// Never wait again (the session is ending).
     pub fn open(&self) {
-        self.state.lock().unwrap().2 = true;
+        self.state.lock().unwrap().open = true;
         self.changed.notify_all();
     }
 
     /// (paused, frames still allowed).
     pub fn status(&self) -> (bool, u64) {
         let s = self.state.lock().unwrap();
-        (s.0, s.1)
+        (s.paused, s.allowed)
+    }
+
+    /// How many frames went through the gate (xrWaitFrame calls let on).
+    pub fn passed(&self) -> u64 {
+        self.state.lock().unwrap().passed
     }
 }
 
@@ -189,6 +205,11 @@ pub trait HeadsetControl: Send + Sync {
     fn capture_eyes(&self, timeout: Duration) -> Result<Image, String>;
     /// The headset window as shown (Windows).
     fn capture_window(&self, timeout: Duration) -> Result<Image, String>;
+    /// Switch the frame-stepped clock on or off while the session runs.
+    fn set_stepped(&self, on: bool);
+    fn stepped(&self) -> bool;
+    /// Behave as if the user closed the headset: the app is asked to quit.
+    fn request_close(&self);
 }
 
 /// The headset in the app's process: the simulated user and its thread, the
@@ -201,7 +222,8 @@ pub struct LocalHeadset {
     window: Option<crate::ui::Window>,
     user_thread: Option<std::thread::JoinHandle<()>>,
     clock: FrameClock,
-    stepped: bool,
+    /// The clock was stepped at the last frame (to notice it handed back).
+    was_stepped: bool,
     control: Arc<LocalControl>,
 }
 
@@ -223,8 +245,14 @@ impl LocalHeadset {
         shared.depth_flip_auto.store(options.depth_flip_auto, Ordering::Relaxed);
         *shared.app_name.lock().unwrap() = options.app_name;
         let stepped = std::env::var("XRMIMIC_CLOCK").is_ok_and(|v| v == "step");
-        shared.stepped.store(stepped, Ordering::Relaxed);
-        if stepped {
+        // A script (XRMIMIC_SCRIPT) holds the first session's frames from its
+        // very first one, so a replay starts on the same frame every time.
+        let scripted = crate::script::claim_first_session();
+        shared.stepped.store(stepped || scripted, Ordering::Relaxed);
+        if scripted {
+            shared.gate.set_paused(true);
+        }
+        if stepped || scripted {
             xlog!("frame-stepped clock: frames do not wait, the user moves one period per frame");
         }
         let device = device();
@@ -241,7 +269,7 @@ impl LocalHeadset {
             window: Some(window),
             user_thread,
             clock: FrameClock::new(hz, now),
-            stepped,
+            was_stepped: stepped || scripted,
             control,
         }
     }
@@ -285,11 +313,17 @@ impl Headset for LocalHeadset {
     }
 
     fn next_wake(&mut self, last_wake: i64, now: i64, on_grid: bool) -> i64 {
-        if self.stepped {
+        let stepped = self.shared.stepped.load(Ordering::Relaxed);
+        let was_stepped = std::mem::replace(&mut self.was_stepped, stepped);
+        if stepped {
             // One period of the user's time per frame, whatever the wall clock says.
             self.driver.step(&self.sim, &self.shared, self.clock.period_ns as f32 / 1e9);
             return last_wake + self.clock.period_ns;
         }
+        // Back to real time after the stepped clock (a script handed it
+        // back): its display times may have run ahead of the wall clock, so
+        // pick up from now rather than wait for the wall clock to catch up.
+        let last_wake = if was_stepped { last_wake.min(now) } else { last_wake };
         if on_grid {
             self.clock.wake_after(last_wake, now)
         } else {
@@ -302,7 +336,7 @@ impl Headset for LocalHeadset {
     }
 
     fn stepped(&self) -> bool {
-        self.stepped
+        self.shared.stepped.load(Ordering::Relaxed)
     }
 
     fn close_requested(&self) -> bool {
@@ -315,6 +349,13 @@ impl Headset for LocalHeadset {
 
     fn control(&self) -> Arc<dyn HeadsetControl> {
         self.control.clone()
+    }
+
+    fn frame_submitted(&self, frame: u64, _shown: u64) {
+        if crate::record::on() {
+            let user = self.sim.lock().unwrap().clone();
+            crate::record::frame(frame, &user, self.shared.hands.load(Ordering::SeqCst));
+        }
     }
 
     fn report_dpad(&self, dpad: Vec<(usize, &'static str, [bool; 5])>) {
@@ -438,6 +479,18 @@ impl HeadsetControl for LocalControl {
     // their depth while the Depth view is on.
     fn capture_window(&self, timeout: Duration) -> Result<Image, String> {
         request_picture(&self.shared.window_requests, timeout, "window picture")
+    }
+
+    fn set_stepped(&self, on: bool) {
+        self.shared.stepped.store(on, Ordering::Relaxed);
+    }
+
+    fn stepped(&self) -> bool {
+        self.shared.stepped.load(Ordering::Relaxed)
+    }
+
+    fn request_close(&self) {
+        self.shared.close_requested.store(true, Ordering::SeqCst);
     }
 }
 

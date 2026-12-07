@@ -150,6 +150,31 @@ pub fn call(name: &'static str, args: &[(&'static str, &dyn TraceArg)], f: impl 
     r
 }
 
+/// A line of the runtime's own in the trace (and so in the window's Logs
+/// tab): `name` stands where a call's name would, `text` for its arguments.
+pub fn note(name: &'static str, text: String) {
+    let t_ms = Instant::now().duration_since(*START).as_secs_f64() * 1e3;
+    let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+    ring.seq += 1;
+    let e = Arc::new(Entry {
+        seq: ring.seq,
+        t_ms,
+        thread: thread_number(),
+        name,
+        args: clip(text),
+        result: xr::Result::SUCCESS,
+        outs: String::new(),
+        dur_us: 0,
+    });
+    if let Some(f) = ring.file.as_mut() {
+        let _ = writeln!(f, "{}", e.line());
+    }
+    if ring.entries.len() >= CAPACITY {
+        ring.entries.pop_front();
+    }
+    ring.entries.push_back(e);
+}
+
 fn clip(mut s: String) -> String {
     if s.len() > MAX_ARG {
         let mut cut = MAX_ARG;

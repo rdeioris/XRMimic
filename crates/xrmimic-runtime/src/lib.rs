@@ -12,6 +12,8 @@ pub mod trace;
 
 mod api;
 mod control;
+mod record;
+mod script;
 mod headset;
 mod devstore;
 mod input;

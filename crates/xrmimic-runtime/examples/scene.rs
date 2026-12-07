@@ -765,7 +765,7 @@ unsafe fn run() -> i32 {
         Pose::new(Quat { x: o.x, y: o.y, z: o.z, w: o.w }, Vec3::new(p.position.x, p.position.y, p.position.z))
     };
     let to_fov = |f: &xr::Fovf| Fov { left: f.angle_left, right: f.angle_right, up: f.angle_up, down: f.angle_down };
-    let start = std::time::Instant::now();
+    let mut first_display: Option<i64> = None;
     let mut head_h: Option<f32> = None;
     let mut last: Option<[(Pose, Fov); 2]> = None;
     let mut frames = 0u32;
@@ -819,7 +819,11 @@ unsafe fn run() -> i32 {
         let eyes = [(to_pose(&views[0].pose), to_fov(&views[0].fov)), (to_pose(&views[1].pose), to_fov(&views[1].fov))];
         let h = *head_h.get_or_insert(eyes[0].0.position.y);
         // Still in tests, so the window's picture and the reference match.
-        let t = if snapshot.is_some() { 0.0 } else { start.elapsed().as_secs_f32() };
+        // Otherwise the scene moves with the display times the runtime
+        // predicts, so a run on the stepped clock (a script, a replay) draws
+        // the same pictures every time.
+        let first = *first_display.get_or_insert(fs.predicted_display_time.as_nanos());
+        let t = if snapshot.is_some() { 0.0 } else { (fs.predicted_display_time.as_nanos() - first) as f32 / 1e9 };
         // Controllers: read the actions, draw each at its grip.
         let active = xr::ActiveActionSet { action_set: set, subaction_path: xr::Path::NULL };
         let si = xr::ActionsSyncInfo {

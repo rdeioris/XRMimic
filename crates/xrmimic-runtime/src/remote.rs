@@ -302,4 +302,9 @@ impl HeadsetControl for NoControl {
     fn capture_window(&self, _: Duration) -> Result<Image, String> {
         Err("the headset runs in xrmimic-server: use its control API".into())
     }
+    fn set_stepped(&self, _: bool) {}
+    fn stepped(&self) -> bool {
+        false
+    }
+    fn request_close(&self) {}
 }

@@ -63,7 +63,7 @@ impl ControlledSession for ServerSession {
     }
 
     fn clock(&self) -> (bool, i64) {
-        self.clock
+        (self.control.stepped(), self.clock.1)
     }
 }
 
@@ -218,6 +218,8 @@ fn handle(req: Request, client: &Client) -> Reply {
                 return Reply::Error { message: format!("frame handles: {e}") };
             }
             *s.target.slot.lock().unwrap() = slot;
+            // Recordings (crate::record) take the user as each frame ends.
+            s.headset.lock().unwrap().frame_submitted(frame, shown);
             let mut i = s.info.lock().unwrap();
             i.frame = frame;
             i.shown = shown;

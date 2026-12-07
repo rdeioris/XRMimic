@@ -127,6 +127,9 @@ const ID_REPROJECT: usize = 104;
 const ID_PRESENCE: usize = 120;
 /// Width of the toolbar's Take off / Put on button.
 const PRESENCE_W: i32 = 70;
+/// "Record" / "Stop rec": record the user as a script (crate::record); F9 too.
+const ID_RECORD: usize = 121;
+const RECORD_W: i32 = 70;
 const ID_MASK: usize = 110;
 /// Quad views: the width of the soft edge where a focus view blends into its
 /// context view, as a fraction of the inset (the shader's fe.y).
@@ -168,6 +171,8 @@ struct Hwnds {
     blend_label: HWND,
     /// Take the headset off / put it on.
     presence: HWND,
+    /// Start or stop a recording.
+    record: HWND,
 }
 
 thread_local! {
@@ -199,9 +204,10 @@ unsafe fn layout_frame(w: i32, h: i32) {
     let panel_w = if on { PANEL_W.min(w - 240).max(0) } else { 0 };
     let view_w = (w - panel_w).max(1);
     let _ = MoveWindow(hw.view, 0, TOOLBAR, view_w, (h - TOOLBAR).max(1), true);
-    // Right to left: Panel, Centre, Depth, Reproject, Mask, Take off, the blend label.
-    let _ = MoveWindow(hw.combo, 8, 6, (view_w - 8 - 410 - PRESENCE_W - BLEND_LABEL_W).max(120), 320, true);
-    let _ = MoveWindow(hw.blend_label, view_w - 398 - PRESENCE_W - BLEND_LABEL_W, 10, BLEND_LABEL_W, 18, true);
+    // Right to left: Panel, Centre, Depth, Reproject, Mask, Take off, Record, the blend label.
+    let _ = MoveWindow(hw.combo, 8, 6, (view_w - 8 - 416 - PRESENCE_W - RECORD_W - BLEND_LABEL_W).max(120), 320, true);
+    let _ = MoveWindow(hw.blend_label, view_w - 404 - PRESENCE_W - RECORD_W - BLEND_LABEL_W, 10, BLEND_LABEL_W, 18, true);
+    let _ = MoveWindow(hw.record, view_w - 398 - PRESENCE_W - RECORD_W, 6, RECORD_W, 24, true);
     let _ = MoveWindow(hw.presence, view_w - 392 - PRESENCE_W, 6, PRESENCE_W, 24, true);
     let _ = MoveWindow(hw.mask, view_w - 384, 8, 58, 20, true);
     let _ = MoveWindow(hw.reproject, view_w - 322, 8, 82, 20, true);
@@ -291,6 +297,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // P: take the headset off / put it back on.
             if vk == b'P' as usize && !repeat {
                 with_input(|i| i.presence = true);
+            }
+            // F9: start or stop recording the user.
+            if vk == VK_F9.0 as usize && !repeat {
+                crate::record::toggle();
             }
             if msg == WM_SYSKEYDOWN && vk == VK_F4.0 as usize {
                 return DefWindowProcW(hwnd, msg, wp, lp);
@@ -406,6 +416,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_COMMAND if (wp.0 & 0xffff) == ID_PRESENCE => {
             with_input(|i| i.presence = true);
+            focus_view();
+            LRESULT(0)
+        }
+        WM_COMMAND if (wp.0 & 0xffff) == ID_RECORD => {
+            crate::record::toggle();
             focus_view();
             LRESULT(0)
         }
@@ -1289,6 +1304,22 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
         )?;
         SendMessageW(presence, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         let mut presence_shown = true;
+        let record = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            w!("Record"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            0,
+            6,
+            RECORD_W,
+            24,
+            Some(hwnd),
+            Some(HMENU(ID_RECORD as _)),
+            Some(hinst.into()),
+            None,
+        )?;
+        SendMessageW(record, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        let mut record_shown = false;
         let view = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("xrmimic-view"),
@@ -1316,6 +1347,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     panel: panel_box,
                     blend_label,
                     presence,
+                    record,
                 })
         });
         fill_combo();
@@ -1662,6 +1694,12 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             if present != presence_shown {
                 presence_shown = present;
                 let _ = SetWindowTextW(presence, if present { w!("Take off") } else { w!("Put on") });
+            }
+            // Recording (the button, F9 or the control API).
+            let recording = crate::record::on();
+            if recording != record_shown {
+                record_shown = recording;
+                let _ = SetWindowTextW(record, if recording { w!("Stop rec") } else { w!("Record") });
             }
             crate::inputtab::tick(&sim);
             // Input -> simulated user.
