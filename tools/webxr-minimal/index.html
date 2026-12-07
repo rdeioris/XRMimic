@@ -1,0 +1,195 @@
+<!doctype html>
+<!--
+  The smallest useful WebXR app: one file, plain WebGL 2, no libraries.
+  Enter VR shows a floor grid and a ring of cubes around you; your controllers
+  are drawn as boxes, and pulling a trigger turns the cube that controller
+  points at white. Read it top to bottom: setup, the session, the frame loop.
+
+  Run it on XRMimic:  .\xrmimic-chrome.ps1 -Minimal
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Minimal WebXR</title>
+<style>
+  body { margin: 0; font: 16px system-ui, sans-serif; background: #15171c; color: #e8e6df;
+         display: grid; place-items: center; height: 100vh; }
+  main { text-align: center; }
+  button { font: inherit; padding: 12px 28px; border-radius: 8px; border: 0; background: #378add; color: #fff; cursor: pointer; }
+  button:disabled { background: #555; cursor: default; }
+  p { color: #a8a69e; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Minimal WebXR</h1>
+  <button id="enter" disabled>Checking for VR…</button>
+  <p id="status"></p>
+</main>
+<script>
+"use strict";
+const enter = document.getElementById("enter");
+const status = document.getElementById("status");
+
+// ---------------------------------------------------------------- 1. setup
+// A WebGL 2 context that can render for an XR device.
+const canvas = document.createElement("canvas");
+const gl = canvas.getContext("webgl2", { xrCompatible: true });
+
+// One shader for everything: a box or line with a flat colour, lit by its normal.
+function shader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const program = gl.createProgram();
+gl.attachShader(program, shader(gl.VERTEX_SHADER, `#version 300 es
+  in vec3 position; in vec3 normal;
+  uniform mat4 projection, view, model;
+  out vec3 n;
+  void main() { n = mat3(model) * normal; gl_Position = projection * view * model * vec4(position, 1.0); }`));
+gl.attachShader(program, shader(gl.FRAGMENT_SHADER, `#version 300 es
+  precision mediump float;
+  in vec3 n; uniform vec3 colour; uniform float lit; out vec4 out_colour;
+  void main() {
+    float light = mix(1.0, 0.55 + 0.45 * max(dot(normalize(n), normalize(vec3(0.4, 1.0, 0.3))), 0.0), lit);
+    out_colour = vec4(colour * light, 1.0);
+  }`));
+gl.linkProgram(program);
+const at = (name) => gl.getUniformLocation(program, name);
+
+// A unit cube (-0.5..0.5), and the floor grid as lines.
+function mesh(positions, normals, mode) {
+  const vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  for (const [i, data] of [[0, positions], [1, normals]]) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(i);
+    gl.vertexAttribPointer(i, 3, gl.FLOAT, false, 0, 0);
+  }
+  return { vao, count: positions.length / 3, mode };
+}
+gl.bindAttribLocation(program, 0, "position");
+gl.bindAttribLocation(program, 1, "normal");
+gl.linkProgram(program);
+
+const cube = (() => {
+  const p = [], n = [];
+  const faces = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  for (const [a, b, c] of faces) for (const s of [-1, 1]) {
+    const corner = (u, v) => { const q = [0, 0, 0]; q[a] = s * 0.5; q[b] = u * 0.5; q[c] = v * 0.5; return q; };
+    const quad = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, -1), corner(1, 1), corner(-1, 1)];
+    const normal = [0, 0, 0]; normal[a] = s;
+    for (const q of quad) { p.push(...q); n.push(...normal); }
+  }
+  return mesh(p, n, gl.TRIANGLES);
+})();
+
+const grid = (() => {
+  const p = [];
+  for (let i = -5; i <= 5; i++) { p.push(i, 0, -5, i, 0, 5, -5, 0, i, 5, 0, i); }
+  return mesh(p, p.map(() => 0), gl.LINES);
+})();
+
+// The scene: eight cubes in a ring, 2 m away, at chest height.
+const cubes = Array.from({ length: 8 }, (_, i) => {
+  const a = (i / 8) * Math.PI * 2;
+  return { x: Math.sin(a) * 2, y: 1.2, z: -Math.cos(a) * 2, hue: i / 8, hit: false };
+});
+
+// Column-major 4x4 matrices, as WebXR gives them.
+function translateScale(x, y, z, s) { return [s, 0, 0, 0, 0, s, 0, 0, 0, 0, s, 0, x, y, z, 1]; }
+function scaled(m, s) { return m.map((v, i) => (i < 12 ? v * s : v)); }
+function hsl(h) {
+  const f = (k) => { const t = (k + h * 12) % 12; return 0.6 - 0.45 * Math.max(-1, Math.min(t - 3, 9 - t, 1)); };
+  return [f(0), f(8), f(4)];
+}
+
+function draw(m, model, colour, lit = 1) {
+  gl.uniformMatrix4fv(at("model"), false, model);
+  gl.uniform3fv(at("colour"), colour);
+  gl.uniform1f(at("lit"), lit);
+  gl.bindVertexArray(m.vao);
+  gl.drawArrays(m.mode, 0, m.count);
+}
+
+// ---------------------------------------------------------------- 2. the session
+let refSpace = null;
+
+async function start() {
+  const session = await navigator.xr.requestSession("immersive-vr", { requiredFeatures: ["local-floor"] });
+  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+  refSpace = await session.requestReferenceSpace("local-floor");
+  session.addEventListener("end", () => { enter.textContent = "Enter VR"; status.textContent = "Session ended."; });
+  enter.textContent = "In VR…";
+  status.textContent = "Look around; pull a trigger at a cube.";
+  session.requestAnimationFrame(frame);
+}
+
+// ---------------------------------------------------------------- 3. every frame
+function frame(time, xrFrame) {
+  const session = xrFrame.session;
+  session.requestAnimationFrame(frame);
+  const pose = xrFrame.getViewerPose(refSpace);
+  if (!pose) return;
+
+  // Controllers: where each points (target ray), whether its trigger is held.
+  const hands = [];
+  for (const source of session.inputSources) {
+    const grip = source.gripSpace && xrFrame.getPose(source.gripSpace, refSpace);
+    const ray = xrFrame.getPose(source.targetRaySpace, refSpace);
+    const trigger = source.gamepad?.buttons[0]?.pressed ?? false;
+    hands.push({ grip, ray, trigger });
+  }
+  // A held trigger lights the cube nearest the controller's ray.
+  for (const c of cubes) c.hit = false;
+  for (const h of hands) {
+    if (!h.trigger || !h.ray) continue;
+    const m = h.ray.transform.matrix;
+    const o = [m[12], m[13], m[14]], d = [-m[8], -m[9], -m[10]];
+    let best = null, bestDist = 0.4;
+    for (const c of cubes) {
+      const v = [c.x - o[0], c.y - o[1], c.z - o[2]];
+      const t = v[0] * d[0] + v[1] * d[1] + v[2] * d[2];
+      if (t <= 0) continue;
+      const dist = Math.hypot(v[0] - t * d[0], v[1] - t * d[1], v[2] - t * d[2]);
+      if (dist < bestDist) { best = c; bestDist = dist; }
+    }
+    if (best) best.hit = true;
+  }
+
+  // Draw once per eye, into that eye's part of the layer.
+  const layer = session.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  gl.clearColor(0.08, 0.09, 0.11, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(program);
+  for (const view of pose.views) {
+    const vp = layer.getViewport(view);
+    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    gl.uniformMatrix4fv(at("projection"), false, view.projectionMatrix);
+    gl.uniformMatrix4fv(at("view"), false, view.transform.inverse.matrix);
+    draw(grid, translateScale(0, 0, 0, 1), [0.35, 0.37, 0.4], 0);
+    for (const c of cubes) draw(cube, translateScale(c.x, c.y, c.z, 0.35), c.hit ? [1, 1, 1] : hsl(c.hue));
+    for (const h of hands) if (h.grip) draw(cube, scaled(h.grip.transform.matrix, 0.08), h.trigger ? [1, 1, 1] : [0.85, 0.5, 0.2]);
+  }
+}
+
+// ---------------------------------------------------------------- the button
+if (!navigator.xr) {
+  status.textContent = "This browser has no WebXR.";
+} else {
+  navigator.xr.isSessionSupported("immersive-vr").then((ok) => {
+    enter.disabled = !ok;
+    enter.textContent = ok ? "Enter VR" : "No VR headset found";
+  });
+  enter.addEventListener("click", () => start().catch((e) => { status.textContent = String(e); }));
+}
+</script>
+</body>
+</html>

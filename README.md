@@ -25,8 +25,14 @@ This builds `target\release\xrmimic_runtime.dll` (the runtime) and
 
 ```powershell
 .\xrmimic-chrome.ps1                                  # the XRMimic test page
+.\xrmimic-chrome.ps1 -Minimal                         # the minimal WebXR app
 .\xrmimic-chrome.ps1 -Url "http://localhost:8092/"    # any WebXR page
 ```
+
+`tools/webxr-minimal/index.html` is the smallest useful WebXR app, in one
+file with plain WebGL 2 and no libraries. It draws a floor grid and a ring of
+cubes around you, and your controllers as boxes; a trigger turns the cube that
+controller points at white. Read it as a starting point for your own pages.
 
 The launcher starts Chrome on its own profile (`%LOCALAPPDATA%\xrmimic\chrome-profile`)
 with `XR_RUNTIME_JSON` pointing at a fresh copy of the runtime, so only that

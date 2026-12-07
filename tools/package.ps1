@@ -31,6 +31,7 @@ try {
     Copy-Item xrmimic-chrome.ps1, xrmimic-run.ps1, README.md, LICENSE-MIT, LICENSE-APACHE $stage
     New-Item -ItemType Directory -Force (Join-Path $stage "tools") | Out-Null
     Copy-Item -Recurse tools\testpage (Join-Path $stage "tools\testpage")
+    Copy-Item -Recurse tools\webxr-minimal (Join-Path $stage "tools\webxr-minimal")
     # The manifest: the runtime next to it (the loader reads the path relative to the file).
     @'
 {

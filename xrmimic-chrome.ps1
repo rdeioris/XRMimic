@@ -2,10 +2,11 @@
 # The runtime is chosen through XR_RUNTIME_JSON for this Chrome only; the
 # system's active runtime changes only if you pick one in the headset window.
 #
-#   .\xrmimic-chrome.ps1 [-Url <url>] [-Chrome <path>] [-UserDataDir <dir>] [-NoSandbox]
+#   .\xrmimic-chrome.ps1 [-Url <url>] [-Minimal] [-Chrome <path>] [-UserDataDir <dir>] [-NoSandbox]
 #
 # Without -Url it opens the XRMimic test page (tools\testpage), served on
-# http://localhost:8771/ by xrmimic-launch until this Chrome exits.
+# http://localhost:8771/ by xrmimic-launch until this Chrome exits. -Minimal
+# opens the smallest WebXR app instead (tools\webxr-minimal, on port 8772).
 #
 # Chrome keeps its sandbox: its XR process runs in an AppContainer, so the
 # runtime copy, manifest and log live in %LOCALAPPDATA%\xrmimic\runtime, the one
@@ -15,8 +16,12 @@ param(
     [int]$TestPagePort = 8771,
     [string]$Chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe",
     [string]$UserDataDir = (Join-Path $env:LOCALAPPDATA "xrmimic\chrome-profile"),
-    [switch]$NoSandbox
+    [switch]$NoSandbox,
+    # The minimal WebXR app (tools\webxr-minimal) instead of the test page.
+    [switch]$Minimal
 )
+$pageDir = "tools\testpage"
+if ($Minimal) { $pageDir = "tools\webxr-minimal"; if (-not $PSBoundParameters.ContainsKey("TestPagePort")) { $TestPagePort = 8772 } }
 
 # The binaries: next to this script in a release package, or in a checkout's build.
 $bin = $PSScriptRoot
@@ -95,7 +100,7 @@ if (-not $Url) {
     $Url = "http://localhost:$TestPagePort/"
     $busy = Get-NetTCPConnection -LocalPort $TestPagePort -State Listen -ErrorAction SilentlyContinue
     if (-not $busy) {
-        $page = Join-Path $PSScriptRoot "tools\testpage"
+        $page = Join-Path $PSScriptRoot $pageDir
         $server = Start-Process -FilePath $helper -ArgumentList @("serve", "`"$page`"", $TestPagePort) -WindowStyle Hidden -PassThru
         for ($i = 0; $i -lt 40; $i++) {
             if (Get-NetTCPConnection -LocalPort $TestPagePort -State Listen -ErrorAction SilentlyContinue) { break }
