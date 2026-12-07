@@ -113,6 +113,8 @@ T_GRAPHICS_REQUIREMENTS_D3D11_KHR = 1000027002
 T_HAND_TRACKER_CREATE_INFO_EXT = 1000051001
 T_HAND_JOINTS_LOCATE_INFO_EXT = 1000051002
 T_HAND_JOINT_LOCATIONS_EXT = 1000051003
+T_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT = 1000030000
+T_EYE_GAZE_SAMPLE_TIME_EXT = 1000030001
 T_COMPOSITION_LAYER_EQUIRECT2_KHR = 1000091000
 T_COMPOSITION_LAYER_DEPTH_TEST_FB = 1000212000
 
@@ -311,6 +313,10 @@ class HandJointLocation(Structure):
 
 HandJointLocations = xr_struct('HandJointLocations', T_HAND_JOINT_LOCATIONS_EXT, [
     ('isActive', c_uint32), ('jointCount', c_uint32), ('jointLocations', POINTER(HandJointLocation))])
+
+SystemEyeGazeInteractionProperties = xr_struct('SystemEyeGazeInteractionProperties', T_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT, [
+    ('supportsEyeGazeInteraction', c_uint32)])
+EyeGazeSampleTime = xr_struct('EyeGazeSampleTime', T_EYE_GAZE_SAMPLE_TIME_EXT, [('time', c_int64)])
 
 
 class NegotiateLoaderInfo(Structure):
@@ -1675,6 +1681,101 @@ def s_control():
 
 
 @scenario
+def s_eye_gaze():
+    """XR_EXT_eye_gaze_interaction (Quest Pro preset): the gaze pose at the head,
+    turned by POST /v1/eyes, with its sample time."""
+    c = Checks()
+    ext = 'XR_EXT_eye_gaze_interaction'
+    app = App(DEFAULT_EXTENSIONS + [ext])
+    offered = app.available_extensions()
+    c.eq('offered at spec version 2 (Quest Pro preset)', offered.get(ext), 2)
+    app.start()
+    eg = SystemEyeGazeInteractionProperties()
+    sp = SystemProperties(next=ctypes.addressof(eg))
+    check(app.f('xrGetSystemProperties')(app.instance, app.system_id, byref(sp)))
+    c.eq('system name', sp.systemName.decode(), 'Meta Quest Pro')
+    c.eq('supportsEyeGazeInteraction', eg.supportsEyeGazeInteraction, 1)
+    ctl = Control()
+    f = app.f
+    gset = c_uint64()
+    check(f('xrCreateActionSet')(app.instance, byref(ActionSetCreateInfo(
+        actionSetName=b'eyes', localizedActionSetName=b'Eyes', priority=0)), byref(gset)))
+    gaze = c_uint64()
+    check(f('xrCreateAction')(gset, byref(ActionCreateInfo(actionName=b'gaze', actionType=POSE_INPUT,
+                                                           localizedActionName=b'Gaze')), byref(gaze)))
+    profile = '/interaction_profiles/ext/eye_gaze_interaction'
+
+    def suggest(path):
+        b = (ActionSuggestedBinding * 1)(ActionSuggestedBinding(gaze.value, app.path(path)))
+        return f('xrSuggestInteractionProfileBindings')(app.instance, byref(InteractionProfileSuggestedBinding(
+            interactionProfile=app.path(profile), countSuggestedBindings=1, suggestedBindings=b)))
+    c.eq('a path outside the profile refused', RESULT_NAME.get(suggest('/user/eyes_ext/input/blink')), 'ERROR_PATH_UNSUPPORTED')
+    c.eq('gaze pose binding accepted', RESULT_NAME.get(suggest('/user/eyes_ext/input/gaze_ext/pose')), 'SUCCESS')
+    sets = (c_uint64 * 1)(gset.value)
+    check(f('xrAttachSessionActionSets')(app.session, byref(SessionActionSetsAttachInfo(countActionSets=1, actionSets=sets))))
+    space = c_uint64()
+    check(f('xrCreateActionSpace')(app.session, byref(ActionSpaceCreateInfo(
+        action=gaze.value, subactionPath=0, poseInActionSpace=pose())), byref(space)))
+    view = app.space(SPACE_VIEW)
+    eyes = eye_swapchains(app)
+    last = {}
+
+    def render(i, views, fs):
+        active = (ActiveActionSet * 1)(ActiveActionSet(gset.value, 0))
+        check(f('xrSyncActions')(app.session, byref(ActionsSyncInfo(countActiveActionSets=1, activeActionSets=active))))
+        last['time'] = fs.predictedDisplayTime
+        paint_eyes(app, eyes, [RED, GREEN])
+        return [app.projection(eyes, views)]
+    app.run(render, frames=20)
+    ips = InteractionProfileState()
+    check(f('xrGetCurrentInteractionProfile')(app.session, c_uint64(app.path('/user/eyes_ext')), byref(ips)))
+    c.eq('profile for /user/eyes_ext', app.path_str(ips.interactionProfile) if ips.interactionProfile else '', profile)
+    ps = ActionStatePose()
+    check(f('xrGetActionStatePose')(app.session, byref(ActionStateGetInfo(action=gaze.value)), byref(ps)))
+    c.eq('gaze action active', ps.isActive, 1)
+
+    def locate_gaze(base, t):
+        st = EyeGazeSampleTime()
+        loc = SpaceLocation(next=ctypes.addressof(st))
+        check(f('xrLocateSpace')(space, base, c_int64(t), byref(loc)), 'xrLocateSpace gaze')
+        return loc, st.time
+    loc, t = locate_gaze(view, last['time'])
+    p, q = loc.pose.position, loc.pose.orientation
+    c.ok('located: valid and tracked', loc.locationFlags & 0xF == 0xF, loc.locationFlags)
+    c.ok('at the head (VIEW origin)', math.hypot(p.x, p.y, p.z) < 1e-4, (p.x, p.y, p.z))
+    c.ok('looking straight ahead (identity in VIEW)', abs(abs(q.w) - 1) < 1e-4, (q.x, q.y, q.z, q.w))
+    c.eq('sample time: the time asked for', t, last['time'])
+    head = app.locate(view, app.stage).pose.position
+    gs = locate_gaze(app.stage, last['time'])[0].pose.position
+    c.ok('between the eyes in STAGE', math.dist((head.x, head.y, head.z), (gs.x, gs.y, gs.z)) < 1e-4, (gs.x, gs.y, gs.z))
+    # The control API turns the eyes 0.3 rad left of the head.
+    st, r = ctl.post('/v1/eyes', {'yaw': 0.3})
+    c.ok('POST /v1/eyes', st == 200 and abs(r['gaze']['yaw'] - 0.3) < 1e-6, (st, r))
+    app.run(render, frames=3)
+    loc, t = locate_gaze(view, last['time'])
+    q = loc.pose.orientation
+    fwd = qrot((q.x, q.y, q.z, q.w), (0, 0, -1))
+    c.near('gaze turned 0.3 rad about Y', math.atan2(-fwd[0], -fwd[2]), 0.3, 1e-4)
+    c.near('no pitch', fwd[1], 0.0, 1e-4)
+    c.ok('orientation is a turn about Y only', abs(q.x) < 1e-5 and abs(q.z) < 1e-5 and abs(q.y - math.sin(0.15)) < 1e-4,
+         (q.x, q.y, q.z, q.w))
+    c.eq('sample time after the turn', t, last['time'])
+    _, state = ctl.get('/v1/state')
+    g = state['session']['user'].get('gaze') or {}
+    c.ok('state: user.gaze yaw and pitch', abs(g.get('yaw', 9) - 0.3) < 1e-6 and g.get('pitch') == 0.0, g)
+    c.ok('state: the gaze pose at the head', math.dist(g.get('pose', {}).get('position', [9, 9, 9]), (head.x, head.y, head.z)) < 1e-3,
+         g.get('pose'))
+    c.eq('bad body refused', ctl.post('/v1/eyes', {'yaw': 'left'})[0], 400)
+    # A reference space never reports a gaze sample time.
+    st0 = EyeGazeSampleTime(time=123)
+    loc = SpaceLocation(next=ctypes.addressof(st0))
+    check(f('xrLocateSpace')(view, app.stage, c_int64(last['time']), byref(loc)))
+    c.eq('VIEW space: no sample time', st0.time, 0)
+    app.stop()
+    return c
+
+
+@scenario
 def s_control_token():
     """XRMIMIC_CONTROL_TOKEN: requests need it."""
     c = Checks()
@@ -1793,6 +1894,7 @@ TESTS = {
     'boundary_without_play_area': ('boundary', {'XRMIMIC_PY_PLAY_AREA': '0', 'XRMIMIC_PY_NO_PLAY_AREA': '1'}, True),
     'haptics_bar': ('haptics_bar', {}, True),
     'control': ('control', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, True),
+    'eye_gaze': ('eye_gaze', {'XRMIMIC_DEVICE': 'questpro', 'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'control_token': ('control_token', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CONTROL_TOKEN': 's3cret'}, False),
     'stepped_clock': ('stepped', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CLOCK': 'step', 'XRMIMIC_TEST_MOVE': '1'}, False),
 }

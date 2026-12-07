@@ -8,6 +8,9 @@ use crate::math::{Pose, Quat, Vec3};
 pub const LEFT: usize = 0;
 pub const RIGHT: usize = 1;
 
+/// How far the simulated eyes turn from straight ahead, either way (60 degrees).
+pub const GAZE_LIMIT: f32 = std::f32::consts::FRAC_PI_3;
+
 /// One controller's input values (Touch layout).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -136,6 +139,13 @@ pub struct SimState {
     pub pan_speed: f32,
     /// Metres per wheel notch.
     pub zoom_step: f32,
+    /// Where the eyes look (XR_EXT_eye_gaze_interaction): yaw (positive
+    /// left) and pitch (positive up) in radians from the head's forward
+    /// direction; 0, 0 looks straight ahead.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub gaze_yaw: f32,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub gaze_pitch: f32,
 }
 
 impl SimState {
@@ -157,7 +167,28 @@ impl SimState {
             walk_speed: 1.4,
             pan_speed: 0.004,
             zoom_step: 0.25,
+            gaze_yaw: 0.0,
+            gaze_pitch: 0.0,
         }
+    }
+
+    /// Set the gaze relative to the head, each angle kept within what eyes
+    /// turn ([`GAZE_LIMIT`]).
+    pub fn set_gaze(&mut self, yaw: Option<f32>, pitch: Option<f32>) {
+        if let Some(y) = yaw {
+            self.gaze_yaw = y.clamp(-GAZE_LIMIT, GAZE_LIMIT);
+        }
+        if let Some(p) = pitch {
+            self.gaze_pitch = p.clamp(-GAZE_LIMIT, GAZE_LIMIT);
+        }
+    }
+
+    /// The eye gaze pose in STAGE space: between the eyes (the head pose),
+    /// turned from the head's orientation by the gaze yaw, then pitch.
+    pub fn gaze_pose(&self) -> Pose {
+        let head = self.head_pose();
+        let eyes = Quat::from_yaw_pitch_roll(self.gaze_yaw, self.gaze_pitch, 0.0);
+        Pose::new((head.orientation * eyes).normalized(), head.position)
     }
 
     pub fn toggle_active_controller(&mut self) {
@@ -380,6 +411,26 @@ mod tests {
             assert!(close(dir, want));
         }
         assert!(s.aim_pose(LEFT).position.x < s.aim_pose(RIGHT).position.x);
+    }
+
+    #[test]
+    fn the_gaze_turns_with_the_head_and_then_by_its_own_offset() {
+        let mut s = sim();
+        assert!((s.gaze_pose().position - s.head_pose().position).length() < 1e-6);
+        let fwd = |q: Quat| q.rotate(Vec3::new(0.0, 0.0, -1.0));
+        assert!(close(fwd(s.gaze_pose().orientation), Vec3::new(0.0, 0.0, -1.0)), "straight ahead at first");
+        s.set_gaze(Some(0.3), None);
+        let want = Vec3::new(-(0.3f32).sin(), 0.0, -(0.3f32).cos());
+        assert!(close(fwd(s.gaze_pose().orientation), want), "0.3 rad left");
+        // The head turns too: the gaze is the sum.
+        s.yaw = 0.2;
+        let want = Vec3::new(-(0.5f32).sin(), 0.0, -(0.5f32).cos());
+        assert!(close(fwd(s.gaze_pose().orientation), want));
+        s.yaw = 0.0;
+        s.set_gaze(Some(0.0), Some(0.25));
+        assert!((fwd(s.gaze_pose().orientation).y - (0.25f32).sin()).abs() < 1e-5, "pitch up looks up");
+        s.set_gaze(Some(5.0), Some(-5.0));
+        assert_eq!((s.gaze_yaw, s.gaze_pitch), (GAZE_LIMIT, -GAZE_LIMIT));
     }
 
     #[test]

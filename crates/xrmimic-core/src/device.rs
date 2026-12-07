@@ -35,6 +35,7 @@ pub const OPTIONAL_EXTENSIONS: &[(&str, u32, &str)] = &[
     ("XR_EXT_hand_interaction", 1, "hand interaction profile: pinch, grasp, poke"),
     ("XR_MSFT_hand_interaction", 1, "Microsoft hand interaction profile: select, squeeze"),
     ("XR_OCULUS_audio_device_guid", 1, "the headset's speakers and microphone: this PC's (Windows)"),
+    ("XR_EXT_eye_gaze_interaction", 2, "eye gaze pose (POST /v1/eyes)"),
 ];
 
 /// Interaction profiles for tracked hands (the Input tab's Hands), with the
@@ -147,7 +148,8 @@ impl DeviceProfile {
                 &[72.0, 90.0],
                 90.0,
                 CONTROLLERS[2].0,
-            ),
+            )
+            .eye_tracked(),
             Self::make(
                 "index",
                 "Valve Index",
@@ -181,6 +183,12 @@ impl DeviceProfile {
                 CONTROLLERS[5].0,
             ),
         ]
+    }
+
+    /// Presets with eye tracking (the Quest Pro) offer the eye gaze profile.
+    fn eye_tracked(mut self) -> DeviceProfile {
+        self.extensions.push("XR_EXT_eye_gaze_interaction".to_string());
+        self
     }
 
     /// Room-scale presets (base stations) get a larger play area.
@@ -484,6 +492,9 @@ mod tests {
         assert!(!ext("index").iter().any(|e| e.contains("hand")), "an Index does not track hands");
         assert!(ext("quest3").contains(&"XR_EXT_hand_tracking".to_string()));
         assert!(ext("index").iter().any(|e| e.contains("depth")), "shown, so on");
+        let gaze = |id: &str| ext(id).iter().any(|e| e == "XR_EXT_eye_gaze_interaction");
+        assert!(gaze("questpro"), "the Quest Pro tracks the eyes");
+        assert!(!gaze("quest2") && !gaze("quest3") && !gaze("index"), "the others do not");
     }
 
     #[test]

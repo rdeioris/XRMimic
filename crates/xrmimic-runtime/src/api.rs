@@ -380,6 +380,12 @@ pub unsafe extern "system" fn system_properties(
         if !ht.is_null() {
             (*ht).supports_hand_tracking = d.extensions.iter().any(|e| e == "XR_EXT_hand_tracking").into();
         }
+        // XR_EXT_eye_gaze_interaction: the eyes are tracked when the app enabled it.
+        let eg = find_in_chain(p.next as *const _, xr::StructureType::SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT)
+            as *mut xr::SystemEyeGazeInteractionPropertiesEXT;
+        if !eg.is_null() {
+            (*eg).supports_eye_gaze_interaction = crate::input::has_eye_gaze(&rt(), instance.into_raw()).into();
+        }
         xr::Result::SUCCESS
     })
 }
@@ -792,19 +798,40 @@ pub fn space_pose(rt: &Runtime, space: u64) -> Option<Pose> {
     Some(base.compose(&sp.offset))
 }
 
-unsafe fn write_location(rt: &Runtime, space: u64, base: u64, loc: &mut xr::SpaceLocation) -> xr::Result {
+/// The space follows the eye gaze (XR_EXT_eye_gaze_interaction) right now.
+fn is_gaze_space(rt: &Runtime, space: u64) -> bool {
+    let Some(sp) = rt.spaces.get(&space) else { return false };
+    let SpaceKind::Action { action, subaction } = sp.kind else { return false };
+    rt.sessions.get(&sp.session).and_then(|s| crate::input::pose_source(rt, s, action, subaction))
+        == Some(crate::input::PoseSource::Gaze)
+}
+
+unsafe fn write_location(rt: &Runtime, space: u64, base: u64, when: xr::Time, loc: &mut xr::SpaceLocation) -> xr::Result {
     if !rt.spaces.contains_key(&space) || !rt.spaces.contains_key(&base) {
         return xr::Result::ERROR_HANDLE_INVALID;
     }
-    match (space_pose(rt, space), space_pose(rt, base)) {
+    let located = match (space_pose(rt, space), space_pose(rt, base)) {
         (Some(s), Some(b)) => {
             loc.location_flags = tracked_flags();
             loc.pose = to_xr(&Pose::relative(&b, &s));
+            true
         }
         _ => {
             loc.location_flags = xr::SpaceLocationFlags::EMPTY;
             loc.pose = to_xr(&Pose::IDENTITY);
+            false
         }
+    };
+    // XR_EXT_eye_gaze_interaction: when the gaze was sampled; the simulated
+    // eyes are where they are at the time asked for.
+    let g = find_in_chain(loc.next as *const _, xr::StructureType::EYE_GAZE_SAMPLE_TIME_EXT);
+    if !g.is_null() {
+        let sample = &mut *(g as *mut xr::EyeGazeSampleTimeEXT);
+        sample.time = if located && is_gaze_space(rt, space) {
+            if when.as_nanos() > 0 { when } else { xr::Time::from_nanos(time::now_ns()) }
+        } else {
+            xr::Time::from_nanos(0)
+        };
     }
     // Velocities, if asked for, are reported as unknown.
     let v = find_in_chain(loc.next as *const _, xr::StructureType::SPACE_VELOCITY);
@@ -817,10 +844,12 @@ unsafe fn write_location(rt: &Runtime, space: u64, base: u64, loc: &mut xr::Spac
 pub unsafe extern "system" fn locate_space(
     space: xr::Space,
     base: xr::Space,
-    _time: xr::Time,
+    time: xr::Time,
     loc: *mut xr::SpaceLocation,
 ) -> xr::Result {
-    crate::traced!("xrLocateSpace", [space, base, _time, loc], || write_location(&rt(), space.into_raw(), base.into_raw(), &mut *loc))
+    crate::traced!("xrLocateSpace", [space, base, time, loc], || {
+        write_location(&rt(), space.into_raw(), base.into_raw(), time, &mut *loc)
+    })
 }
 
 pub unsafe extern "system" fn locate_spaces(

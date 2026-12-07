@@ -165,6 +165,8 @@ pub trait HeadsetControl: Send + Sync {
     fn held_inputs(&self) -> [ControllerInput; 2];
     /// Move and turn the head (STAGE: position in metres, yaw and pitch in radians).
     fn set_head(&self, position: Option<[f32; 3]>, yaw: Option<f32>, pitch: Option<f32>);
+    /// Where the eyes look, relative to the head (radians; None: leave).
+    fn set_gaze(&self, yaw: Option<f32>, pitch: Option<f32>);
     /// What the control API holds on a hand.
     fn held_by_control(&self, hand: usize) -> ControllerInput;
     /// Replace what the control API holds on a hand.
@@ -366,6 +368,10 @@ impl HeadsetControl for LocalControl {
             let limit = 89f32.to_radians();
             s.pitch = p.clamp(-limit, limit);
         }
+    }
+
+    fn set_gaze(&self, yaw: Option<f32>, pitch: Option<f32>) {
+        self.sim.lock().unwrap().set_gaze(yaw, pitch);
     }
 
     fn held_by_control(&self, hand: usize) -> ControllerInput {
