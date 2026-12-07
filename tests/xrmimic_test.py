@@ -1669,11 +1669,11 @@ def s_haptics_bar():
 class Control:
     """The control API of the runtime in this process (XRMIMIC_CONTROL)."""
 
-    def __init__(self, token=None):
+    def __init__(self, token=None, path=None, tries=200):
         import urllib.request
         self.urllib = urllib.request
-        path = os.environ['XRMIMIC_CONTROL_FILE']
-        for _ in range(200):
+        path = path or os.environ['XRMIMIC_CONTROL_FILE']
+        for _ in range(tries):
             if os.path.exists(path) and open(path).read().strip():
                 break
             time.sleep(0.01)
@@ -2339,6 +2339,145 @@ def s_action_set_priority():
     return c
 
 
+# ---------------------------------------------------------------- test scripts and recordings
+
+
+def script_loop(app, render):
+    """Render frames on another thread (a script holds and steps them); stop() ends it."""
+    import threading
+    stop = threading.Event()
+
+    def loop():
+        i = 0
+        while not stop.is_set():
+            app.frame(lambda v, fs: render(i, v, fs))
+            i += 1
+    t = threading.Thread(target=loop)
+    t.start()
+
+    def end():
+        stop.set()
+        t.join(10)
+    return end
+
+
+@scenario
+def s_script_api():
+    """Test scripts over the control API (/v1/script): a passing one drives the user
+    frame by frame and reads the session, pixels and hooks; failing checks, errors
+    and require(); async runs; POST /v1/user; a recording (/v1/record) is a script
+    that replays."""
+    c = Checks()
+    app = App()
+    app.start()
+    ctl = Control()
+    acts = Actions(app)
+    eyes = eye_swapchains(app)
+
+    def render(i, views, fs):
+        acts.sync()
+        paint_eyes(app, eyes, [RED, GREEN])
+        return [app.projection(eyes, views)]
+    app.run(render, frames=5)
+    end = script_loop(app, render)
+    try:
+        st, r = ctl.post('/v1/script', {'source': '''
+            let f0 = frame();
+            head(#{position: [0.5, 1.6, -1.0], yaw: 0.3});
+            frames(5);
+            expect(frame() == f0 + 5, "exactly five frames: " + (frame() - f0));
+            let u = state().session.user;
+            expect(near(u.yaw, 0.3, 0.0001), "yaw");
+            expect(near(u.head.position, [0.5, 1.6, -1.0], 0.0001), "position");
+            expect(state().session.clock.paused && state().session.clock.stepped, "the script holds a stepped clock");
+            controller("right", #{trigger: 0.6, a: true});
+            frames(1);
+            let r = state().session.user.controllers[1].input;
+            expect(near(r.trigger, 0.6, 0.001) && r.button_lower, "trigger and A held");
+            expect(called("xrSyncActions") > 0, "xrSyncActions called");
+            let l = pixel(0, 5, 5);
+            expect(l[0] > 200 && l[1] < 60, "left eye red: " + l);
+            let r = pixel("right", 5, 5);
+            expect(r[1] > 200 && r[0] < 60, "right eye green: " + r);
+            let seen = [];
+            on("frame", |f| seen.push(f.frame));
+            frames(3);
+            expect(seen.len() == 3 && seen[2] == seen[0] + 2, "frame hooks: " + seen);
+            turn(#{yaw: -0.3}, 6);
+            expect(near(state().session.user.yaw, 0.0, 0.0001), "turned back over six frames");
+            release("right");
+            frames(1);
+            log("done at " + frame());
+        '''})
+        c.eq('passing script: 200', st, 200)
+        c.ok('passing script: passed', r.get('passed'), json.dumps(r)[:1500])
+        c.eq('passing script: checks', r.get('checks'), 10)
+        c.ok('passing script: its log', any(l.startswith('done at ') for l in r.get('log', [])), r.get('log'))
+        _, s = ctl.get('/v1/state')
+        c.ok('clock handed back after the script', not s['session']['clock']['paused'] and not s['session']['clock']['stepped'], s['session']['clock'])
+
+        st, r = ctl.post('/v1/script', {'source': 'frames(2); expect(1 == 2, "one is two"); log("after");'})
+        c.ok('failing check: report fails, the script goes on',
+             st == 200 and r['passed'] is False and r['failed'] == 1 and r['failures'][0]['message'] == 'one is two'
+             and isinstance(r['failures'][0]['frame'], int) and r['log'] == ['after'] and r['error'] is None, r)
+        st, r = ctl.post('/v1/script', {'source': 'require(false, "stop"); log("not reached");'})
+        c.ok('require stops the script', r['passed'] is False and r['log'] == [] and r['failed'] == 1 and r['error'] is None, r)
+        st, r = ctl.post('/v1/script', {'source': 'frames(1);\nno_such_function();'})
+        c.ok('an error fails the report and names the line', r['passed'] is False and 'no_such_function' in (r['error'] or '')
+             and 'line 2' in r['error'], r)
+        st, r = ctl.post('/v1/script', {})
+        c.eq('no source: 400', st, 400)
+
+        st, r = ctl.post('/v1/script', {'source': 'frames(30);', 'async': True})
+        c.ok('async: answered at once', st == 200 and r.get('running'), (st, r))
+        st2, busy = ctl.post('/v1/script', {'source': 'frames(1);'})
+        for _ in range(500):
+            _, g = ctl.get('/v1/script')
+            if not g['running']:
+                break
+            time.sleep(0.01)
+        c.ok('async: one script at a time', st2 == 409, (st2, busy))
+        c.ok('async: GET /v1/script has the report', not g['running'] and g['report']['passed'] and g['report']['frames'] >= 30, g)
+
+        st, r = ctl.post('/v1/user', {'yaw': 1.0, 'eyes': [0.1, -0.05], 'right': {'input': {'squeeze': 0.5}}})
+        time.sleep(0.05)
+        _, s = ctl.get('/v1/state')
+        u = s['session']['user']
+        c.ok('POST /v1/user sets the user', st == 200 and abs(u['yaw'] - 1.0) < 1e-6 and abs(u['gaze']['yaw'] - 0.1) < 1e-6
+             and abs(u['controllers'][1]['input']['squeeze'] - 0.5) < 1e-6, (st, u['yaw'], u['gaze'], u['controllers'][1]['input']))
+        ctl.post('/v1/user', {'yaw': 0.0, 'eyes': [0.0, 0.0], 'right': {'input': {'squeeze': 0.0}}})
+
+        # A recording while the app runs on its own, then replayed as a script.
+        rec = os.path.join(os.getcwd(), 'recording.rhai')
+        st, r = ctl.post('/v1/record', {'on': True, 'path': rec})
+        c.ok('record on', st == 200 and r['recording'], (st, r))
+        for i in range(1, 6):
+            ctl.post('/v1/head', {'yaw': 0.1 * i})
+            if i == 3:
+                ctl.post('/v1/controller/left', {'input': {'trigger': 1.0}})
+            time.sleep(0.03)
+        _, s = ctl.get('/v1/state')
+        ctl.get(f'/v1/wait?frame={s["session"]["frame"] + 3}')
+        st, r = ctl.post('/v1/record', {'on': False})
+        script = r.get('script', '')
+        c.ok('record off: a script of set_user and frames lines', st == 200 and r['frames'] >= 5 and os.path.exists(rec)
+             and 'device("quest2");' in script and 'set_user(#{' in script and 'frames(' in script, (st, script[:600]))
+        st, r = ctl.post('/v1/record', {'on': False})
+        c.eq('record off twice: 409', st, 409)
+        ctl.post('/v1/head', {'yaw': 0.0})
+        ctl.post('/v1/controller/left', {'input': {}, 'replace': True})
+        st, r = ctl.post('/v1/script', {'path': rec})
+        _, s = ctl.get('/v1/state')
+        u = s['session']['user']
+        c.ok('the recording replays', st == 200 and r['passed'] and r['frames'] >= 5, r)
+        c.ok('the replay ends as the recording did', abs(u['yaw'] - 0.5) < 1e-6 and abs(u['controllers'][0]['input']['trigger'] - 1.0) < 1e-6,
+             (u['yaw'], u['controllers'][0]['input']['trigger']))
+    finally:
+        end()
+    app.stop()
+    return c
+
+
 # ---------------------------------------------------------------- running scenarios
 
 def run_scenario(name):
@@ -2387,6 +2526,7 @@ TESTS = {
     'user_presence': ('user_presence', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'dpad': ('dpad', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'action_set_priority': ('action_set_priority', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
+    'script_api': ('script_api', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
 }
 
 
@@ -2460,6 +2600,140 @@ def _make(test):
 
 for _name in TESTS:
     setattr(XRMimicTest, f'test_{_name}', _make(_name))
+
+
+# ---------------------------------------------------------------- scripts on the demo (examples/scene)
+
+DEMO = os.environ.get('XRMIMIC_TEST_DEMO') or os.path.join(os.path.dirname(DLL), 'examples', 'scene.exe')
+
+DEMO_SCRIPT = '''
+expect(wait_state("FOCUSED", 20000), "the session is focused");
+frames(10);
+let y0 = state().session.user.yaw;
+turn(#{yaw: 0.5}, 20);
+expect(near(state().session.user.yaw, y0 + 0.5, 0.001), "the head turned");
+controller("right", #{trigger: 1.0});
+frames(5);
+expect(haptics("right").count >= 1, "the demo pulsed the right controller when its trigger was pulled");
+expect(called("xrSyncActions") >= 35, "the demo synced its actions every frame");
+expect(pixel("left", 100, 100)[3] == 255, "a pixel of the left eye");
+capture("eyes.png");
+release("right");
+frames(3);
+'''
+
+
+def run_demo(work, extra, timeout=120):
+    """Run the demo (hidden window) with a clean XRMimic environment plus `extra`."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('XRMIMIC_')}
+    env.update({'XRMIMIC_HIDDEN': '1', 'XRMIMIC_LOG': os.path.join(work, 'xrmimic.log')})
+    env.update(extra)
+    return subprocess.run([DEMO], env=env, cwd=work, capture_output=True, text=True, timeout=timeout)
+
+
+def run_demo_script(work, source, name='test.rhai'):
+    """XRMIMIC_SCRIPT on the demo, quitting at the end: (exit code, report)."""
+    path = os.path.join(work, name)
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write(source)
+    report = os.path.join(work, name + '.json')
+    p = run_demo(work, {'XRMIMIC_SCRIPT': path, 'XRMIMIC_SCRIPT_REPORT': report, 'XRMIMIC_SCRIPT_EXIT': '1'})
+    if not os.path.exists(report):
+        return p.returncode, {'error': f'no report (exit {p.returncode})', 'stderr': p.stderr[-2000:]}
+    with open(report, encoding='utf-8') as fh:
+        return p.returncode, json.load(fh)
+
+
+class DemoScriptTest(unittest.TestCase):
+    """XRMIMIC_SCRIPT and recordings on the native demo (examples/scene)."""
+
+    @classmethod
+    def setUpClass(cls):
+        if sys.platform != 'win32':
+            raise unittest.SkipTest('the demo is D3D11: Windows only')
+        if not os.path.exists(DEMO):
+            raise unittest.SkipTest(f'{DEMO} not built (cargo build --release --examples)')
+
+    def work(self, tag):
+        return tempfile.mkdtemp(prefix=f'xrmimic-demo-{tag}-')
+
+    def test_script_passes(self):
+        """A script turns the head and pulls the trigger on the demo; the report passes, exit code 0."""
+        work = self.work('pass')
+        code, r = run_demo_script(work, DEMO_SCRIPT)
+        self.assertTrue(r.get('passed'), json.dumps(r, indent=1))
+        self.assertEqual(r['checks'], 5)
+        self.assertEqual(r['frames'], 38, 'every frame the script stepped, and no other')
+        self.assertTrue(os.path.getsize(os.path.join(work, 'eyes.png')) > 1000)
+        self.assertEqual(code, 0)
+
+    def test_script_fails(self):
+        """A failing check gives a failing report (with its frame) and exit code 1."""
+        work = self.work('fail')
+        code, r = run_demo_script(work, 'frames(5);\nexpect(frame() == 999, "never true");\nlog("still running");\n')
+        self.assertIs(r.get('passed'), False, r)
+        self.assertEqual(r['failures'], [{'frame': 5, 'message': 'never true'}])
+        self.assertEqual(r['log'], ['still running'])
+        self.assertEqual(code, 1)
+        code, r = run_demo_script(work, 'frames(2);\nlet x = 1 +;\n', 'syntax.rhai')
+        self.assertIs(r.get('passed'), False, r)
+        self.assertIn('line 2', r.get('error') or '')
+        self.assertEqual(code, 1)
+
+    def test_record_replay(self):
+        """The demo recorded while it runs freely, then replayed twice: identical eye captures."""
+        work = self.work('record')
+        env = {k: v for k, v in os.environ.items() if not k.startswith('XRMIMIC_')}
+        control_file = os.path.join(work, 'control.txt')
+        env.update({'XRMIMIC_HIDDEN': '1', 'XRMIMIC_LOG': os.path.join(work, 'xrmimic.log'),
+                    'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CONTROL_FILE': control_file})
+        p = subprocess.Popen([DEMO], env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        rec = os.path.join(work, 'recording.rhai')
+        try:
+            ctl = Control(path=control_file, tries=2000)
+            st, w = ctl.get('/v1/wait?state=FOCUSED&timeout_ms=20000')
+            self.assertEqual(st, 200, w)
+            st, r = ctl.post('/v1/record', {'on': True, 'path': rec})
+            self.assertEqual(st, 200, r)
+            for i in range(1, 13):
+                ctl.post('/v1/head', {'yaw': 0.04 * i, 'pitch': -0.01 * i})
+                if i == 4:
+                    ctl.post('/v1/controller/right', {'input': {'trigger': 1.0}})
+                if i == 6:
+                    ctl.post('/v1/controller/left', {'put': {'position': [-0.2, 1.3, -0.5]}})
+                if i == 8:
+                    ctl.post('/v1/controller/right', {'input': {}, 'replace': True})
+                time.sleep(0.03)
+            _, s = ctl.get('/v1/state')
+            ctl.get(f'/v1/wait?frame={s["session"]["frame"] + 5}')
+            st, r = ctl.post('/v1/record', {'on': False})
+            self.assertEqual(st, 200, r)
+        finally:
+            p.kill()
+            p.wait()
+        script = r['script']
+        self.assertGreater(r['frames'], 12)
+        self.assertIn('set_user(#{', script)
+        lines = script.splitlines()
+        frame_lines = [i for i, l in enumerate(lines) if l.startswith('frames(')]
+        mid = frame_lines[len(frame_lines) // 2]
+        replay = '\n'.join(lines[:mid + 1] + ['capture("mid.png");'] + lines[mid + 1:]) + \
+            '\ncapture("end.png");\nexpect(near(state().session.user.yaw, 0.48, 0.000001), "ends where the recording did");\n'
+        shots = []
+        for tag in ('a', 'b'):
+            d = self.work('replay-' + tag)
+            code, rep = run_demo_script(d, replay, 'replay.rhai')
+            self.assertTrue(rep.get('passed'), json.dumps(rep, indent=1))
+            self.assertEqual(code, 0)
+            self.assertEqual(rep['frames'], r['frames'], 'a replay is as many frames as the recording')
+            pics = []
+            for n in ('mid.png', 'end.png'):
+                with open(os.path.join(d, n), 'rb') as fh:
+                    pics.append(fh.read())
+            shots.append(pics)
+        self.assertNotEqual(shots[0][0], shots[0][1], 'the head moved between the two captures')
+        self.assertEqual(shots[0][0], shots[1][0], 'the middle captures of both replays are identical')
+        self.assertEqual(shots[0][1], shots[1][1], 'the end captures of both replays are identical')
 
 
 if __name__ == '__main__':

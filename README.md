@@ -90,6 +90,7 @@ profile would be handed to the running one, which keeps its old runtime.
 | Ctrl + right drag | turn it: left / right about the vertical, tilt up / down |
 | R | that controller follows the head again |
 | P | take the headset off / put it back on (as the toolbar's **Take off** / **Put on**) |
+| F9 | start / stop recording the user (as the toolbar's **Record**; see [Test scripts and recordings](#test-scripts-and-recordings)) |
 | Gamepad | sticks = the two thumbsticks, triggers, bumpers = grips, A/B/X/Y, Start = menu, d-pad walks and turns |
 | Close the window | ends the WebXR session |
 
@@ -642,10 +643,16 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=5000` | until the app has ended frame N and/or the session is in that state (408 on timeout) |
 | `GET /v1/capture/eyes?format=png` (or `bmp`) | the next frame's eyes side by side, as the app drew them |
 | `GET /v1/capture/window?format=png` | the headset window |
+| `POST /v1/user` `{"head": [x, y, z], "yaw": r, "pitch": r, "eyes": [yaw, pitch], "present": true, "hands": false, "right": {"put": {...} or null, "input": {...}}}` | set the user exactly (any subset; what a recording's `set_user` lines do) |
+| `POST /v1/script` `{"source": "..."}` or `{"path": "test.rhai"}`, `"async": true` | run a test script; answers with its report when it ends (or at once with `async`) |
+| `GET /v1/script` | whether a script runs, and the last report |
+| `POST /v1/record` `{"on": true, "path": "rec.rhai"}`, `{"on": false}` | start recording the user; stop and write the recording (answers with its path, frames and text) |
 
 `XRMIMIC_CONTROL_TOKEN=<token>` makes every request carry
 `Authorization: Bearer <token>`. The control API's held inputs combine with
 the keyboard, the gamepad and the Input tab like those do with each other.
+Inputs also take the short names `a` / `x` (`button_lower`), `b` / `y`
+(`button_upper`), `grip` (`squeeze`) and `stick` (`thumbstick`).
 
 **Frame-stepped clock** (`XRMIMIC_CLOCK=step`): `xrWaitFrame` does not wait
 for real time; display times advance exactly one period per frame, and the
@@ -659,6 +666,104 @@ The API runs where the headset does: in the app's process, or in
 so for Chrome use the server. The Python suite's `control`, `control_token`,
 `stepped_clock`, `eye_gaze`, `palm_pose`, `user_presence`, `dpad` and
 `action_set_priority` tests use the API end to end.
+
+## Test scripts and recordings
+
+A test can also run inside the runtime, as a [Rhai](https://rhai.rs) script
+that drives the simulated user frame by frame and checks what the app does,
+with no HTTP round trips:
+
+```powershell
+$env:XRMIMIC_SCRIPT = "C:\tests\trigger.rhai"
+$env:XRMIMIC_SCRIPT_REPORT = "C:\tests\trigger.json"   # the report, as JSON
+$env:XRMIMIC_SCRIPT_EXIT = "1"                          # quit the app at the end; exit code 1 if it failed
+.\xrmimic-run.ps1 "C:\Path\To\Game.exe"
+```
+
+```rhai
+expect(wait_state("FOCUSED", 20000), "the session is focused");
+frames(30);
+turn(#{yaw: 0.5}, 20);                       // turn the head left over 20 frames
+controller("right", #{trigger: 1.0});        // pull the right trigger
+frames(5);
+expect(haptics("right").count >= 1, "the app answered with a pulse");
+expect(called("xrSyncActions") > 0, "the app reads its actions");
+let p = pixel("left", 900, 900);             // [r, g, b, a] of the last frame
+expect(p[0] > 200, "red in the middle of the left eye: " + p);
+capture("after-trigger.png");               // next to the script
+release("right");
+frames(1);
+```
+
+`XRMIMIC_SCRIPT` runs once the app's first session exists, on a thread of
+its own in the app's process (with `xrmimic-server`, set it in the server's
+environment). `POST /v1/script` runs one over the control API.
+
+**The clock.** A script holds the frame clock: the session's frames wait
+(as with `POST /v1/clock {"paused": true}`) on the frame-stepped clock, and
+`frames(n)` lets exactly `n` through and returns once the app has ended them.
+With `XRMIMIC_SCRIPT` the frames are held from the session's very first one,
+so the same script on the same app sees the same frames every time.
+`realtime()` hands the clock back (frames run at the display's rate),
+`stepped()` takes it again; at the end of a script it is handed back.
+
+| Function | Does |
+| --- | --- |
+| `head(#{position: [x, y, z], yaw: r, pitch: r})`, `eyes(#{yaw, pitch})`, `presence(bool)` | the user, as the control API's `/v1/head`, `/v1/eyes`, `/v1/presence` |
+| `controller("right", #{trigger: 0.7, a: true})`, `release("right")` | hold inputs on a controller (added to what is held), let go of all |
+| `put("left", #{position: [x, y, z], orientation: [x, y, z, w]})`, `put("left", ())` | put a controller down at an aim pose, give it back to the head |
+| `hands(bool)`, `device("index")` | tracked hands on / off; a device preset (nothing if it is already that one) |
+| `set_user(#{...})` | set the user exactly, as `POST /v1/user` (what recordings write) |
+| `turn(#{yaw: r, pitch: r}, frames)`, `walk([dx, dy, dz], frames)` | turn the head by, or move it by (STAGE metres), evenly over that many frames |
+| `frames(n)`, `frame()` | let `n` frames through and wait until the app ended them; the frames ended so far |
+| `wait_state("FOCUSED", timeout_ms)` | until the session is in that state (true) or the time is up (false); frames go through one at a time meanwhile |
+| `realtime()`, `stepped()`, `sleep(ms)` | hand the clock back, take it again; wait in wall-clock time |
+| `state()` | everything `GET /v1/state` returns, as a map (`state().session.user.yaw`) |
+| `pixel(eye, x, y)` | `[r, g, b, a]` of the app's last frame (`eye`: 0 / 1 or `"left"` / `"right"`, pixels of that eye) |
+| `capture("eyes.png")` | the eyes side by side as PNG (`.bmp`: BMP); relative paths are next to the script |
+| `haptics("right")` | that hand's haptics: `amplitude` now, `last` vibration, `count` |
+| `called("xrLocateHandJointsEXT")` | how many times the app called that function |
+| `fps()` | frames per wall-clock second since the last `fps()` (or the start) |
+| `expect(cond, "msg")` | a check: recorded, and the script goes on |
+| `require(cond, "msg")` | a check that ends the script when it fails |
+| `near(a, b, tol)` | numbers, or arrays of them, within `tol` |
+| `log(msg)`, `print(msg)` | a line in the report and the log |
+| `on("state", \|s\| ...)`, `on("haptic", \|h\| ...)`, `on("frame", \|f\| ...)` | called as the script sees the session's state change, a vibration, each frame (`f.frame`) |
+
+Numbers in scripts are 32-bit floats, like the runtime's own.
+
+**The report** is logged, shown in the window's Logs tab, returned by
+`/v1/script` and, with `XRMIMIC_SCRIPT_REPORT`, written as JSON: `passed`,
+`checks`, `failed`, `failures` (each with the frame it happened on and its
+message), `results` (every check), `error` (a script error, with its line),
+`log`, `frames` and `duration_ms`. `XRMIMIC_SCRIPT_EXIT=1` asks the app to
+quit when the script ends (as closing the window does); a failed script ends
+the process with exit code 1 once the session is gone, and a process still
+running 15 s later ends with 0 (passed) or 1.
+
+**Recording.** The window's **Record** button (or F9), or
+`POST /v1/record {"on": true}`, records the user while you play: each frame
+the app ends adds what changed since the frame before (head, eyes, presence,
+hands, each controller's put-down pose and inputs). Stopping writes it as a
+script: the device preset, then `set_user(#{...})` lines between `frames(n)`
+lines.
+
+```rhai
+// XRMimic recording: 412 frames of "MyGame", from its frame 830.
+device("quest2");
+set_user(#{head: [0.0, 1.6, 0.0], yaw: 0.0, pitch: 0.0, eyes: [0.0, 0.0], present: true, hands: false, left: #{...}, right: #{...}});
+frames(1);
+set_user(#{yaw: 0.0125, right: #{input: #{trigger: 1.0, trigger_touch: true}}});
+frames(3);
+...
+```
+
+The window's recordings go to `XRMIMIC_RECORD_DIR` (default
+`Documents\XRMimic`, `recording-1.rhai` and on). A recording is just a
+script: replay it with `XRMIMIC_SCRIPT` or `/v1/script`, add checks and
+captures to it, or cut it up. Replays run on the stepped clock from the
+session's first frame, so an app that animates by its predicted display
+times draws the same frames on every replay (the demo's spinning cube does).
 
 ## The headset in its own process (xrmimic-server)
 
