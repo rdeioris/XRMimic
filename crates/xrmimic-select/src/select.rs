@@ -44,10 +44,11 @@ impl Item {
     }
 }
 
-/// `xrmimic.json` beside this exe: always listed, registered or not.
+/// `xrmimic.json` beside this exe, when there is one: listed, registered or not.
 pub fn own_manifest() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join("xrmimic.json").display().to_string())
+    let m = exe.parent()?.join("xrmimic.json");
+    m.exists().then(|| m.display().to_string())
 }
 
 pub fn items() -> Vec<Item> {

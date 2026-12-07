@@ -86,7 +86,8 @@ unsafe fn open(snapshot: Option<(PathBuf, Option<usize>)>) -> Result<i32, String
         lpfnWndProc: Some(wndproc),
         hInstance: hinst,
         hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-        hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+        hIcon: xrmimic_runtime::icon::load(32).unwrap_or_default(),
+        hIconSm: xrmimic_runtime::icon::load(16).unwrap_or_default(),
         hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as _),
         lpszClassName: w!("xrmimic-select"),
         ..Default::default()

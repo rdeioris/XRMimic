@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/xrmimic-logo-dark.svg">
+    <img alt="XRMimic" src="assets/logo/xrmimic-logo-light.svg" width="460">
+  </picture>
+</p>
+
 # XRMimic
 
 An OpenXR runtime that simulates a headset in a desktop window. You can run and
@@ -1151,6 +1158,8 @@ action refused), STAGE's bounds, and that a controller put down by itself
   the runtime list and registry code it shares with the headset window are in
   `crates/xrmimic-runtime/src/runtimes.rs`.
 - `crates/xrmimic-minimal`: the smallest runtime that only advertises itself.
+- `assets`: the logo (SVG, light and dark) and `xrmimic.ico`, which the
+  selector and the headset window use.
 
 ## License
 

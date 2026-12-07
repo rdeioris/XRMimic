@@ -7,6 +7,8 @@
 
 pub mod log;
 pub mod runtimes;
+#[cfg(windows)]
+pub mod icon;
 pub mod time;
 pub mod trace;
 

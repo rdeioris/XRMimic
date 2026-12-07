@@ -1121,6 +1121,8 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
+            hIcon: crate::icon::load(32).unwrap_or_default(),
+            hIconSm: crate::icon::load(16).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: HBRUSH((15 + 1) as _), // COLOR_BTNFACE + 1,
             lpszClassName: w!("xrmimic-headset"),
