@@ -1,14 +1,52 @@
 # XRMimic
 
-An OpenXR runtime for Windows that simulates a headset in a desktop window, so
-WebXR pages in desktop Chrome (`immersive-vr`) and native OpenXR apps (D3D11,
-D3D12, Vulkan or OpenGL) can be tested without hardware.
-It pretends to be a Quest 2: 1832×1920 per eye, its field of view, a 63 mm IPD,
-90 Hz and two Touch controllers.
+An OpenXR runtime that simulates a headset in a desktop window. You can run and
+test OpenXR apps and WebXR pages without a headset: engines such as Unreal
+(tested with 5.8 on D3D11, D3D12 and Vulkan), your own engine, or desktop
+Chrome's `immersive-vr`.
 
-Chrome renders into XRMimic's swapchains as it would for a real headset; the
-headset window shows both eyes side by side, and mouse, keyboard or a gamepad
-move the head and drive the controllers.
+Apps render into XRMimic's swapchains as they would for a real headset. The
+headset window shows both eyes side by side, and the mouse, keyboard or a
+gamepad move the head and drive the controllers.
+
+**What it does**
+- **Graphics:** D3D11, D3D12, Vulkan (`XR_KHR_vulkan_enable` and `enable2`)
+  and OpenGL apps on Windows; Vulkan on Linux, headless.
+- **Headsets:** Quest 2 (the default), Quest 3, Quest Pro, Valve Index, Vive
+  Pro 2, Reverb G2 and Varjo XR-4 presets. Each sets the resolution, field of
+  view, IPD, refresh rate and controllers, and every value can be edited in the
+  Device tab.
+- **Input:** controllers driven from the mouse, keyboard or a gamepad; tracked
+  hands posed from curls and a pinch; eye gaze; palm poses; taking the headset
+  off and putting it back on (user presence).
+- **Passthrough:** opaque, alpha-blend and additive blend modes over a webcam,
+  a looping video file or a simulated room.
+- **Composition:** projection, quad, cylinder, equirect and cube layers, depth,
+  colour scale and bias, the visibility mask, and Varjo quad views.
+- **One switch for the whole system:** `xrmimic-select.exe` makes XRMimic the
+  system's OpenXR runtime and switches back again
+  (see [Install](#install-windows-package)).
+- **Tests:**
+  - an HTTP control API;
+  - [test scripts](#test-scripts-and-recordings) that run inside the runtime on
+    a frame-stepped clock and return pass or fail;
+  - recordings of what you did in the headset window, replayable frame for
+    frame;
+  - a trace of every OpenXR call in the Logs tab.
+
+**OpenXR extensions**
+
+| Area | Extensions |
+| --- | --- |
+| Graphics | `XR_KHR_D3D11_enable`, `XR_KHR_D3D12_enable`, `XR_KHR_vulkan_enable`, `XR_KHR_vulkan_enable2`, `XR_KHR_vulkan_swapchain_format_list`, `XR_KHR_opengl_enable` |
+| Time and sandbox | `XR_KHR_win32_convert_performance_counter_time`, `XR_KHR_convert_timespec_time` (Linux), `XR_EXT_win32_appcontainer_compatible` |
+| Spaces and views | `XR_EXT_local_floor`, `XR_MSFT_unbounded_reference_space`, `XR_KHR_visibility_mask`, `XR_EPIC_view_configuration_fov`, `XR_VARJO_quad_views` |
+| Layers | `XR_KHR_composition_layer_cylinder`, `XR_KHR_composition_layer_equirect`, `XR_KHR_composition_layer_equirect2`, `XR_KHR_composition_layer_cube`, `XR_KHR_composition_layer_depth`, `XR_FB_composition_layer_depth_test`, `XR_KHR_composition_layer_color_scale_bias`, `XR_EXT_composition_layer_inverted_alpha` |
+| Input | `XR_EXT_hand_tracking`, `XR_EXT_hand_interaction`, `XR_MSFT_hand_interaction`, `XR_EXT_eye_gaze_interaction`, `XR_EXT_palm_pose`, `XR_EXT_user_presence`, `XR_EXT_dpad_binding`, `XR_KHR_binding_modification`, `XR_EXT_active_action_set_priority`, `XR_META_touch_controller_plus`, `XR_FB_touch_controller_pro`, `XR_EXT_hp_mixed_reality_controller` |
+| Audio | `XR_OCULUS_audio_device_guid` |
+
+The optional ones can be switched off in the Device tab, to test how an app
+behaves without them.
 
 ## Install (Windows package)
 
