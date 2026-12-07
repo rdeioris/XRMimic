@@ -29,7 +29,9 @@ controller put down apart from the head, the Input tab, hands
 change event, and in the window: the projection layer, quad (both eyes and
 one eye), cylinder, equirect and cube layers, the Depth view, the Centre
 view, reprojection with and without depth, depth-tested layers, the
-play-area boundary and the haptics bar. Not covered here: Chrome (see
+play-area boundary and the haptics bar; and through the API the visibility
+mask (XR_KHR_visibility_mask) and the view configuration's field of view
+(XR_EPIC_view_configuration_fov). Not covered here: Chrome (see
 tools/smoke/smoke.mjs), the runtime switch, the Linux/Vulkan backend.
 """
 
@@ -60,7 +62,7 @@ XR = dict(
     ERROR_SIZE_INSUFFICIENT=-11, ERROR_HANDLE_INVALID=-12, ERROR_SESSION_NOT_RUNNING=-16,
     ERROR_PATH_FORMAT_INVALID=-21, ERROR_PATH_UNSUPPORTED=-22, ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED=-26,
     ERROR_ACTION_TYPE_MISMATCH=-27, ERROR_SESSION_NOT_STOPPING=-29, ERROR_REFERENCE_SPACE_UNSUPPORTED=-31,
-    ERROR_CALL_ORDER_INVALID=-37, ERROR_ACTIONSET_NOT_ATTACHED=-46,
+    ERROR_CALL_ORDER_INVALID=-37, ERROR_ACTIONSET_NOT_ATTACHED=-46, ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED=-41,
 )
 RESULT_NAME = {v: k for k, v in XR.items()}
 
@@ -116,6 +118,9 @@ T_HAND_JOINT_LOCATIONS_EXT = 1000051003
 T_SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT = 1000030000
 T_EYE_GAZE_SAMPLE_TIME_EXT = 1000030001
 T_COMPOSITION_LAYER_EQUIRECT2_KHR = 1000091000
+T_VISIBILITY_MASK_KHR = 1000031000
+T_EVENT_VISIBILITY_MASK_CHANGED_KHR = 1000031001
+T_VIEW_CONFIGURATION_VIEW_FOV_EPIC = 1000059000
 T_COMPOSITION_LAYER_DEPTH_TEST_FB = 1000212000
 
 SPACE_VIEW, SPACE_LOCAL, SPACE_STAGE, SPACE_LOCAL_FLOOR = 1, 2, 3, 1000426000
@@ -154,6 +159,10 @@ class Fovf(Structure):
 
 class Extent2Df(Structure):
     _fields_ = [('width', c_float), ('height', c_float)]
+
+
+class Vector2f(Structure):
+    _fields_ = [('x', c_float), ('y', c_float)]
 
 
 class Rect2Di(Structure):
@@ -222,6 +231,13 @@ ViewLocateInfo = xr_struct('ViewLocateInfo', T_VIEW_LOCATE_INFO, [
     ('viewConfigurationType', c_int32), ('displayTime', c_int64), ('space', c_uint64)])
 ViewState = xr_struct('ViewState', T_VIEW_STATE, [('viewStateFlags', c_uint64)])
 View = xr_struct('View', T_VIEW, [('pose', Posef), ('fov', Fovf)])
+VisibilityMask = xr_struct('VisibilityMask', T_VISIBILITY_MASK_KHR, [
+    ('vertexCapacityInput', c_uint32), ('vertexCountOutput', c_uint32), ('vertices', POINTER(Vector2f)),
+    ('indexCapacityInput', c_uint32), ('indexCountOutput', c_uint32), ('indices', POINTER(c_uint32))])
+EventVisibilityMaskChanged = xr_struct('EventVisibilityMaskChanged', T_EVENT_VISIBILITY_MASK_CHANGED_KHR, [
+    ('session', c_uint64), ('viewConfigurationType', c_int32), ('viewIndex', c_uint32)])
+ViewConfigurationViewFovEPIC = xr_struct('ViewConfigurationViewFovEPIC', T_VIEW_CONFIGURATION_VIEW_FOV_EPIC, [
+    ('recommendedFov', Fovf), ('maxMutableFov', Fovf)])
 
 
 class SwapchainSubImage(Structure):
@@ -560,6 +576,9 @@ class App:
                 self.events.append(('space_change', e.referenceSpaceType, e.poseValid))
             elif buf.type == T_EVENT_INTERACTION_PROFILE_CHANGED:
                 self.events.append(('profile_changed',))
+            elif buf.type == T_EVENT_VISIBILITY_MASK_CHANGED_KHR:
+                e = EventVisibilityMaskChanged.from_buffer(buf)
+                self.events.append(('mask_changed', e.viewConfigurationType, e.viewIndex, e.session == self.session.value))
             else:
                 self.events.append(('event', buf.type))
 
@@ -1216,6 +1235,132 @@ def s_stage_change():
     changes = [e for e in app.events if e[0] == 'space_change']
     c.ok('STAGE change event', any(e[1] == SPACE_STAGE and e[2] for e in changes), changes)
     c.eq('bounds after', (bounds.width, bounds.height), (3.5, 3.0))
+    app.stop()
+    return c
+
+
+HIDDEN_MESH, VISIBLE_MESH, LINE_LOOP = 1, 2, 3
+
+
+def tri_area(a, b, c):
+    return ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2
+
+
+@scenario
+def s_visibility_mask():
+    """XR_KHR_visibility_mask: the three masks of both eyes (counts, winding,
+    inside the field of view, the line loop the visible mesh's outline); with
+    XRMIMIC_TEST_DEVICE_APPLY, the change event and the new device's masks."""
+    c = Checks()
+    app = App(DEFAULT_EXTENSIONS + ['XR_KHR_visibility_mask'])
+    c.eq('offered, version 2', app.available_extensions().get('XR_KHR_visibility_mask'), 2)
+    app.start()
+    eyes = eye_swapchains(app)
+
+    def render(i, views, fs):
+        paint_eyes(app, eyes, [RED, GREEN])
+        return [app.projection(eyes, views)]
+    changing = bool(os.environ.get('XRMIMIC_TEST_DEVICE_APPLY'))
+    app.run(render, frames=200 if changing else 5)
+    f = app.f('xrGetVisibilityMaskKHR')
+
+    def get(eye, kind, view_config=2):
+        m = VisibilityMask()
+        r = f(app.session, c_int32(view_config), c_uint32(eye), c_int32(kind), byref(m))
+        if r != 0:
+            return r, None, None
+        verts = (Vector2f * m.vertexCountOutput)()
+        idx = (c_uint32 * m.indexCountOutput)()
+        m.vertexCapacityInput, m.vertices = m.vertexCountOutput, verts
+        m.indexCapacityInput, m.indices = m.indexCountOutput, idx
+        r = f(app.session, c_int32(view_config), c_uint32(eye), c_int32(kind), byref(m))
+        return r, [(v.x, v.y) for v in verts], list(idx)
+
+    if changing:
+        masks = [e for e in app.events if e[0] == 'mask_changed']
+        c.eq('change events: both views of PRIMARY_STEREO, this session', sorted(masks),
+             [('mask_changed', 2, 0, True), ('mask_changed', 2, 1, True)])
+    for e, name in ((0, 'left'), (1, 'right')):
+        fov = app.last_views[e][1]
+        tl, tr, tu, td = math.tan(fov.left), math.tan(fov.right), math.tan(fov.up), math.tan(fov.down)
+        got = {k: get(e, k) for k in (HIDDEN_MESH, VISIBLE_MESH, LINE_LOOP)}
+        c.eq(f'{name}: all three returned', [RESULT_NAME.get(g[0]) for g in got.values()], ['SUCCESS'] * 3)
+        (_, hv, hi), (_, vv, vi), (_, lv, li) = got[HIDDEN_MESH], got[VISIBLE_MESH], got[LINE_LOOP]
+        c.ok(f'{name}: counts (meshes in triangles, the loop one index a vertex)',
+             len(hi) % 3 == 0 and len(vi) % 3 == 0 and len(hi) >= 3 and len(vi) >= 3 and len(li) == len(lv) >= 3
+             and all(i < len(hv) for i in hi) and all(i < len(vv) for i in vi) and sorted(li) == list(range(len(lv))),
+             f'hidden {len(hv)}/{len(hi)}, visible {len(vv)}/{len(vi)}, loop {len(lv)}/{len(li)}')
+        tris = lambda v, ix: [(v[ix[k]], v[ix[k + 1]], v[ix[k + 2]]) for k in range(0, len(ix), 3)]
+        for kind, v, ix in (('hidden', hv, hi), ('visible', vv, vi)):
+            areas = [tri_area(*t) for t in tris(v, ix)]
+            c.ok(f'{name}: {kind} mesh wound counter-clockwise', min(areas) >= -1e-6 and sum(areas) > 0, round(min(areas), 6))
+        loop_area = sum(tri_area((0, 0), lv[li[k]], lv[li[(k + 1) % len(li)]]) for k in range(len(li)))
+        c.ok(f'{name}: line loop counter-clockwise', loop_area > 0, round(loop_area, 4))
+        eps = 1e-4
+        inside = all(tl - eps <= x <= tr + eps and td - eps <= y <= tu + eps for x, y in hv + vv + lv)
+        c.ok(f'{name}: every vertex inside the field of view', inside, (tl, tr, tu, td))
+        rect = (tr - tl) * (tu - td)
+        hidden_area, visible_area = sum(tri_area(*t) for t in tris(hv, hi)), sum(tri_area(*t) for t in tris(vv, vi))
+        c.near(f'{name}: hidden + visible cover the field of view', (hidden_area + visible_area) / rect, 1.0, 1e-3)
+        c.ok(f'{name}: the lenses show most of it', 0.6 < visible_area / rect < 0.8, round(visible_area / rect, 3))
+        # The loop reaches the field of view's edges (an inscribed shape).
+        xs, ys = [p[0] for p in lv], [p[1] for p in lv]
+        c.ok(f'{name}: the loop touches the sides of the field of view',
+             abs(min(xs) - tl) < eps and abs(max(xs) - tr) < eps and abs(max(ys) - tu) < eps and abs(min(ys) - td) < eps,
+             (min(xs), max(xs), max(ys), min(ys)), (tl, tr, tu, td))
+        # The visible mesh's outline: its edges used by one triangle only, in
+        # their direction, are the loop's edges.
+        key = lambda p: (round(p[0], 5), round(p[1], 5))
+        edges = {}
+        for t in tris(vv, vi):
+            for a, b in ((t[0], t[1]), (t[1], t[2]), (t[2], t[0])):
+                edges[(key(a), key(b))] = edges.get((key(a), key(b)), 0) + 1
+        outline = {k for k, n in edges.items() if n == 1 and (k[1], k[0]) not in edges}
+        loop_edges = {(key(lv[li[k]]), key(lv[li[(k + 1) % len(li)]])) for k in range(len(li))}
+        c.ok(f'{name}: the line loop is the outline of the visible mesh', outline == loop_edges,
+             f'{len(outline)} outline edges, {len(loop_edges)} loop edges, {len(outline & loop_edges)} shared')
+    r, _, _ = get(2, LINE_LOOP)
+    c.eq('view index 2 refused', RESULT_NAME.get(r), 'ERROR_VALIDATION_FAILURE')
+    r, _, _ = get(0, 4)
+    c.eq('unknown mask type refused', RESULT_NAME.get(r), 'ERROR_VALIDATION_FAILURE')
+    r, _, _ = get(0, LINE_LOOP, view_config=1)
+    c.eq('mono view configuration refused', RESULT_NAME.get(r), 'ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED')
+    small = VisibilityMask(vertexCapacityInput=3, vertices=(Vector2f * 3)(), indexCapacityInput=3, indices=(c_uint32 * 3)())
+    r = f(app.session, c_int32(2), c_uint32(0), c_int32(LINE_LOOP), byref(small))
+    c.eq('too small arrays refused', RESULT_NAME.get(r), 'ERROR_SIZE_INSUFFICIENT')
+    app.stop()
+    return c
+
+
+@scenario
+def s_view_fov():
+    """XR_EPIC_view_configuration_fov: XrViewConfigurationViewFovEPIC chained on
+    xrEnumerateViewConfigurationViews gives the device's field of view."""
+    c = Checks()
+    app = App(DEFAULT_EXTENSIONS + ['XR_EPIC_view_configuration_fov'])
+    c.eq('offered, version 2', app.available_extensions().get('XR_EPIC_view_configuration_fov'), 2)
+    app.start()
+    fovs = [ViewConfigurationViewFovEPIC() for _ in range(2)]
+    vs = (ViewConfigurationView * 2)(ViewConfigurationView(), ViewConfigurationView())
+    for v, fv in zip(vs, fovs):
+        v.next = ctypes.addressof(fv)
+    n = c_uint32()
+    check(app.f('xrEnumerateViewConfigurationViews')(app.instance, app.system_id, c_int32(2), c_uint32(2), byref(n), vs))
+    c.eq('the views still filled in', (vs[0].recommendedImageRectWidth, vs[0].recommendedImageRectHeight), (1832, 1920))
+    eyes = eye_swapchains(app)
+
+    def render(i, views, fs):
+        paint_eyes(app, eyes, [RED, GREEN])
+        return [app.projection(eyes, views)]
+    app.run(render, frames=5)
+    deg = lambda f: [round(math.degrees(getattr(f, k)), 3) for k in ('left', 'right', 'up', 'down')]
+    # Quest 2: the left eye -52 / 42 / 48 / -50 degrees, the right its mirror image.
+    want = [[-52, 42, 48, -50], [-42, 52, 48, -50]]
+    for e, name in ((0, 'left'), (1, 'right')):
+        c.eq(f'{name}: struct type kept', fovs[e].type, T_VIEW_CONFIGURATION_VIEW_FOV_EPIC)
+        c.eq(f'{name}: recommended field of view (Quest 2 preset)', deg(fovs[e].recommendedFov), want[e])
+        c.eq(f'{name}: max field of view (fixed, the same)', deg(fovs[e].maxMutableFov), want[e])
+        c.eq(f'{name}: as xrLocateViews reports it', deg(fovs[e].recommendedFov), deg(app.last_views[e][1]))
     app.stop()
     return c
 
@@ -1881,6 +2026,9 @@ TESTS = {
     'hands': ('hands', {'XRMIMIC_HANDS': '1', 'XRMIMIC_TEST_TAB': 'input', 'XRMIMIC_TEST_INPUT': 'right pinch_ext/value=1'}, False),
     'device_preset': ('device', {'XRMIMIC_DEVICE': 'index'}, False),
     'play_area_change': ('stage_change', {'XRMIMIC_TEST_DEVICE_APPLY': 'index'}, False),
+    'visibility_mask': ('visibility_mask', {}, False),
+    'visibility_mask_change': ('visibility_mask', {'XRMIMIC_TEST_DEVICE_APPLY': 'index'}, False),
+    'view_fov_epic': ('view_fov', {}, False),
     'layers': ('layers', {'XRMIMIC_CAPTURE_FRAME': '60'}, True),
     'layers_msaa': ('layers', {'XRMIMIC_PY_MSAA': '1', 'XRMIMIC_CAPTURE_FRAME': '60'}, True),
     'cube_layer': ('cube', {}, True),

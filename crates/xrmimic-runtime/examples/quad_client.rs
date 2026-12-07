@@ -15,6 +15,14 @@
 //!          (additive). XRMIMIC_PASSTHROUGH_CAMERA=off for the simulated room.)
 //!   ... -- passthrough-inverted  (the same with XR_EXT_composition_layer_inverted_alpha:
 //!          the image's alphas are 1 - those, the picture must be the same)
+//!   ... -- mask  (the window's Mask on, the projection layer alone: each eye is
+//!          dimmed exactly outside the line loop xrGetVisibilityMaskKHR returns)
+//!   ... -- scalebias  (XR_KHR_composition_layer_color_scale_bias: quad A scaled
+//!          to half red plus a blue bias, the projection layer to half blue plus
+//!          a quarter red; the window must show those colours)
+//!   ... -- equirect1  (the equirect band sent as an XR_KHR_composition_layer_equirect
+//!          (v1) layer, scale and bias in texture space: it must land where the
+//!          equirect2 layer does)
 //!
 //! It talks to the runtime directly (negotiation and xrGetInstanceProcAddr, no
 //! loader), renders with its own D3D11 device, and submits a blue projection
@@ -94,7 +102,13 @@ unsafe fn run() -> i32 {
         // A camera takes a moment to open and deliver its first picture.
         std::env::set_var("XRMIMIC_TEST_SNAPSHOT_DELAY", "4");
     }
-    let colour_checks = !depth_mode && !wall_mode && !pt_mode;
+    let mask_mode = std::env::args().any(|a| a == "mask");
+    let scale_bias = std::env::args().any(|a| a == "scalebias");
+    let equirect1 = std::env::args().any(|a| a == "equirect1");
+    if mask_mode {
+        std::env::set_var("XRMIMIC_TEST_MASK", "1");
+    }
+    let colour_checks = !depth_mode && !wall_mode && !pt_mode && !mask_mode;
     if centre_mode {
         std::env::set_var("XRMIMIC_TEST_CENTRE_VIEW", "1");
     }
@@ -166,6 +180,15 @@ unsafe fn run() -> i32 {
     if pt_inverted {
         exts.push(c"XR_EXT_composition_layer_inverted_alpha".as_ptr());
     }
+    if mask_mode {
+        exts.push(c"XR_KHR_visibility_mask".as_ptr());
+    }
+    if scale_bias {
+        exts.push(c"XR_KHR_composition_layer_color_scale_bias".as_ptr());
+    }
+    if equirect1 {
+        exts.push(c"XR_KHR_composition_layer_equirect".as_ptr());
+    }
     let mut app = xr::ApplicationInfo {
         application_name: [0; xr::MAX_APPLICATION_NAME_SIZE],
         application_version: 1,
@@ -210,6 +233,7 @@ unsafe fn run() -> i32 {
     let end_frame = func!(inst, "xrEndFrame", xr::pfn::EndFrame);
     let locate_views = func!(inst, "xrLocateViews", xr::pfn::LocateViews);
     let enum_blend = func!(inst, "xrEnumerateEnvironmentBlendModes", xr::pfn::EnumerateEnvironmentBlendModes);
+    let get_mask = func!(inst, "xrGetVisibilityMaskKHR", xr::pfn::GetVisibilityMaskKHR);
 
     let sgi = xr::SystemGetInfo {
         ty: xr::SystemGetInfo::TYPE,
@@ -297,6 +321,23 @@ unsafe fn run() -> i32 {
     };
     let mut local = xr::Space::NULL;
     check!(create_ref_space(session, &rsci, &mut local));
+    // `mask`: each eye's visible outline, as the runtime gives it (tangents).
+    let mut outlines: Vec<Vec<xr::Vector2f>> = Vec::new();
+    if mask_mode {
+        for e in 0..2u32 {
+            let mut m: xr::VisibilityMaskKHR = std::mem::zeroed();
+            m.ty = xr::VisibilityMaskKHR::TYPE;
+            check!(get_mask(session, xr::ViewConfigurationType::PRIMARY_STEREO, e, xr::VisibilityMaskTypeKHR::LINE_LOOP, &mut m));
+            let mut verts = vec![xr::Vector2f { x: 0.0, y: 0.0 }; m.vertex_count_output as usize];
+            let mut idx = vec![0u32; m.index_count_output as usize];
+            m.vertex_capacity_input = verts.len() as u32;
+            m.vertices = verts.as_mut_ptr();
+            m.index_capacity_input = idx.len() as u32;
+            m.indices = idx.as_mut_ptr();
+            check!(get_mask(session, xr::ViewConfigurationType::PRIMARY_STEREO, e, xr::VisibilityMaskTypeKHR::LINE_LOOP, &mut m));
+            outlines.push(idx.iter().map(|i| verts[*i as usize]).collect());
+        }
+    }
 
     // ------------------------------------------------ swapchains
     let mut count = 0;
@@ -597,9 +638,23 @@ unsafe fn run() -> i32 {
                 },
             })
             .collect();
+        // `scalebias`: quad A to half red plus a blue bias; the projection
+        // layer to half blue plus a quarter red.
+        let quad_sb = xr::CompositionLayerColorScaleBiasKHR {
+            ty: xr::CompositionLayerColorScaleBiasKHR::TYPE,
+            next: std::ptr::null(),
+            color_scale: xr::Color4f { r: 0.5, g: 1.0, b: 1.0, a: 1.0 },
+            color_bias: xr::Color4f { r: 0.0, g: 0.0, b: 0.5, a: 0.0 },
+        };
+        let proj_sb = xr::CompositionLayerColorScaleBiasKHR {
+            ty: xr::CompositionLayerColorScaleBiasKHR::TYPE,
+            next: std::ptr::null(),
+            color_scale: xr::Color4f { r: 1.0, g: 1.0, b: 0.5, a: 1.0 },
+            color_bias: xr::Color4f { r: 0.25, g: 0.0, b: 0.0, a: 0.0 },
+        };
         let proj = xr::CompositionLayerProjection {
             ty: xr::CompositionLayerProjection::TYPE,
-            next: std::ptr::null(),
+            next: if scale_bias { &proj_sb as *const _ as *const std::ffi::c_void } else { std::ptr::null() },
             layer_flags: if pt_inverted {
                 xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA | xr::CompositionLayerFlags::INVERTED_ALPHA
             } else if pt_mode {
@@ -629,6 +684,9 @@ unsafe fn run() -> i32 {
             size: xr::Extent2Df { width: size, height: size },
         };
         let mut qa = quad(quad_sc, 256, &quad_a, 0.6, xr::EyeVisibility::BOTH);
+        if scale_bias {
+            qa.next = &quad_sb as *const _ as *const std::ffi::c_void;
+        }
         let dt = xr::CompositionLayerDepthTestFB {
             ty: xr::CompositionLayerDepthTestFB::TYPE,
             next: std::ptr::null(),
@@ -678,6 +736,25 @@ unsafe fn run() -> i32 {
             upper_vertical_angle: eq_upper,
             lower_vertical_angle: eq_lower,
         };
+        // `equirect1`: the same band as a v1 layer. v1 maps the whole sphere
+        // to (U, V), U = 0.5 straight ahead over 360 degrees, V from straight
+        // up (0) to straight down (1), and reads the texture at (U, V) * scale
+        // + bias: the band's angles become a scale and bias.
+        use std::f32::consts::{FRAC_PI_2, PI, TAU};
+        let (u0, v0, v1) = (0.5 - eq_h / (2.0 * TAU), (FRAC_PI_2 - eq_upper) / PI, (FRAC_PI_2 - eq_lower) / PI);
+        let (sx, sy) = (TAU / eq_h, 1.0 / (v1 - v0));
+        let eq1 = xr::CompositionLayerEquirectKHR {
+            ty: xr::CompositionLayerEquirectKHR::TYPE,
+            next: std::ptr::null(),
+            layer_flags: xr::CompositionLayerFlags::EMPTY,
+            space: local,
+            eye_visibility: xr::EyeVisibility::BOTH,
+            sub_image: eq.sub_image,
+            pose: to_xr(&Pose::IDENTITY),
+            radius: 0.0,
+            scale: xr::Vector2f { x: sx, y: sy },
+            bias: xr::Vector2f { x: -sx * u0, y: -sy * v0 },
+        };
         let cube = xr::CompositionLayerCubeKHR {
             ty: xr::CompositionLayerCubeKHR::TYPE,
             next: std::ptr::null(),
@@ -692,7 +769,7 @@ unsafe fn run() -> i32 {
         let layers: [*const xr::CompositionLayerBaseHeader; 6] = [
             &proj as *const _ as *const _,
             &cube as *const _ as *const _,
-            &eq as *const _ as *const _,
+            if equirect1 { &eq1 as *const _ as *const _ } else { &eq as *const _ as *const _ },
             &cyl as *const _ as *const _,
             &qa as *const _ as *const _,
             &qb as *const _ as *const _,
@@ -703,7 +780,7 @@ unsafe fn run() -> i32 {
             display_time: fs.predicted_display_time,
             environment_blend_mode: xr::EnvironmentBlendMode::from_raw(99),
             // The centre, reproject and passthrough modes check the projection layer alone.
-            layer_count: if wall_mode || pt_mode { 1 } else { 6 },
+            layer_count: if wall_mode || pt_mode || mask_mode { 1 } else { 6 },
             layers: layers.as_ptr(),
         };
         if frame == 0 {
@@ -862,6 +939,12 @@ unsafe fn run() -> i32 {
             }
         }
     }
+    // The projection layer's blue, and quad A's colours (`scalebias`: scaled and biased).
+    let (blue, yellow, red) = if scale_bias {
+        ([64, 0, 128], [128, 255, 128], [128, 0, 128])
+    } else {
+        ([0, 0, 255], [255, 255, 0], [255, 0, 0])
+    };
     for e in (0..2).filter(|_| colour_checks) {
         let eye = if e == 0 { "left" } else { "right" };
         if depth_test && e == 0 {
@@ -869,25 +952,67 @@ unsafe fn run() -> i32 {
             expect("left eye, depth-tested quad A hidden (cylinder behind)", at(e, &quad_a, 0.6, -0.25, 0.25), [255, 0, 255]);
             continue;
         }
-        expect(&format!("{eye} eye, quad A top half"), at(e, &quad_a, 0.6, 0.0, 0.25), [255, 255, 0]);
-        expect(&format!("{eye} eye, quad A bottom half"), at(e, &quad_a, 0.6, 0.0, -0.25), [255, 0, 0]);
-        expect(&format!("{eye} eye, beside quad A"), at(e, &quad_a, 0.6, -0.9, -0.9), [0, 0, 255]);
+        expect(&format!("{eye} eye, quad A top half"), at(e, &quad_a, 0.6, 0.0, 0.25), yellow);
+        expect(&format!("{eye} eye, quad A bottom half"), at(e, &quad_a, 0.6, 0.0, -0.25), red);
+        expect(&format!("{eye} eye, beside quad A"), at(e, &quad_a, 0.6, -0.9, -0.9), blue);
         expect(&format!("{eye} eye, cylinder left part"), on_cyl(e, 0.1, 0.15), [255, 0, 255]);
         expect(&format!("{eye} eye, cylinder right part"), on_cyl(e, 0.9, 0.15), [0, 255, 255]);
-        expect(&format!("{eye} eye, above the cylinder"), on_cyl(e, 0.1, -0.3), [0, 0, 255]);
+        expect(&format!("{eye} eye, above the cylinder"), on_cyl(e, 0.1, -0.3), blue);
         expect(&format!("{eye} eye, equirect top left"), on_eq(e, 0.25, 0.25), [255, 128, 0]);
         expect(&format!("{eye} eye, equirect top right"), on_eq(e, 0.75, 0.25), [255, 255, 255]);
         expect(&format!("{eye} eye, equirect bottom left"), on_eq(e, 0.25, 0.75), [128, 0, 255]);
         expect(&format!("{eye} eye, equirect bottom right"), on_eq(e, 0.75, 0.75), [0, 0, 0]);
-        expect(&format!("{eye} eye, below the equirect"), on_eq(e, 0.5, 1.15), [0, 0, 255]);
+        expect(&format!("{eye} eye, below the equirect"), on_eq(e, 0.5, 1.15), blue);
         expect(&format!("{eye} eye, cube +X face left patch"), on_cube(e, 0, 0.234, 0.84), [255, 128, 128]);
         expect(&format!("{eye} eye, cube +X face right patch"), on_cube(e, 0, 0.766, 0.84), [128, 64, 0]);
-        expect(&format!("{eye} eye, cube between the patches (transparent)"), on_cube(e, 0, 0.5, 0.84), [0, 0, 255]);
+        expect(&format!("{eye} eye, cube between the patches (transparent)"), on_cube(e, 0, 0.5, 0.84), blue);
     }
     if colour_checks {
         expect("left eye, quad B", at(0, &quad_b, 0.3, 0.0, 0.0), [0, 255, 0]);
         // B is left-eye only: in the right eye the cylinder behind it shows there.
         expect("right eye, where quad B would be", at(1, &quad_b, 0.3, 0.0, 0.0), [0, 255, 255]);
+    }
+    if mask_mode {
+        // Inside each eye's outline the blue as drawn, outside it dimmed by
+        // the window's Mask (to 40%). Points within 3 px of the outline are skipped.
+        let inside = |poly: &[xr::Vector2f], p: (f32, f32)| {
+            (0..poly.len()).all(|i| {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                (b.x - a.x) * (p.1 - a.y) - (b.y - a.y) * (p.0 - a.x) >= 0.0
+            })
+        };
+        let dim = [0, 0, 102];
+        let (mut shown, mut hidden) = (0, 0);
+        let fracs = [0.02f32, 0.06, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.9, 0.94, 0.98];
+        for e in 0..2 {
+            let eye = if e == 0 { "left" } else { "right" };
+            let f = eye_fov(e);
+            let (tl, tr, tu, td) = (f.left.tan(), f.right.tan(), f.up.tan(), f.down.tan());
+            let (pw, ph) = (vw * 0.5, vh);
+            for &fy in &fracs {
+                for &fx in &fracs {
+                    let t = |dx: f32, dy: f32| (tl + (fx + dx / pw) * (tr - tl), tu - (fy + dy / ph) * (tu - td));
+                    let here = inside(&outlines[e], t(0.0, 0.0));
+                    let clear = [(-3.0, 0.0), (3.0, 0.0), (0.0, -3.0), (0.0, 3.0)]
+                        .iter()
+                        .all(|(dx, dy)| inside(&outlines[e], t(*dx, *dy)) == here);
+                    if !clear {
+                        continue;
+                    }
+                    let (x, y) = ((x0 + e as f32 * pw + fx * pw).round() as i32, (y0 + fy * ph).round() as i32);
+                    if here {
+                        shown += 1;
+                        expect(&format!("{eye} eye, inside the mask at ({fx}, {fy})"), (x, y), [0, 0, 255]);
+                    } else {
+                        hidden += 1;
+                        expect(&format!("{eye} eye, outside the mask (dimmed) at ({fx}, {fy})"), (x, y), dim);
+                    }
+                }
+            }
+        }
+        let both = shown > 20 && hidden > 20;
+        println!("{} points inside the mask {shown}, outside {hidden}", if both { "ok  " } else { "FAIL" });
+        ok &= both;
     }
     if pt_mode {
         println!(
