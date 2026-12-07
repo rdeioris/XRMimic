@@ -4,8 +4,10 @@
 //!
 //! The camera opens only while frames ask for passthrough, and closes a
 //! couple of seconds after they stop (back to OPAQUE, paused, or the session
-//! gone). XRMIMIC_PASSTHROUGH_FOV_DEG sets its horizontal field of view (70),
-//! XRMIMIC_PASSTHROUGH_MIRROR=1 mirrors it.
+//! gone). The picture fills each eye, as a headset's passthrough does
+//! (cropped to keep its aspect); XRMIMIC_PASSTHROUGH_FOV_DEG gives the
+//! camera's true horizontal field of view instead, for a geometric mapping
+//! with the room around it. XRMIMIC_PASSTHROUGH_MIRROR=1 mirrors it.
 
 use crate::camera::{self, Camera, Choice};
 use crate::shared::FrameBlend;
@@ -41,8 +43,8 @@ pub struct Passthrough {
     seq: u64,
     texture: Option<CameraTexture>,
     label: String,
-    /// Tangent of half the camera's horizontal field of view.
-    tan_h: f32,
+    /// Tangent of half the camera's horizontal field of view; None: fill each eye.
+    tan_h: Option<f32>,
     mirror: bool,
     /// Half width, half depth and height of the room (m).
     room: [f32; 3],
@@ -50,11 +52,11 @@ pub struct Passthrough {
 
 impl Passthrough {
     pub fn new() -> Passthrough {
-        let fov: f32 = std::env::var("XRMIMIC_PASSTHROUGH_FOV_DEG")
+        let fov: Option<f32> = std::env::var("XRMIMIC_PASSTHROUGH_FOV_DEG")
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .filter(|f: &f32| *f > 1.0 && *f < 179.0)
-            .unwrap_or(70.0);
+            .map(|f| (f.to_radians() * 0.5).tan());
         Passthrough {
             choice: camera::choice(),
             camera: None,
@@ -65,7 +67,7 @@ impl Passthrough {
             seq: 0,
             texture: None,
             label: String::new(),
-            tan_h: (fov.to_radians() * 0.5).tan(),
+            tan_h: fov,
             mirror: std::env::var("XRMIMIC_PASSTHROUGH_MIRROR").is_ok_and(|v| v.trim() == "1"),
             room: [2.0, 2.0, 2.6],
         }
@@ -145,9 +147,18 @@ impl Passthrough {
     /// The shader's Backdrop constants for one eye.
     pub fn constants(&self, eye: &Pose, fov: Fov, srgb: bool) -> [f32; 20] {
         let (q, p) = (eye.orientation, eye.position);
-        let (on, tan_v) = match (&self.camera, &self.texture) {
-            (Some(_), Some(t)) => (1.0, self.tan_h * t.height as f32 / t.width.max(1) as f32),
-            _ => (0.0, 1.0),
+        let (on, tan_h, tan_v) = match (&self.camera, &self.texture) {
+            (Some(_), Some(t)) => {
+                let aspect = t.height as f32 / t.width.max(1) as f32;
+                // Fill: wide enough for the eye's widest side, both ways.
+                let tan_h = self.tan_h.unwrap_or_else(|| {
+                    let h = fov.left.tan().abs().max(fov.right.tan().abs());
+                    let v = fov.up.tan().abs().max(fov.down.tan().abs());
+                    h.max(v / aspect)
+                });
+                (1.0, tan_h, tan_h * aspect)
+            }
+            _ => (0.0, 1.0, 1.0),
         };
         [
             q.x,
@@ -167,7 +178,7 @@ impl Passthrough {
             self.room[2],
             0.0,
             on,
-            self.tan_h,
+            tan_h,
             tan_v,
             if self.mirror { 1.0 } else { 0.0 },
         ]

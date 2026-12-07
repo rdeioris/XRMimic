@@ -193,9 +193,11 @@ real world shows.
 The real world is a webcam's picture when there is one: Media Foundation,
 about 1280x720, opened only while frames ask for passthrough and closed a
 couple of seconds after they stop (back to OPAQUE, or the session ended). It
-is head-locked, mapped into each eye as if the camera sat at that eye, with a
-70 degree horizontal field of view (`XRMIMIC_PASSTHROUGH_FOV_DEG`), mirrored
-only with `XRMIMIC_PASSTHROUGH_MIRROR=1`. `XRMIMIC_PASSTHROUGH_CAMERA` picks
+is head-locked and fills each eye, as a headset's passthrough does (cropped to
+keep its aspect). `XRMIMIC_PASSTHROUGH_FOV_DEG=<degrees>` maps it with the
+camera's true horizontal field of view instead, so it covers only part of the
+eye with the room around it. It is mirrored only with
+`XRMIMIC_PASSTHROUGH_MIRROR=1`. `XRMIMIC_PASSTHROUGH_CAMERA` picks
 the camera: unset = the first, a number = that index, text = the first whose
 name contains it (ignoring case), `off` = none. Around the picture, and
 instead of it when there is no camera or it fails to open (the log says why),
