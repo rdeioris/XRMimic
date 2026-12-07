@@ -48,6 +48,11 @@ pub fn start_once() {
         };
         let local = server.server_addr().to_ip().map(|a| a.to_string()).unwrap_or(addr);
         xlog!("control API on http://{local}/v1/");
+        // The server's threads outlive the instance: keep this DLL loaded for
+        // the rest of the process, or a loader that unloads the runtime when
+        // its last instance goes (Unreal makes and drops one at start-up)
+        // leaves them running code that is gone.
+        pin_module();
         if let Some(file) = std::env::var_os("XRMIMIC_CONTROL_FILE") {
             if let Err(e) = std::fs::write(&file, &local) {
                 xlog!("control API: cannot write {}: {e}", std::path::Path::new(&file).display());
@@ -550,4 +555,33 @@ fn png_bytes(i: &crate::shared::Image) -> Result<Vec<u8>, String> {
         w.write_image_data(&rgb).map_err(|e| e.to_string())?;
     }
     Ok(out)
+}
+
+/// Keep the runtime's DLL in the process until it exits.
+#[cfg(windows)]
+fn pin_module() {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+    };
+    let mut module = HMODULE::default();
+    let here = pin_module as fn() as *const u16;
+    if let Err(e) = unsafe {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, PCWSTR(here), &mut module)
+    } {
+        xlog!("control API: cannot pin the runtime in memory: {e}");
+    }
+}
+
+/// Keep the runtime's shared library in the process until it exits.
+#[cfg(unix)]
+fn pin_module() {
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        if libc::dladdr(pin_module as fn() as *const libc::c_void, &mut info) != 0 && !info.dli_fname.is_null() {
+            // RTLD_NODELETE: dlclose never unloads it.
+            libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_NODELETE);
+        }
+    }
 }

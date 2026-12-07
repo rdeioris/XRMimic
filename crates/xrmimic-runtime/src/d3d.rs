@@ -504,6 +504,13 @@ impl SessionGfx {
         if usage.contains(xr::SwapchainUsageFlags::UNORDERED_ACCESS) && !depth {
             bind |= D3D11_BIND_UNORDERED_ACCESS.0 as u32;
         }
+        // A depth image the app samples (Unreal does) needs shader views, and
+        // a depth texture takes one only when it is made typeless.
+        let sampled_depth = depth
+            && (usage.contains(xr::SwapchainUsageFlags::SAMPLED) || usage.contains(xr::SwapchainUsageFlags::MUTABLE_FORMAT));
+        if sampled_depth && usage.contains(xr::SwapchainUsageFlags::SAMPLED) {
+            bind |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        }
         let cube_flag = if cube { D3D11_RESOURCE_MISC_TEXTURECUBE.0 as u32 } else { 0 };
         // Chromium asks for sRGB but writes sRGB-encoded bytes through linear
         // views, and its WebGPU sessions wrap the image as plain RGBA8: its
@@ -511,9 +518,17 @@ impl SessionGfx {
         // and Dawn a typeless one (the page's device is lost). A typed UNORM
         // texture of the same family suits both, and the window still reads
         // the frame as sRGB. Other apps get the format they asked for.
+        // An app that asks for MUTABLE_FORMAT views the image in more than one
+        // format (Unreal: its sRGB swapchain through UNORM views too), so the
+        // texture is made typeless, as the D3D11 binding asks of runtimes.
+        let mutable = usage.contains(xr::SwapchainUsageFlags::MUTABLE_FORMAT);
         let texture_format = match format {
             DXGI_FORMAT_R8G8B8A8_UNORM_SRGB if self.srgb_as_unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
             DXGI_FORMAT_B8G8R8A8_UNORM_SRGB if self.srgb_as_unorm => DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_UNORM if mutable => DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_B8G8R8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM if mutable => DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            DXGI_FORMAT_R16G16B16A16_FLOAT if mutable => DXGI_FORMAT_R16G16B16A16_TYPELESS,
+            f if sampled_depth => depth_formats(f).map_or(f, |(typeless, _)| typeless),
             f => f,
         };
         let mut desc = D3D11_TEXTURE2D_DESC {
