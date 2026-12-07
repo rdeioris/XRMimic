@@ -802,7 +802,7 @@ def s_api():
     n = c_uint32()
     modes = (c_int32 * 4)()
     check(app.f('xrEnumerateEnvironmentBlendModes')(app.instance, app.system_id, c_int32(2), c_uint32(4), byref(n), modes))
-    c.eq('blend modes', list(modes[:n.value]), [1])
+    c.eq('blend modes (opaque, alpha blend, additive)', list(modes[:n.value]), [1, 3, 2])
     c.ok('D3D11 feature level 11.0 or less required', 0 < app.requirements.minFeatureLevel <= 0xb000,
          hex(app.requirements.minFeatureLevel))
     buf = ctypes.create_string_buffer(64)

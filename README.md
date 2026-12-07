@@ -176,6 +176,35 @@ tabs, **Logs**, **Device** and **Input** (Input first); untick **Panel** to give
 the view the whole window. A click in the panel hands the keys back to the
 view, so WASD keeps working.
 
+### Passthrough
+
+`xrEnumerateEnvironmentBlendModes` offers OPAQUE (first), ALPHA_BLEND and
+ADDITIVE, and each frame's `environmentBlendMode` goes to the window with the
+frame. Behind an ALPHA_BLEND or ADDITIVE frame the normal view draws the real
+world, and the toolbar says what it is (`Passthrough: <camera name>` or
+`Passthrough: simulated room`, with the mode). ALPHA_BLEND puts the projection
+layer over it by the layer's alpha, ADDITIVE adds the layer to it. The
+layer's alpha is read as its flags say (`BLEND_TEXTURE_SOURCE_ALPHA`,
+`UNPREMULTIPLIED_ALPHA`), and `XR_EXT_composition_layer_inverted_alpha` is
+supported for every layer. This is what Unreal's stock OpenXR plugin does
+after `SetEnvironmentBlendMode(AlphaBlend)`: its scene alpha marks where the
+real world shows.
+
+The real world is a webcam's picture when there is one: Media Foundation,
+about 1280x720, opened only while frames ask for passthrough and closed a
+couple of seconds after they stop (back to OPAQUE, or the session ended). It
+is head-locked, mapped into each eye as if the camera sat at that eye, with a
+70 degree horizontal field of view (`XRMIMIC_PASSTHROUGH_FOV_DEG`), mirrored
+only with `XRMIMIC_PASSTHROUGH_MIRROR=1`. `XRMIMIC_PASSTHROUGH_CAMERA` picks
+the camera: unset = the first, a number = that index, text = the first whose
+name contains it (ignoring case), `off` = none. Around the picture, and
+instead of it when there is no camera or it fails to open (the log says why),
+the window draws a simulated room, world-locked in STAGE space: a floor
+grid, walls at the play area's edges (4 x 4 m without one), a ceiling, a
+table and a door, slightly desaturated like a camera feed. The Depth, Centre
+and Reproject views ignore the backdrop. With the headset in
+`xrmimic-server`, the server's environment chooses the camera.
+
 ### Logs tab
 
 The **Logs** tab lists every OpenXR call the runtime has
@@ -604,7 +633,14 @@ eye poses 6 cm left of the real ones, with the stripes where those stale eyes
 see them, and check that the reprojected eyes move them to where the eyes see
 them now (with depth) or leave them (rotation only). `-- depthtest` depth-tests
 the yellow and red quad 1.5 m ahead: hidden behind the left eye's 1 m, shown in
-front of the right eye's 4 m. `msaa` added to any mode makes every swapchain
+front of the right eye's 4 m. `-- passthrough` ends its frames with
+ALPHA_BLEND and a projection layer that is opaque red in each eye's left half
+and alpha 0 in its right half, and checks the left half is red and the right
+half shows the backdrop; `-- passthrough-additive` checks ADDITIVE adds the
+backdrop to the red, and `-- passthrough-inverted` sends the alphas inverted
+(`XR_EXT_composition_layer_inverted_alpha`). Run them with
+`XRMIMIC_PASSTHROUGH_CAMERA=off` so the picture does not depend on a camera.
+`msaa` added to any mode makes every swapchain
 but the cube map 4x MSAA, colour and depth, and the same checks must pass.
 
 The scene's `-- depthview [flipdepth]` test photographs the Depth view after
@@ -625,6 +661,8 @@ action refused), STAGE's bounds, and that a controller put down by itself
 - Windows (D3D11 and Vulkan apps, headset window) and Linux (Vulkan, headless only).
 - The headset runs at 90 Hz (`XRMIMIC_REFRESH=72` for 72) independently of the
   desktop monitor; the window shows the newest frame at the monitor's rate.
+- Passthrough: one camera for both eyes, without depth (no parallax against
+  the room); Linux draws no backdrop.
 - Layers drawn in the headset window: one projection layer and up to eight
   quad, cylinder, equirect and cube layers in submission order (opaque,
   premultiplied or straight alpha, per-eye visibility), drawn from the eye

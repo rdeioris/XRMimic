@@ -57,6 +57,10 @@ mod window;
 #[cfg(windows)]
 mod depthwatch;
 #[cfg(windows)]
+mod camera;
+#[cfg(windows)]
+mod passthrough;
+#[cfg(windows)]
 use window as ui;
 #[cfg(target_os = "linux")]
 mod headless;

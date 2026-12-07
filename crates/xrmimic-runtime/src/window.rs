@@ -2,6 +2,7 @@
 //! It shows the latest submitted frame (both eyes side by side) and turns
 //! mouse, keyboard and gamepad input into the simulated user's motion.
 
+use crate::passthrough::Passthrough;
 use crate::shared::Shared;
 use crate::xlog;
 use std::cell::RefCell;
@@ -119,6 +120,8 @@ const ID_DEPTH: usize = 101;
 const ID_CENTRE: usize = 102;
 const ID_PANEL: usize = 103;
 const ID_REPROJECT: usize = 104;
+/// Width of the toolbar's blend-mode label.
+const BLEND_LABEL_W: i32 = 250;
 /// Width of the panel on the right that holds the Logs, Device and Input tabs.
 const PANEL_W: i32 = 600;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
@@ -144,6 +147,8 @@ struct Hwnds {
     centre: HWND,
     reproject: HWND,
     panel: HWND,
+    /// The frame's blend mode: "Opaque", or where passthrough comes from.
+    blend_label: HWND,
 }
 
 thread_local! {
@@ -175,7 +180,8 @@ unsafe fn layout_frame(w: i32, h: i32) {
     let panel_w = if on { PANEL_W.min(w - 240).max(0) } else { 0 };
     let view_w = (w - panel_w).max(1);
     let _ = MoveWindow(hw.view, 0, TOOLBAR, view_w, (h - TOOLBAR).max(1), true);
-    let _ = MoveWindow(hw.combo, 8, 6, (view_w - 8 - 336).max(120), 320, true);
+    let _ = MoveWindow(hw.combo, 8, 6, (view_w - 8 - 336 - BLEND_LABEL_W).max(120), 320, true);
+    let _ = MoveWindow(hw.blend_label, view_w - 330 - BLEND_LABEL_W, 10, BLEND_LABEL_W, 18, true);
     let _ = MoveWindow(hw.reproject, view_w - 322, 8, 82, 20, true);
     let _ = MoveWindow(hw.depth, view_w - 236, 8, 64, 20, true);
     let _ = MoveWindow(hw.centre, view_w - 166, 8, 70, 20, true);
@@ -660,9 +666,11 @@ float4 cps(V i) : SV_Target {
     if (wr > 0) c += wr * eye_colour(1, ur).rgb;
     return float4(c, 1);
 }
+// shape2.w = 1: XR_EXT_composition_layer_inverted_alpha (alpha is 1 - a).
+float4 inv_alpha(float4 c) { return shape2.w > 0.5 ? float4(c.rgb, 1 - c.a) : c; }
 float4 qps(VQ i) : SV_Target {
     if (!depth_pass(i.pos, i.vz)) discard;
-    if (i.dir.w < 0.5) return tex.Sample(smp, i.uv);
+    if (i.dir.w < 0.5) return inv_alpha(tex.Sample(smp, i.uv));
     float3 d = i.dir.xyz;
     float3 a = abs(d);
     float face, sc, tc, ma;
@@ -682,7 +690,7 @@ float4 qps(VQ i) : SV_Target {
     float fw = w / 6.0;
     // Stay half a texel inside the face so filtering does not bleed into the next one.
     uv = clamp(uv, float2(0.5 / fw, 0.5 / h), float2(1 - 0.5 / fw, 1 - 0.5 / h));
-    return tex.SampleLevel(smp, float2((face + uv.x) / 6, uv.y), 0);
+    return inv_alpha(tex.SampleLevel(smp, float2((face + uv.x) / 6, uv.y), 0));
 }
 // Play-area boundary (bounded floor): four grid walls 2.5 m tall around the
 // STAGE origin, shape.xy = half width and half depth, shape2.xyz = the head.
@@ -706,6 +714,110 @@ float4 gps(VG i) : SV_Target {
     float2 g = abs(frac(q - 0.5) - 0.5) / max(fwidth(q), 1e-4);
     float grid = 1 - saturate(min(g.x, g.y));
     return float4(0.35, 0.7, 1.0, fade * (0.12 + 0.88 * grid));
+}
+// Passthrough: the projection layer over the real world. pb.x = how its alpha
+// is read (0 ignored, 1 premultiplied, 2 straight), pb.y = 1: inverted alpha.
+// Out comes premultiplied colour and alpha, for an alpha-blend state (ONE,
+// INV_SRC_ALPHA) or an additive one (ONE, ONE).
+cbuffer Proj : register(b4) { float4 pb; };
+float4 pps(V i) : SV_Target {
+    float4 c = tex.Sample(smp, i.uv);
+    float a = pb.x < 0.5 ? 1 : (pb.y > 0.5 ? 1 - c.a : c.a);
+    return float4(pb.x > 1.5 ? c.rgb * a : c.rgb, a);
+}
+// The real world behind a passthrough frame, for one eye: bq / bp = the eye's
+// orientation and position (STAGE), bp.w = 1 for an sRGB target, bt = its
+// tangents (left, right, up, down). A room around the STAGE origin (room.x /
+// room.y = half its width / depth, room.z = its height) with a table and a
+// door; or, where it covers, a head-locked camera picture (cam.x = 1, cam.yz
+// = tangents of half its fields of view, cam.w = 1: mirrored).
+cbuffer Backdrop : register(b5) { float4 bq; float4 bp; float4 bt; float4 room; float4 cam; };
+Texture2D camtex : register(t4);
+// Ray o + d t against a box: the entry (or exit, from inside) distance and normal.
+bool box_hit(float3 o, float3 d, float3 lo, float3 hi, bool inside, out float t, out float3 n) {
+    float3 inv = 1 / d;
+    float3 t0 = (lo - o) * inv, t1 = (hi - o) * inv;
+    float3 tn3 = min(t0, t1), tf3 = max(t0, t1);
+    float tn = max(max(tn3.x, tn3.y), tn3.z), tf = min(min(tf3.x, tf3.y), tf3.z);
+    n = float3(0, 0, 0);
+    t = 0;
+    if (tf < max(tn, 0)) return false;
+    if (inside) {
+        t = tf;
+        if (tf == tf3.x) n = float3(-sign(d.x), 0, 0); else if (tf == tf3.y) n = float3(0, -sign(d.y), 0); else n = float3(0, 0, -sign(d.z));
+    } else {
+        if (tn <= 0) return false;
+        t = tn;
+        if (tn == tn3.x) n = float3(-sign(d.x), 0, 0); else if (tn == tn3.y) n = float3(0, -sign(d.y), 0); else n = float3(0, 0, -sign(d.z));
+    }
+    return true;
+}
+float grid_line(float2 q) {
+    float2 g = abs(frac(q - 0.5) - 0.5) / max(fwidth(q), 1e-4);
+    return 1 - saturate(min(g.x, g.y));
+}
+float3 room_colour(float3 o, float3 d) {
+    float hw = room.x, hd = room.y, ht = room.z;
+    float t;
+    float3 n;
+    if (!box_hit(o, d, float3(-hw, 0, -hd), float3(hw, ht, hd), true, t, n)) return float3(0.18, 0.18, 0.18);
+    float3 p = o + d * t;
+    float3 c;
+    if (n.y > 0.5) {
+        // Floor: light wood, a 0.5 m grid of seams.
+        c = float3(0.52, 0.47, 0.41) * (1 - 0.35 * grid_line(p.xz / 0.5));
+    } else if (n.y < -0.5) {
+        c = float3(0.84, 0.84, 0.82);
+    } else {
+        c = float3(0.73, 0.72, 0.69);
+        if (p.y < 0.1) c = float3(0.55, 0.54, 0.52); // skirting
+        // A door on the front wall (-Z), left of centre.
+        float dx = p.x + hw * 0.5;
+        if (n.z > 0.5 && abs(dx) < 0.5 && p.y < 2.1) {
+            c = (abs(dx) > 0.45 || p.y > 2.05) ? float3(0.85, 0.84, 0.8) : float3(0.47, 0.36, 0.27);
+            if (length(float2(dx - 0.36, p.y - 1.0)) < 0.03) c = float3(0.75, 0.72, 0.6);
+        }
+        // A picture on the left wall.
+        if (n.x > 0.5 && abs(p.z + 0.2) < 0.45 && abs(p.y - 1.55) < 0.3) c = float3(0.38, 0.5, 0.55);
+    }
+    // A table at the front right.
+    float tt;
+    float3 tn;
+    float3 tlo = float3(min(hw * 0.3, hw - 0.9), 0, -hd + 0.15);
+    float3 thi = float3(min(tlo.x + 1.0, hw - 0.1), 0.74, -hd + 0.85);
+    if (box_hit(o, d, tlo, thi, false, tt, tn) && tt < t) {
+        t = tt;
+        n = tn;
+        p = o + d * t;
+        c = n.y > 0.5 ? float3(0.55, 0.42, 0.3) : float3(0.4, 0.3, 0.22);
+    }
+    // Light from the ceiling's middle, a little shadow in the corners.
+    float3 l = float3(0, ht - 0.05, 0) - p;
+    float lit = n.y < -0.5 ? 0.9 : 0.6 + 0.4 * saturate(dot(n, normalize(l))) / (1 + 0.08 * dot(l, l));
+    float edge = min(min(hw - abs(p.x), hd - abs(p.z)), min(p.y, ht - p.y));
+    lit *= 0.82 + 0.18 * saturate(edge / 0.4);
+    return c * lit;
+}
+float4 bps(V i) : SV_Target {
+    float2 uv = saturate(i.uv);
+    float3 dl = float3(lerp(bt.x, bt.y, uv.x), lerp(bt.z, bt.w, uv.y), -1);
+    float3 c;
+    float2 cu = float2(0.5 + dl.x / (2 * cam.y), 0.5 - dl.y / (2 * cam.z));
+    if (cam.w > 0.5) cu.x = 1 - cu.x;
+    bool seen = cam.x > 0.5 && all(cu >= 0) && all(cu <= 1);
+    if (seen) {
+        c = camtex.SampleLevel(smp, cu, 0).rgb;
+    } else {
+        c = room_colour(bp.xyz, qrot(bq, dl));
+        // Seen through cameras: a little grey, a little grain.
+        float g = dot(c, float3(0.299, 0.587, 0.114));
+        c = lerp(float3(g, g, g), c, 0.7);
+        float2 px = floor(i.pos.xy);
+        c += (frac(sin(dot(px, float2(12.9898, 78.233))) * 43758.5453) - 0.5) * 0.025;
+        c = saturate(c);
+        if (bp.w > 0.5) c = pow(c, 2.2);
+    }
+    return float4(c, 1);
 }
 "#;
 
@@ -1053,6 +1165,22 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             .map(|v| v != "0")
             .unwrap_or(snapshot.is_none() || std::env::var_os("XRMIMIC_TEST_TAB").is_some());
         SendMessageW(panel_box, BM_SETCHECK, Some(WPARAM(panel_default as usize)), None);
+        // The frame's environment blend mode, and where passthrough comes from.
+        let blend_label = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x2 | 0x80), // SS_RIGHT | SS_NOPREFIX
+            0,
+            10,
+            BLEND_LABEL_W,
+            18,
+            Some(hwnd),
+            None,
+            Some(hinst.into()),
+            None,
+        )?;
+        SendMessageW(blend_label, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         let view = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("xrmimic-view"),
@@ -1077,6 +1205,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     centre: centre_box,
                     reproject: reproject_box,
                     panel: panel_box,
+                    blend_label,
                 })
         });
         fill_combo();
@@ -1156,6 +1285,8 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
         let gvs_code = compile(s!("gvs"), s!("vs_5_0"))?;
         let gps_code = compile(s!("gps"), s!("ps_5_0"))?;
         let dps_code = compile(s!("dps"), s!("ps_5_0"))?;
+        let pps_code = compile(s!("pps"), s!("ps_5_0"))?;
+        let bps_code = compile(s!("bps"), s!("ps_5_0"))?;
         // The centre view's shader is compiled the first time it is needed.
         let mut cps: Option<ID3D11PixelShader> = None;
         let mut centre_cb = None;
@@ -1289,6 +1420,44 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             Ok(s)
         };
         let premultiplied = blend_state(D3D11_BLEND_ONE)?;
+        // Passthrough: the projection layer over the backdrop (crate::shared::FrameBlend).
+        let additive = {
+            let mut desc = D3D11_BLEND_DESC::default();
+            desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_ONE,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_ONE,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut s = None;
+            device.CreateBlendState(&desc, Some(&mut s))?;
+            s
+        };
+        let (mut pps, mut bps) = (None, None);
+        device.CreatePixelShader(&pps_code, None, Some(&mut pps))?;
+        device.CreatePixelShader(&bps_code, None, Some(&mut bps))?;
+        let dynamic_cb = |bytes: u32| -> windows::core::Result<ID3D11Buffer> {
+            let mut b = None;
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: bytes,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut b),
+            )?;
+            Ok(b.unwrap())
+        };
+        let proj_cb = dynamic_cb(16)?;
+        let backdrop_cb = dynamic_cb(5 * 16)?;
+        let mut passthrough = Passthrough::new();
         let straight = blend_state(D3D11_BLEND_SRC_ALPHA)?;
         let mut opened_quads: Vec<Option<OpenedQuad>> = Vec::new();
         let mut mipped_quads: Vec<Option<MippedLayer>> = Vec::new();
@@ -1399,6 +1568,8 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
             };
             // Depth buffers' textures, likewise, read through their depth format.
             let depth = shared.slot.lock().unwrap().depth.clone();
+            let blend = shared.slot.lock().unwrap().blend;
+            passthrough.tick(&device, blend, frames, blend_label);
             opened_depth.resize_with(depth.len(), || None);
             for (i, d) in depth.iter().enumerate() {
                 if opened_depth[i].as_ref().map(|o| o.generation) == Some(d.generation) {
@@ -1603,10 +1774,51 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     context.RSSetViewports(Some(&[vp]));
                     context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                     context.VSSetShader(vs.as_ref(), None);
-                    context.PSSetShader(ps.as_ref(), None);
-                    context.PSSetShaderResources(0, Some(&[Some(o.srvs[latest % o.srvs.len()].clone())]));
                     context.PSSetSamplers(0, Some(&[sampler.clone()]));
+                    // Passthrough (normal view only): the real world first, each
+                    // eye from its pose, then the projection layer over it.
+                    let backdrop = blend.passthrough() && !centre && views.len() == 2;
+                    if backdrop {
+                        context.PSSetShader(bps.as_ref(), None);
+                        context.PSSetConstantBuffers(5, Some(&[Some(backdrop_cb.clone())]));
+                        context.PSSetShaderResources(4, Some(&[passthrough.srv(o.srgb_out)]));
+                        for (e, (eye, fov)) in views.iter().enumerate() {
+                            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                                TopLeftX: vp.TopLeftX + e as f32 * vp.Width * 0.5,
+                                Width: vp.Width * 0.5,
+                                ..vp
+                            }]));
+                            let values = passthrough.constants(eye, *fov, o.srgb_out);
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            if context.Map(&backdrop_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_ok() {
+                                std::ptr::copy_nonoverlapping(values.as_ptr(), mapped.pData as *mut f32, values.len());
+                                context.Unmap(&backdrop_cb, 0);
+                            }
+                            context.Draw(3, 0);
+                        }
+                        context.PSSetShaderResources(4, Some(&[None]));
+                        context.RSSetViewports(Some(&[vp]));
+                        let layer = match blend.layer {
+                            crate::shared::Blend::Opaque => 0.0,
+                            crate::shared::Blend::Premultiplied => 1.0,
+                            crate::shared::Blend::Straight => 2.0,
+                        };
+                        let values = [layer, if blend.inverted { 1.0f32 } else { 0.0 }, 0.0, 0.0];
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        if context.Map(&proj_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_ok() {
+                            std::ptr::copy_nonoverlapping(values.as_ptr(), mapped.pData as *mut f32, 4);
+                            context.Unmap(&proj_cb, 0);
+                        }
+                        context.PSSetConstantBuffers(4, Some(&[Some(proj_cb.clone())]));
+                        context.PSSetShader(pps.as_ref(), None);
+                        let state = if blend.env == crate::shared::FrameBlend::ADDITIVE { &additive } else { &premultiplied };
+                        context.OMSetBlendState(state.as_ref(), None, 0xffff_ffff);
+                    } else {
+                        context.PSSetShader(ps.as_ref(), None);
+                    }
+                    context.PSSetShaderResources(0, Some(&[Some(o.srvs[latest % o.srvs.len()].clone())]));
                     context.Draw(3, 0);
+                    context.OMSetBlendState(None, None, 0xffff_ffff);
                     // Quad layers, in order, over each eye, from that eye's pose.
                     if views.len() == 2 && !quads.is_empty() {
                         // Fill each layer's mip chain from its newest picture.
@@ -1658,6 +1870,8 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                                 if context.Map(&quad_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_ok() {
                                     std::ptr::copy_nonoverlapping(m.as_ptr(), mapped.pData as *mut f32, 16);
+                                    let mut shape = shape;
+                                    shape[7] = if q.meta.inverted { 1.0 } else { 0.0 };
                                     std::ptr::copy_nonoverlapping(shape.as_ptr(), (mapped.pData as *mut f32).add(16), 8);
                                     context.Unmap(&quad_cb, 0);
                                 }

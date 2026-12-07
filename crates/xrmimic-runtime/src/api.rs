@@ -450,6 +450,13 @@ pub unsafe extern "system" fn enumerate_views(
     })
 }
 
+/// The environment blend modes the headset offers, preferred first.
+const BLEND_MODES: [xr::EnvironmentBlendMode; 3] = [
+    xr::EnvironmentBlendMode::OPAQUE,
+    xr::EnvironmentBlendMode::ALPHA_BLEND,
+    xr::EnvironmentBlendMode::ADDITIVE,
+];
+
 pub unsafe extern "system" fn enumerate_blend_modes(
     instance: xr::Instance,
     system: xr::SystemId,
@@ -465,7 +472,9 @@ pub unsafe extern "system" fn enumerate_blend_modes(
         if ty != xr::ViewConfigurationType::PRIMARY_STEREO {
             return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
         }
-        fill(capacity, count, out, &[xr::EnvironmentBlendMode::OPAQUE])
+        // Opaque first (the default), then the passthrough modes: the window
+        // draws a simulated real world behind such frames.
+        fill(capacity, count, out, &BLEND_MODES)
     })
 }
 
@@ -1096,6 +1105,12 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
             return xr::Result::ERROR_CALL_ORDER_INVALID;
         }
         let info = &*info;
+        if !BLEND_MODES.contains(&info.environment_blend_mode) {
+            return xr::Result::ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED;
+        }
+        let inverted_ok = session_has_extension(&rt, h, "XR_EXT_composition_layer_inverted_alpha");
+        let inverted = |f: xr::CompositionLayerFlags| inverted_ok && f.contains(xr::CompositionLayerFlags::INVERTED_ALPHA);
+        let mut blend = crate::shared::FrameBlend { env: info.environment_blend_mode.into_raw(), ..Default::default() };
         let mut eyes = Vec::new();
         // The projection layer's eye poses (STAGE space) and fields of view, and
         // the quad layers: what the headset window needs to draw quads.
@@ -1251,6 +1266,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                         left: eye_visibility != xr::EyeVisibility::RIGHT,
                         right: eye_visibility != xr::EyeVisibility::LEFT,
                         blend,
+                        inverted: inverted(f),
                         depth_test,
                     },
                 ));
@@ -1262,6 +1278,18 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
             let p = &*(l as *const xr::CompositionLayerProjection);
             if p.view_count != 2 {
                 return xr::Result::ERROR_VALIDATION_FAILURE;
+            }
+            {
+                use crate::shared::Blend;
+                let f = p.layer_flags;
+                blend.layer = if !f.contains(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA) {
+                    Blend::Opaque
+                } else if f.contains(xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA) {
+                    Blend::Straight
+                } else {
+                    Blend::Premultiplied
+                };
+                blend.inverted = inverted(f);
             }
             for v in 0..2 {
                 let view = &*p.views.add(v);
@@ -1343,7 +1371,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 xlog!("first frame with a projection layer: #{n}");
             }
         }
-        s.gfx.submit(&eyes, &views, &quads, &depths, s.frames_shown);
+        s.gfx.submit(&eyes, &views, &quads, &depths, blend, s.frames_shown);
         s.headset.frame_submitted(n, s.frames_shown);
         // Tests only: behave as if the user closed the headset window after N frames.
         if std::env::var("XRMIMIC_TEST_CLOSE_AFTER").ok().and_then(|v| v.parse::<u64>().ok()) == Some(n) {

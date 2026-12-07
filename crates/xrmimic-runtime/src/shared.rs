@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use xrmimic_core::math::Pose;
 
 /// How a layer's colours combine with what is under it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Blend {
     /// No XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT: alpha ignored.
+    #[default]
     Opaque,
     /// Source alpha, colours already multiplied by it (OpenXR's default).
     Premultiplied,
@@ -59,9 +60,34 @@ pub struct QuadMeta {
     pub left: bool,
     pub right: bool,
     pub blend: Blend,
+    /// XR_EXT_composition_layer_inverted_alpha: the layer's alpha is 1 - its texture's.
+    pub inverted: bool,
     /// XR_FB_composition_layer_depth_test: the XrCompareOpFB its distance is
     /// tested with against the projection layer's depth (None: drawn over it).
     pub depth_test: Option<i32>,
+}
+
+/// How a frame meets the (simulated) real world: its XrEnvironmentBlendMode
+/// (raw: 1 opaque, 2 additive, 3 alpha blend; 0 before the first frame) and
+/// how its projection layer's alpha is read.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct FrameBlend {
+    pub env: i32,
+    pub layer: Blend,
+    pub inverted: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl FrameBlend {
+    pub const ADDITIVE: i32 = 2;
+    pub const ALPHA_BLEND: i32 = 3;
+
+    /// The window draws the real world behind the frame.
+    pub fn passthrough(&self) -> bool {
+        self.env == Self::ADDITIVE || self.env == Self::ALPHA_BLEND
+    }
 }
 
 #[derive(Default)]

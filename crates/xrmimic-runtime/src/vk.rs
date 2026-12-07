@@ -703,6 +703,7 @@ impl SessionGfx {
         _views: &[(xrmimic_core::math::Pose, xrmimic_core::math::Fov)],
         _quads: &[(EyeSource, crate::shared::QuadMeta)],
         depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
+        _blend: crate::shared::FrameBlend,
         frame: u64,
     ) {
         self.shared.slot.lock().unwrap().frames += 1;
