@@ -2690,6 +2690,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
     unsafe {
         let f = make_frame(&shared)?;
         let (hwnd, hidden) = (f.hwnd, f.hidden);
+        let started = Instant::now();
         let device = match crate::canvas::device_on(luid) {
             Ok(d) => d,
             Err(e) => {
@@ -2697,6 +2698,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                 return Err(cs_err(e));
             }
         };
+        let device_ms = started.elapsed().as_secs_f32() * 1e3;
         let paint = || xrmimic_ui::gpu::Renderer::new(&device).map(crate::glass::Paint::Gpu).map_err(cs_err);
         let (mut glass, classic, view) = dress_frame(&f, paint, &sim, &shared)?;
         let mut canvas = crate::canvas::Canvas::new(&device, view.0 as isize).map_err(cs_err)?;
@@ -2704,7 +2706,11 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
         let mut passthrough = Passthrough::new();
         // A frame that fails says so, the first few times.
         let mut failures = 0u32;
-        xlog!("window up (hidden: {hidden}, compushady on {})", device.info().name);
+        xlog!(
+            "window up (hidden: {hidden}, compushady on {}; device in {device_ms:.0} ms, all in {:.0} ms)",
+            device.info().name,
+            started.elapsed().as_secs_f32() * 1e3
+        );
 
         while !shared.stop.load(Ordering::SeqCst) {
             let Turn { focused, resized: _, active, present } = round.input(&mut glass, classic, &sim, &shared);
@@ -2789,8 +2795,14 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     g.over_gpu(&mut list)?;
                 }
                 canvas.mark(&mut list, 3)?;
+                let t0 = Instant::now();
                 let turn = canvas.submit(list)?;
+                let t1 = Instant::now();
                 canvas.present()?;
+                let (sub, pre) = ((t1 - t0).as_secs_f32() * 1e3, t1.elapsed().as_secs_f32() * 1e3);
+                if sub + pre > 100.0 {
+                    xlog!("slow window frame: submit {sub:.1} ms, present {pre:.1} ms");
+                }
                 Ok(turn)
             })();
             match drawn {

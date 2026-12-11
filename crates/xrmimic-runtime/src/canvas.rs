@@ -387,16 +387,60 @@ pub const MARKS: usize = 4;
 
 /// The compushady D3D12 device on the adapter of `luid`.
 pub fn device_on(luid: LUID) -> Result<Device> {
-    let found = Device::discover(BackendKind::D3D12)?.into_iter().find(|d| {
-        d.export_native().is_ok_and(|n| {
-            let raw = n.handles[0] as *mut std::ffi::c_void;
-            unsafe { ID3D12Device::from_raw_borrowed(&raw) }.is_some_and(|d12| {
-                let l = unsafe { d12.GetAdapterLuid() };
-                l.LowPart == luid.LowPart && l.HighPart == luid.HighPart
-            })
-        })
-    });
-    found.ok_or_else(|| Error::Value("no D3D12 device on the app's adapter".into()))
+    // compushady's discover makes a device on every adapter (most of a second,
+    // and the app's frames stall meanwhile): make the one wanted here and
+    // hand it over.
+    let fail = |what: &'static str| move |e: windows::core::Error| Error::Backend(format!("{what}: {e}"));
+    unsafe {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(fail("DXGI factory"))?;
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid).map_err(fail("the app's adapter"))?;
+        let mut d12: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d12).map_err(fail("D3D12 device"))?;
+        let d12 = d12.ok_or_else(|| Error::Backend("no D3D12 device".into()))?;
+        let queue = |t: D3D12_COMMAND_LIST_TYPE| -> Result<ID3D12CommandQueue> {
+            d12.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: t, ..Default::default() }).map_err(fail("D3D12 queue"))
+        };
+        let queues = [queue(D3D12_COMMAND_LIST_TYPE_DIRECT)?, queue(D3D12_COMMAND_LIST_TYPE_COMPUTE)?, queue(D3D12_COMMAND_LIST_TYPE_COPY)?];
+        let mut handles = [0u64; 8];
+        handles[0] = d12.as_raw() as u64;
+        for (i, q) in queues.iter().enumerate() {
+            handles[i + 1] = q.as_raw() as u64;
+        }
+        let native = NativeDevice {
+            version: NATIVE_VERSION,
+            backend: NATIVE_BACKEND_D3D12,
+            handles,
+            features: 0,
+            queue_lock: NativeLock { ctx: &QUEUE_LOCK as *const QueueLock as *const std::ffi::c_void, lock: Some(queue_lock), unlock: Some(queue_unlock) },
+        };
+        // The adopted device holds references of its own to the device and queues.
+        Device::adopt_native(&native)
+    }
+}
+
+/// The window's queues' lock (compushady's adopted devices take one).
+struct QueueLock {
+    held: std::sync::Mutex<bool>,
+    free: std::sync::Condvar,
+}
+
+static QUEUE_LOCK: QueueLock = QueueLock { held: std::sync::Mutex::new(false), free: std::sync::Condvar::new() };
+
+unsafe extern "C" fn queue_lock(ctx: *const std::ffi::c_void) {
+    let l = &*(ctx as *const QueueLock);
+    let mut held = l.held.lock().unwrap_or_else(|e| e.into_inner());
+    while *held {
+        held = l.free.wait(held).unwrap_or_else(|e| e.into_inner());
+    }
+    *held = true;
+}
+
+unsafe extern "C" fn queue_unlock(ctx: *const std::ffi::c_void) {
+    let l = &*(ctx as *const QueueLock);
+    *l.held.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    l.free.notify_one();
 }
 
 /// The compushady format of a DXGI one (compushady's are DXGI's numbers).
