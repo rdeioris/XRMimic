@@ -2,8 +2,18 @@
 // optional features ticked on the page, draws a small scene, and reports what
 // the session got. window.testpage holds the same figures for scripts.
 
-const FEATURES = ['local-floor', 'bounded-floor', 'unbounded', 'layers', 'hand-tracking', 'anchors',
-  'hit-test', 'plane-detection', 'secondary-views'];
+// Optional features: WebXR's names, and what they are.
+const FEATURES = {
+  'local-floor': 'Floor',
+  'bounded-floor': 'Play area',
+  'unbounded': 'Walk anywhere',
+  'layers': 'Layers',
+  'hand-tracking': 'Hands',
+  'anchors': 'Anchors',
+  'hit-test': 'Hit test',
+  'plane-detection': 'Planes',
+  'secondary-views': 'More views',
+};
 
 // Controller profile -> headset, the way pages tell headsets apart (WebXR
 // never gives the headset's name).
@@ -27,9 +37,9 @@ const state = window.testpage = { state: 'idle', granted: [], headset: null, lay
 
 // ---------------------------------------------------------------- page controls
 
-for (const f of FEATURES) {
+for (const [f, name] of Object.entries(FEATURES)) {
   const l = document.createElement('label');
-  l.innerHTML = `<input type="checkbox" value="${f}" checked> ${f}`;
+  l.innerHTML = `<input type="checkbox" value="${f}" checked> ${name} <code>${f}</code>`;
   $('features').append(l);
 }
 const requested = () => [...$('features').querySelectorAll('input:checked')].map((i) => i.value);

@@ -10,12 +10,13 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub const ID_TABS: usize = 101;
-const ID_FILTER: usize = 102;
-const ID_LIVE: usize = 103;
-const ID_CLEAR: usize = 104;
-const ID_HIDE_FRAME: usize = 105;
-const ID_LIST: usize = 106;
+// Not the toolbar's ids (crate::window: 100 to 121).
+pub const ID_TABS: usize = 131;
+const ID_FILTER: usize = 132;
+const ID_LIVE: usize = 133;
+const ID_CLEAR: usize = 134;
+const ID_HIDE_FRAME: usize = 135;
+const ID_LIST: usize = 136;
 
 const TCM_INSERTITEMW: u32 = 0x133E;
 const TCM_GETCURSEL: u32 = 0x130B;

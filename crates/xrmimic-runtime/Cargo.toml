@@ -24,6 +24,10 @@ rhai = { version = "1", features = ["serde", "f32_float"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# The headset window's interface.
+[target.'cfg(windows)'.dependencies]
+xrmimic-ui = { path = "../xrmimic-ui" }
+
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ash = "0.38"
 
@@ -59,6 +63,7 @@ features = [
     "Win32_UI_Shell",
     "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_XboxController",

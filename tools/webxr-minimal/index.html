@@ -13,12 +13,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Minimal WebXR</title>
 <style>
-  body { margin: 0; font: 16px system-ui, sans-serif; background: #15171c; color: #e8e6df;
-         display: grid; place-items: center; height: 100vh; }
-  main { text-align: center; }
-  button { font: inherit; padding: 12px 28px; border-radius: 8px; border: 0; background: #378add; color: #fff; cursor: pointer; }
-  button:disabled { background: #555; cursor: default; }
-  p { color: #a8a69e; }
+  html { background: #05070b; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; color: #bcc9dd;
+         font: 15px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+         background: radial-gradient(60vw 70vh at 82% 2%, rgba(45, 140, 255, .40), transparent 70%),
+                     radial-gradient(60vw 60vh at 4% 100%, rgba(45, 140, 255, .24), transparent 70%); }
+  main { width: min(420px, 100% - 48px); padding: 36px 32px 28px; box-sizing: border-box; text-align: center;
+         border: 1px solid rgba(160, 205, 255, .20); border-radius: 28px;
+         background: linear-gradient(rgba(123, 192, 255, .13), rgba(123, 192, 255, .03)), rgba(14, 21, 32, .60);
+         box-shadow: inset 0 1px rgba(210, 232, 255, .22), 0 14px 36px rgba(0, 0, 0, .35); }
+  h1 { margin: 0 0 20px; color: #f4f8ff; font-size: 26px; font-weight: 600; letter-spacing: -.01em; }
+  button { font: inherit; font-weight: 600; min-width: 190px; height: 46px; padding: 0 28px; border: 0; border-radius: 23px;
+           color: #05070b; background: linear-gradient(135deg, #2d8cff, #7bc0ff); cursor: pointer; }
+  button:hover:enabled { filter: brightness(1.1); }
+  button:disabled { background: rgba(255, 255, 255, .10); color: #bcc9dd; cursor: default; }
+  button:focus-visible { outline: 2px solid #7bc0ff; outline-offset: 3px; }
+  p { min-height: 1.5em; margin: 16px 0 0; }
 </style>
 </head>
 <body>

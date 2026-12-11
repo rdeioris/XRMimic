@@ -39,7 +39,7 @@ gamepad move the head and drive the controllers.
     a frame-stepped clock and return pass or fail;
   - recordings of what you did in the headset window, replayable frame for
     frame;
-  - a trace of every OpenXR call in the Logs tab.
+  - a trace of every OpenXR call in the Calls tab.
 
 **OpenXR extensions**
 
@@ -59,13 +59,14 @@ behaves without them.
 
 Unzip `XRMimic-<version>-windows-x64.zip` anywhere you will keep it, then:
 
-1. Run `xrmimic-select.exe`, pick **XRMimic**, click **Use selected runtime**
-   (Windows asks for administrator approval once).
+1. Run `xrmimic-select.exe` and click **Use XRMimic** (Windows asks for
+   administrator approval once). **What next** then offers the demo and a WebXR
+   test page.
 2. Start any OpenXR app (Unreal, Unity, Godot, `xrmimic-demo.exe`) or open a
    WebXR page in Chrome: it runs on XRMimic, with no scripts or environment
    variables.
 3. Run `xrmimic-select.exe` again to switch back: pick your headset's runtime,
-   or click **Restore previous**.
+   or click **Restore**, which names the one you had.
 
 The selector makes XRMimic the system's OpenXR runtime (`ActiveRuntime` under
 `HKLM\SOFTWARE\Khronos\OpenXR\1`), so every app uses it until you switch back.
@@ -144,7 +145,7 @@ profile would be handed to the running one, which keeps its old runtime.
 | W A S D | walk; Shift runs |
 | Q / E | down / up |
 | ← / → | turn |
-| Tab | switch which controller the keys drive (shown in the title) |
+| Tab | switch which controller the keys drive (lit on the **L R** pill under the view and in the Input tab) |
 | F | trigger of that controller |
 | G | grip |
 | I J K L | thumbstick |
@@ -154,24 +155,26 @@ profile would be handed to the running one, which keeps its old runtime.
 | Ctrl + wheel | move it nearer / further along the gaze |
 | Ctrl + right drag | turn it: left / right about the vertical, tilt up / down |
 | R | that controller follows the head again |
-| P | take the headset off / put it back on (as the toolbar's **Take off** / **Put on**) |
-| F9 | start / stop recording the user (as the toolbar's **Record**; see [Test scripts and recordings](#test-scripts-and-recordings)) |
+| P | take the headset off / put it back on (as the headset button in the bar) |
+| F9 | start / stop recording the user (as **Record** in the bar; see [Test scripts and recordings](#test-scripts-and-recordings)) |
 | Gamepad | sticks = the two thumbsticks, triggers, bumpers = grips, A/B/X/Y, Start = menu, d-pad walks and turns |
-| Close the window | ends the WebXR session |
+| F1 | every shortcut |
+| F6 | gives the keys to the interface (Tab, arrows, Enter) and back to the view |
+| Close the window | ends the app's session, after asking |
 
 The controllers sit at a fixed offset from the head and aim where you look,
 until you move one by itself (Ctrl + drags and wheel, on the controller Tab
 picked): from then on it stays where you put it in the room, pointing where
 you turned it, while the head walks and looks around, so you can reach for
 things, hold a controller still while you look at it from elsewhere, or walk
-away from it. The Input tab shows "(put down; R)" by its hand; **R** gives
+away from it. The Input tab shows "Put down, R returns it" by its hand; **R** gives
 the active controller back to the head.
 
 **Haptics.** What the app sends a controller (`xrApplyHapticFeedback`) shows
 as an orange bar down that hand's side of the view while it plays (wider and
 redder the stronger it is; a short pulse stays visible about 0.1 s), in the
-Input tab under each hand ("Haptic: buzzing 0.80 at 160 Hz for 100 ms", then
-the last one and how many were sent), in the Logs, and on the first XInput
+Input tab under each hand (its strength, how many were sent and the last
+one), in the Calls tab, and on the first XInput
 gamepad's motors (left motor, left hand). `XR_MIN_HAPTIC_DURATION` is a 10 ms
 pulse and `XR_INFINITE_DURATION` plays until `xrStopHapticFeedback` or the
 next pulse. The calls check what a runtime must: a vibration action, its set
@@ -188,7 +191,7 @@ spaces); changing it while a session runs sends the app
 bounds after that. When the head comes within 1.2 m of the edge the view shows
 the boundary as a blue grid wall, 2.5 m tall, fading in as you get closer.
 
-**Depth** (toolbar checkbox): shows each eye's depth buffer instead of its
+**Depth** (view switch): shows each eye's depth buffer instead of its
 picture, when the app sends one with its projection layer
 (`XR_KHR_composition_layer_depth`): greys by distance, 1 / (1 + d/2), so white
 at the eye, mid grey at 2 m, darker further away. Ordinary, reversed and
@@ -218,7 +221,7 @@ for an app (no checking), `detect` starts upright and checks.
 `XRMIMIC_DEPTH_CHECK_DUMP=<file>` saves the first check's grids (per eye:
 64 x 64 luminance, then 64 x 64 log distance, f32), for study.
 
-**Centre** (toolbar checkbox): one undistorted picture from a camera halfway
+**Centre** (view switch): one undistorted picture from a camera halfway
 between the eyes instead of the two eye images, for screenshots, recordings
 and screen sharing. Nothing is rendered again: the eyes (with their layers, or
 the Depth view) are composed off-screen and the centre camera reads them, each
@@ -229,7 +232,7 @@ when both eyes send depth (native apps, not Chrome) each centre ray is marched
 through the eyes' depth buffers to the surface it hits, and near things land
 where a centre camera would see them.
 
-**Reproject** (toolbar checkbox): each eye is drawn again from where it is
+**Reproject** (in the bar; not in the Centre view): each eye is drawn again from where it is
 now rather than where the app drew it, the way a headset's compositor hides a
 late frame (positional timewarp). The same pass as the centre view reads the
 frame: with both eyes' depth each ray is marched through it, so near and far
@@ -247,7 +250,7 @@ nearer), so a panel behind a wall the app drew is hidden by it. Without depth
 from that eye the layer is drawn over as usual. `depthMask` is accepted; layers
 write no depth of their own.
 
-**Mask** (toolbar checkbox, on by default): dims, in the normal view, what
+**Lens mask** (in the bar, on by default): dims, in the Stereo view, what
 each eye's lenses would hide, the part of the picture outside the
 visibility mask the runtime gives apps (`XR_KHR_visibility_mask`), so you
 see what the app need not draw (and what a headset would not show). The
@@ -314,20 +317,44 @@ outlines), 2.5% without (the near objects and the table's edges shift).
 
 ### The window
 
-The headset view is always on the left, with the runtime list, the **Take
-off** / **Put on** button (see User presence) and the **Mask**, **Reproject**,
-**Depth** and **Centre** checkboxes above it. On the right a panel holds three
-tabs, **Logs**, **Device** and **Input** (Input first); untick **Panel** to give
-the view the whole window. A click in the panel hands the keys back to the
-view, so WASD keeps working.
+A bar floats over the view:
+
+- **The session**, on the left: its state (the dot), the app and its frames per
+  second. Click it for the details, the system's OpenXR runtimes (see
+  [Switching the system runtime](#switching-the-system-runtime)) and **Open log
+  file**.
+- **The view**, in the middle: **Stereo**, **Centre** or **Depth**, the
+  **Reproject** and **Lens mask** toggles, and the blend mode the app submits.
+  What does not apply to the view you picked is greyed out; point at it to read
+  why.
+- **Actions**, on the right: **Record**, the headset on or off (see User
+  presence), the inspector and the shortcuts.
+
+The inspector on the right has four tabs, **Input**, **Device**, **Calls** and
+**Library**; its button in the bar hides it and gives the view the whole width.
+Clicking in it leaves the keys with the view, so WASD keeps working, except
+while you type in a field (Enter or Esc ends that). The pill under the view
+shows which hand the keys drive and the main keys.
+
+A recording saved, a device applied or something that failed shows as a notice
+in the corner, with what you can do about it. The window asks before closing
+ends the app's session, and remembers its size, tab and toggles in
+`%LOCALAPPDATA%\XRMimic\window.json` (not in tests, nor with
+`XRMIMIC_CONTROL`, `XRMIMIC_SCRIPT` or a stepped clock).
+
+It follows the Windows settings for transparency effects and animations, and
+draws at the monitor's scale. `XRMIMIC_UI=classic` brings back the plain
+Windows controls, which are also what the window falls back to if it cannot
+draw its own, and what the tests that photograph it (`XRMIMIC_TEST_SNAPSHOT`)
+use unless `XRMIMIC_TEST_CHROME=1`.
 
 ### Passthrough
 
 `xrEnumerateEnvironmentBlendModes` offers OPAQUE (first), ALPHA_BLEND and
 ADDITIVE, and each frame's `environmentBlendMode` goes to the window with the
 frame. Behind an ALPHA_BLEND or ADDITIVE frame the normal view draws the real
-world, and the toolbar says what it is (`Passthrough: <camera name>` or
-`Passthrough: simulated room`, with the mode). ALPHA_BLEND puts the projection
+world, and the bar says **Passthrough** (point at it for the camera's name or
+"simulated room", and the mode). ALPHA_BLEND puts the projection
 layer over it by the layer's alpha, ADDITIVE adds the layer to it. The
 layer's alpha is read as its flags say (`BLEND_TEXTURE_SOURCE_ALPHA`,
 `UNPREMULTIPLIED_ALPHA`), and `XR_EXT_composition_layer_inverted_alpha` is
@@ -354,45 +381,45 @@ table and a door, slightly desaturated like a camera feed. The Depth, Centre
 and Reproject views ignore the backdrop. With the headset in
 `xrmimic-server`, the server's environment chooses the camera.
 
-### Logs tab
+### Calls tab
 
-The **Logs** tab lists every OpenXR call the runtime has
-received, newest last: sequence number, time, thread, the call, its result
-and duration, its arguments as the app passed them (structs read from the
-app's pointers, paths and action names spelled out) and, after a successful
-call, what the runtime wrote back. It keeps the last 50,000 calls (Chrome makes
-about 5,000 a second while a session runs).
+The **Calls** tab lists every OpenXR call the runtime has received, newest
+last: the time, the call and its result and duration, errors in red. Click one
+for the rest: its number and thread, its arguments as the app passed them
+(structs read from the app's pointers, paths and action names spelled out) and,
+after a successful call, what the runtime wrote back. It keeps the last 50,000
+calls (Chrome makes about 5,000 a second while a session runs).
 
-- **Filter** shows only rows containing the text (call name, arguments, outputs or result).
-- **Live** follows new calls; untick it to freeze the list while you read it.
-- **Hide per-frame calls** leaves out what an app calls on every frame (the
+- **Filter** shows only calls containing the text (name, arguments, outputs or result).
+- **Live** follows new calls; picking a call or scrolling up pauses it.
+- **Hide per-frame** leaves out what an app calls on every frame (the
   frame loop, view and space locations, action sync and state, swapchain image
-  calls, and event polls that found nothing), so setup, teardown and session
-  events stand out. Polls that delivered an event stay.
-- **Clear** empties the record. Double-click a row for its full text (Ctrl+C copies it).
+  calls, event polls that found nothing, and anything else it has called on three
+  frames in a row), so setup, teardown and session events stand out. Polls that delivered an event stay.
+- **Errors only** leaves the calls that failed.
+- **Clear** empties the record. **Copy**, under a call, copies its full text.
 
 `XRMIMIC_TRACE_FILE=<path>` also writes every call to a file (the only way on
 Linux, which has no window); `XRMIMIC_TRACE=0` turns the record off.
 
 ### Input tab
 
-Every input of the controllers' interaction profile, one row per input with
-the left and the right hand's controls side by side (`x/click | a/click` when
-the hands name it differently): the profile the app's session attached with
-(before an app attaches, the Device tab's controllers). Buttons and touches
-are checkboxes ("held"), trigger and squeeze sliders (0..1), sticks and
-trackpads a round pad: drag the dot, it stays where you let go; right-click or
-double-click centres it. "Release" lets go of a hand. The paths are the OpenXR
-specification's for that profile (Touch: X/Y and menu on the left, A/B on the
+Every input of the controllers' interaction profile, on a card for each hand
+(the one the keys drive is lit; click the other to switch): the profile the
+app's session attached with (before an app attaches, the Device tab's
+controllers). Buttons and touches stay down until clicked again, trigger and
+grip are sliders (0..1), sticks and trackpads a round pad: drag the dot, it
+stays where you let go; a double click centres it. **Let go of everything**
+releases a hand. Point at an input for its path, the OpenXR specification's for
+that profile (Touch: X/Y and menu on the left, A/B on the
 right, thumbrest; Index: trackpad beside the stick, squeeze force, system;
 Vive: trackpad, no stick; WMR; HP; simple controller: select and menu). Each
-row shows the app's actions bound to that input (under its name) and what the
-app reads now (beside each control).
+input shows the app's actions bound to it and what the app reads now.
 What the tab holds stays until changed and combines with the keyboard and
 gamepad (the larger value or any press wins); a press counts as a touch.
 Under each hand's haptics the tab shows its palm pose (`XR_EXT_palm_pose`:
 "Palm 0.21, 1.25, -0.35 m / faces right, fingers ahead", in STAGE), and below
-the rows where the eyes look and the dpads the app reads with which of their
+the cards where the eyes look and the dpads the app reads with which of their
 directions are on ("D-pad: right thumbstick up").
 
 `cargo run --release -p xrmimic-runtime --example scene` has controllers to try it
@@ -474,8 +501,8 @@ hand, +X on the right). `GET /v1/state` gives each controller's `palm` beside
 `XR_EXT_user_presence`: `XrSystemUserPresencePropertiesEXT` says presence is
 supported, and the app gets `XrEventDataUserPresenceChangedEXT` at every
 `xrBeginSession` (the presence then, as the specification asks) and whenever
-the user takes the headset off or puts it back on: the toolbar's **Take off**
-/ **Put on** button, the **P** key, or `POST /v1/presence {"present": false}`.
+the user takes the headset off or puts it back on: the headset button in the
+bar, the **P** key, or `POST /v1/presence {"present": false}`.
 Taken off, a running session goes from FOCUSED to VISIBLE (it still renders,
 its actions read inactive and `xrSyncActions` says `XR_SESSION_NOT_FOCUSED`),
 as a headset whose proximity sensor sees no face does; put back on, it is
@@ -523,25 +550,27 @@ Quest 3, Quest Pro, Valve Index, Vive Pro 2, Varjo XR-4, Reverb G2; figures
 approximate; the Varjo's from its published 3840 x 3744 per eye, 120 x 105
 degrees, 90 Hz, with Index controllers and no vendor ID) or
 edit the system name, vendor ID, per-eye size, field of view, IPD, eye height,
-refresh rate, play area and the controllers' interaction profile, then **Apply**. The
-settings are saved (`%LOCALAPPDATA%\xrmimic\runtime\device.ini` from the
-launcher; `XRMIMIC_DEVICE_FILE` elsewhere) and also work on Linux as that file or
+refresh rate, play area and the controllers' interaction profile, then **Apply**
+(or **Revert**). A value that cannot be used is marked in red, and each group
+says when it takes effect. The settings are saved in `%LOCALAPPDATA%\XRMimic\device.ini` (from the launcher, in
+the `runtime` folder there; `XRMIMIC_DEVICE_FILE` names another file) and also work
+on Linux as that file or
 `XRMIMIC_DEVICE=<preset>`. Size, refresh rate, name and controllers apply at the
 next Enter VR; IPD, field of view and the play area at once.
 
-**Advertised extensions.** The right-hand column ticks which optional OpenXR
+**Extensions.** The list at the end of the tab (type to search it) sets which optional OpenXR
 extensions the runtime offers (the graphics binding and sandbox ones are always
 on): `XR_EXT_local_floor`, `XR_MSFT_unbounded_reference_space` (an
 `UNBOUNDED_MSFT` space with its origin where the head started, like LOCAL,
 and no bounds), the Quest 3 / Quest Pro / Reverb G2 controller
 extensions, the cylinder, equirect and cube layer extensions (drawn), the
-depth layer extension (shown by the Depth checkbox, used by Centre and
+depth layer extension (shown by the Depth view, used by Centre and
 Reproject), depth-tested layers, hand tracking and the hand profiles, the
 headset's audio devices, eye gaze (`XR_EXT_eye_gaze_interaction`, ticked
 for the Quest Pro), the input extensions `XR_EXT_palm_pose`,
 `XR_EXT_user_presence`, `XR_KHR_binding_modification`, `XR_EXT_dpad_binding`
 and `XR_EXT_active_action_set_priority`, the visibility mask
-(`XR_KHR_visibility_mask` v2, shown by Mask), the view configuration's field of
+(`XR_KHR_visibility_mask` v2, shown by Lens mask), the view configuration's field of
 view (`XR_EPIC_view_configuration_fov` v2), colour scale and bias
 (`XR_KHR_composition_layer_color_scale_bias` v5), v1 equirect layers
 (`XR_KHR_composition_layer_equirect` v3) and quad views
@@ -582,14 +611,14 @@ the per-eye size, field of view, IPD and frame rate, never the name itself.
 
 `xrmimic-select.exe` is the way to switch: it lists the runtimes, makes the one
 you pick the system's `ActiveRuntime` (Windows asks for approval), remembers the
-one it replaced for **Restore previous**, and for XRMimic lets Chrome's sandbox
+one it replaced for **Restore**, and for XRMimic lets Chrome's sandbox
 read its folder (see [Install](#install-windows-package)). It finds the same
 runtimes as the headset window, plus the `xrmimic.json` beside it.
 
-The list at the top of the headset window shows the OpenXR runtimes installed on this
+Clicking the session in the headset window's bar lists the OpenXR runtimes installed on this
 machine (from `HKLM\SOFTWARE\Khronos\OpenXR\1\AvailableRuntimes`, SteamVR, and
-this checkout's `xrmimic.json`), with the system's active one marked ●. Picking
-another one makes it the system's `ActiveRuntime` for every OpenXR app; Windows
+this checkout's `xrmimic.json`), with the system's marked Active. Picking
+another one and **Switch runtime** makes it the system's `ActiveRuntime` for every OpenXR app; Windows
 asks for administrator approval each time. To undo, pick the previous one. When
 `xrmimic-select.exe` sits beside the app's exe or in `XRMIMIC_HOME`, the window
 switches through it (`--set`), so the previous runtime is kept and Chrome's
@@ -813,7 +842,8 @@ so the same script on the same app sees the same frames every time.
 
 Numbers in scripts are 32-bit floats, like the runtime's own.
 
-**The report** is logged, shown in the window's Logs tab, returned by
+**The report** is logged, shown in the window's Library tab when the script was
+started there, returned by
 `/v1/script` and, with `XRMIMIC_SCRIPT_REPORT`, written as JSON: `passed`,
 `checks`, `failed`, `failures` (each with the frame it happened on and its
 message), `results` (every check), `error` (a script error, with its line),
@@ -826,7 +856,7 @@ running 15 s later ends with 0 (passed) or 1.
 `POST /v1/record {"on": true}`, records the user while you play: each frame
 the app ends adds what changed since the frame before (head, eyes, presence,
 hands, each controller's put-down pose and inputs). Stopping writes it as a
-script: the device preset, then `set_user(#{...})` lines between `frames(n)`
+script and offers to replay it: the device preset, then `set_user(#{...})` lines between `frames(n)`
 lines.
 
 ```rhai
@@ -840,8 +870,10 @@ frames(3);
 ```
 
 The window's recordings go to `XRMIMIC_RECORD_DIR` (default
-`Documents\XRMimic`, `recording-1.rhai` and on). A recording is just a
-script: replay it with `XRMIMIC_SCRIPT` or `/v1/script`, add checks and
+`Documents\XRMimic`, `recording-1.rhai` and on). The inspector's **Library** tab
+lists them, with any other script in that folder: replay one on the running
+app, stop it, rename it or move it to the Recycle Bin. A recording is just a
+script: replay it there, or with `XRMIMIC_SCRIPT` or `/v1/script`, add checks and
 captures to it, or cut it up. Replays run on the stepped clock from the
 session's first frame, so an app that animates by its predicted display
 times draws the same frames on every replay (the demo's spinning cube does).
@@ -861,8 +893,8 @@ target\release\xrmimic-server.exe          # keep it running
 $env:XRMIMIC_SERVER = "local"
 ```
 
-- The headset window stays up between app runs, and one server serves
-  several apps one after another. The Device tab, the keyboard and gamepad,
+- One server serves several apps one after another; the headset window opens
+  with each app's session. The Device tab, the keyboard and gamepad,
   the control API and the frame-stepped clock work as they do in-process.
 - The app's runtime still makes its swapchains and copies each frame into
   shared textures. The server takes those handles out of the app's process,
@@ -1146,13 +1178,17 @@ action refused), STAGE's bounds, and that a controller put down by itself
   `vk.rs`, `vkd3d.rs`, which takes a Vulkan app's frames on to D3D11 on
   Windows, `d3d12.rs`, which does the same for D3D12 apps, and `opengl.rs`
   for OpenGL apps), and the simulated headset behind `headset.rs` (the
-  simulated user's thread, the window and its tabs). The OpenXR side reaches the
-  headset only through `headset.rs`. `control.rs` is the control API (its
+  simulated user's thread and the window, whose interface is in `glass/`). The
+  OpenXR side reaches the headset only through `headset.rs`. `control.rs` is the control API (its
   operations are plain functions over JSON), `script.rs` the test scripts
   that call them, `record.rs` the recordings.
 - `crates/xrmimic-server`: the headset in a process of its own. The pipe
   and its messages are in `pipe.rs`, the app's side in `remote.rs`, and the
   server's side in `server.rs`.
+- `crates/xrmimic-ui`: the kit the headset window's interface and the selector
+  are drawn with: theme, controls and text editing, which build anywhere, and
+  the Windows renderer (`win.rs`: shapes and glass in a D3D11 shader, text and
+  icons with Direct2D and DirectWrite).
 - `crates/xrmimic-launch`: the out-of-sandbox helper.
 - `crates/xrmimic-select`: the runtime selector (window and command line);
   the runtime list and registry code it shares with the headset window are in

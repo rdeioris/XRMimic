@@ -51,6 +51,8 @@ type R<T> = Result<T, Box<EvalAltResult>>;
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 /// A script runs (one at a time).
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The running script is asked to stop (crate::script::cancel).
+static CANCEL: AtomicBool = AtomicBool::new(false);
 static LAST_REPORT: Mutex<Option<Value>> = Mutex::new(None);
 static ENV_SCRIPT: Once = Once::new();
 
@@ -146,6 +148,27 @@ pub fn run_request(body: &Value) -> Result<Value, ApiError> {
         return Ok(json!({ "ok": true, "running": true }));
     }
     rx.recv().map_err(|_| ApiError::new(500, "the script's thread ended without a report"))
+}
+
+/// Stop the running script (it ends at its next step or wait, as failed).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn cancel() {
+    CANCEL.store(true, Ordering::SeqCst);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
+const STOPPED: &str = "stopped";
+
+/// Asked to stop: an error that ends the script.
+fn going() -> R<()> {
+    if CANCEL.load(Ordering::SeqCst) {
+        return Err(err(STOPPED));
+    }
+    Ok(())
 }
 
 /// `GET /v1/script`: whether one runs, and the last report.
@@ -268,6 +291,7 @@ fn release_clock() {
 /// Run a script to its end; the report.
 fn run(name: &str, source: Result<String, String>, base: Option<PathBuf>) -> Value {
     let started = Instant::now();
+    CANCEL.store(false, Ordering::SeqCst);
     hold_clock();
     settle();
     let start_frame = frame_now();
@@ -287,8 +311,10 @@ fn run(name: &str, source: Result<String, String>, base: Option<PathBuf>) -> Val
     }));
     let result = source.and_then(|src| {
         let engine = engine(&ctx);
-        engine.run(&src).map_err(|e| e.to_string())
+        engine.run(&src).map_err(|e| if CANCEL.load(Ordering::SeqCst) { STOPPED.to_string() } else { e.to_string() })
     });
+    // Before the clock runs on: the app's next frames are not the script's.
+    let frames = frame_now().saturating_sub(start_frame);
     if ctx.borrow().held {
         release_clock();
     }
@@ -309,7 +335,7 @@ fn run(name: &str, source: Result<String, String>, base: Option<PathBuf>) -> Val
         "results": results,
         "error": error,
         "log": c.log,
-        "frames": frame_now().saturating_sub(start_frame),
+        "frames": frames,
         "duration_ms": started.elapsed().as_millis() as u64,
     })
 }
@@ -403,6 +429,7 @@ fn step_held(k: u64) -> R<()> {
     gate.step(k);
     let mut last = (start, gate.passed(), Instant::now());
     loop {
+        going()?;
         let passed = gate.passed();
         let Some(now) = ended(&session) else { return Err(err("frames: the session ended")) };
         if passed >= target_pass && now >= passed {
@@ -430,6 +457,7 @@ fn wait_frames(k: u64) -> R<()> {
     let start = frame_now();
     let mut last = (start, Instant::now());
     loop {
+        going()?;
         let now = frame_now();
         if now >= start + k {
             return Ok(());
@@ -520,6 +548,7 @@ fn eye_index(e: &str) -> R<usize> {
 /// The engine with XRMimic's functions over `ctx`.
 fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
     let mut e = Engine::new();
+    e.on_progress(|_| CANCEL.load(Ordering::SeqCst).then(|| STOPPED.into()));
     {
         let c = ctx.clone();
         e.on_print(move |s| {
@@ -615,6 +644,7 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
             let want = want.to_ascii_uppercase();
             let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
             loop {
+                going()?;
                 let state = control::current().and_then(|s| s.info()).map(|i| i.state).unwrap_or_default();
                 poll_hooks(&nc, &c, None)?;
                 if state == want {
@@ -662,6 +692,7 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
         e.register_fn("sleep", move |nc: NativeCallContext, ms: INT| -> R<()> {
             let deadline = Instant::now() + Duration::from_millis(ms.max(0) as u64);
             while Instant::now() < deadline {
+                going()?;
                 poll_hooks(&nc, &c, None)?;
                 std::thread::sleep(Duration::from_millis(1));
             }

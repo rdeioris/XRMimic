@@ -125,6 +125,8 @@ pub struct Shared {
     /// The session is gone: the headset thread exits.
     pub stop: AtomicBool,
     pub app_name: Mutex<String>,
+    /// The session's state ("FOCUSED"), for the headset window.
+    pub session_state: Mutex<String>,
     /// Input from the headset window for the simulated user's thread.
     pub input: Mutex<crate::simthread::UserInput>,
     /// The interaction profile the app's actions were attached with ("" until then).

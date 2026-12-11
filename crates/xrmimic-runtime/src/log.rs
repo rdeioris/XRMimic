@@ -19,10 +19,13 @@ struct Logger {
     start: Instant,
 }
 
+/// The log file: `XRMIMIC_LOG`, or `%TEMP%\xrmimic.log`.
+pub fn path() -> std::path::PathBuf {
+    std::env::var_os("XRMIMIC_LOG").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("xrmimic.log"))
+}
+
 static LOGGER: LazyLock<Mutex<Logger>> = LazyLock::new(|| {
-    let path = std::env::var_os("XRMIMIC_LOG").map(std::path::PathBuf::from).unwrap_or_else(|| {
-        std::env::temp_dir().join("xrmimic.log")
-    });
+    let path = path();
     if !writer_running(&path) {
         let mut prev = path.clone().into_os_string();
         prev.push(".prev");

@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use xrmimic_core::sim::{SimState, LEFT, RIGHT};
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -34,6 +35,7 @@ struct Recording {
     pending: u64,
     frames: u64,
     first_frame: Option<u64>,
+    started: Instant,
 }
 
 /// A recording is running.
@@ -41,12 +43,28 @@ pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
+/// The recording in progress: frames so far, and for how long.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn status() -> Option<(u64, Duration)> {
+    RECORDING.lock().unwrap().as_ref().map(|r| (r.frames, r.started.elapsed()))
+}
+
+/// The file of the recording in progress.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn file() -> Option<PathBuf> {
+    RECORDING.lock().unwrap().as_ref().map(|r| r.path.clone())
+}
+
 /// Where recordings go without a path: XRMIMIC_RECORD_DIR, else Documents\XRMimic.
-fn default_path() -> PathBuf {
-    let dir = std::env::var_os("XRMIMIC_RECORD_DIR").map(PathBuf::from).unwrap_or_else(|| {
+pub fn folder() -> PathBuf {
+    std::env::var_os("XRMIMIC_RECORD_DIR").map(PathBuf::from).unwrap_or_else(|| {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
         home.join("Documents").join("XRMimic")
-    });
+    })
+}
+
+fn default_path() -> PathBuf {
+    let dir = folder();
     let _ = std::fs::create_dir_all(&dir);
     (1..)
         .map(|n| dir.join(format!("recording-{n}.rhai")))
@@ -74,6 +92,7 @@ pub fn start(path: Option<PathBuf>) -> Result<PathBuf, String> {
         pending: 0,
         frames: 0,
         first_frame: None,
+        started: Instant::now(),
     });
     ON.store(true, Ordering::Relaxed);
     xlog!("recording the user to {}", path.display());
@@ -106,9 +125,23 @@ pub fn stop() -> Result<(PathBuf, u64, String), String> {
 /// The window's Record button and F9: start in the default folder, or stop.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn toggle() {
-    let result = if on() { stop().map(|_| ()) } else { start(None).map(|_| ()) };
-    if let Err(e) = result {
+    use crate::notify::{post, Act, Note};
+    let stopping = on();
+    if stopping {
+        match stop() {
+            Ok((path, frames, _)) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                post(Note::new("Recording saved", format!("{name}, {frames} frames")).act(Act::Replay(path.clone())).act(Act::Show(path)));
+                return;
+            }
+            Err(e) => {
+                xlog!("record: {e}");
+                post(Note::error("The recording was not saved", e));
+            }
+        }
+    } else if let Err(e) = start(None) {
         xlog!("record: {e}");
+        post(Note::error("Recording could not start", e));
     }
 }
 
