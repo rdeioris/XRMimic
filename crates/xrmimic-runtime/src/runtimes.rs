@@ -716,6 +716,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Windows paths
     fn reads_the_library_path() {
         let j = r#"{ "runtime": { "name": "SteamVR", "library_path": "C:\\Steam\\bin\\vrclient_x64.dll" } }"#;
         assert_eq!(manifest_library(j).as_deref(), Some(r"C:\Steam\bin\vrclient_x64.dll"));
@@ -803,6 +804,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)] // Windows paths
     fn list_names_unreadable_manifests_by_file() {
         let c = vec![r"D:\gone\oculus_openxr_64.json".to_string()];
         let l = build_list(&c, None, |_| None);
