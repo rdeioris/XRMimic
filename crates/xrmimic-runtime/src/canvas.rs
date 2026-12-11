@@ -368,7 +368,22 @@ pub struct Canvas {
     wait: Option<u64>,
     /// Generations of the hub's textures that did not open (not tried again).
     tried: std::collections::HashSet<u64>,
+    /// XRMIMIC_WINDOW_TIMING=1: the GPU time of the frame's parts, logged.
+    timing: Option<Timing>,
 }
+
+/// The GPU time of the window's frames: marks 0 (start) to MARKS - 1 (end),
+/// averaged and logged every few seconds.
+struct Timing {
+    queries: compushady::TimestampQueries,
+    buffer: Buffer,
+    period_ns: f64,
+    sums: [f64; MARKS - 1],
+    frames: u32,
+}
+
+/// The marks: start, interface under, picture, interface over (the end).
+pub const MARKS: usize = 4;
 
 /// The compushady D3D12 device on the adapter of `luid`.
 pub fn device_on(luid: LUID) -> Result<Device> {
@@ -466,6 +481,19 @@ impl Canvas {
             watch: None,
             wait: None,
             tried: Default::default(),
+            timing: std::env::var_os("XRMIMIC_WINDOW_TIMING").filter(|v| v != "0").and_then(|_| {
+                let made = (|| -> Result<Timing> {
+                    let device = &device;
+                    Ok(Timing {
+                        queries: device.create_timestamps(MARKS as u32)?,
+                        buffer: device.create_buffer(BufferDesc { size: 8 * MARKS as u64, heap_type: HeapType::Readback, ..Default::default() })?,
+                        period_ns: device.timestamp_period_ns(),
+                        sums: [0.0; MARKS - 1],
+                        frames: 0,
+                    })
+                })();
+                made.map_err(|e| xlog!("window timing: {e}")).ok()
+            }),
         })
     }
 
@@ -568,7 +596,17 @@ impl Canvas {
     /// already (by the interface, or `clear`).
     pub fn begin(&mut self) -> Result<CommandList> {
         self.gpu.begin()?;
-        self.gpu.device.create_command_list()
+        let mut list = self.gpu.device.create_command_list()?;
+        self.mark(&mut list, 0)?;
+        Ok(list)
+    }
+
+    /// XRMIMIC_WINDOW_TIMING: the frame has got to mark `i`.
+    pub fn mark(&self, list: &mut CommandList, i: u32) -> Result<()> {
+        match &self.timing {
+            Some(t) => list.write_timestamp(&t.queries, i),
+            None => Ok(()),
+        }
     }
 
     /// The window's own ground, when there is no interface.
@@ -988,8 +1026,11 @@ impl Canvas {
 
     /// Submit the frame (its queue waiting for the app's frame on the GPU)
     /// and wait for it; then whether the depth should be turned over.
-    pub fn submit(&mut self, list: CommandList) -> Result<bool> {
+    pub fn submit(&mut self, mut list: CommandList) -> Result<bool> {
         self.gpu.finish()?;
+        if let Some(t) = &self.timing {
+            list.resolve_timestamps(&t.queries, 0..MARKS as u32, &t.buffer, 0)?;
+        }
         if let (Some(value), Some(eyes)) = (self.wait.take(), &self.eyes) {
             let lock = |on: bool| {
                 let f = if on { self.queue_lock.lock } else { self.queue_lock.unlock };
@@ -1005,6 +1046,27 @@ impl Canvas {
             }
         }
         self.gpu.device.submit(list)?.wait()?;
+        if let Some(t) = &mut self.timing {
+            let b = t.buffer.readback(8 * MARKS as u64, 0)?;
+            let ticks: Vec<u64> = b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+            if ticks.iter().all(|&v| v != 0) {
+                for i in 0..MARKS - 1 {
+                    t.sums[i] += ticks[i + 1].saturating_sub(ticks[i]) as f64 * t.period_ns / 1e6;
+                }
+                t.frames += 1;
+            }
+            if t.frames == 120 {
+                let n = t.frames as f64;
+                xlog!(
+                    "window GPU ms a frame: interface under {:.3}, picture {:.3}, interface over {:.3}",
+                    t.sums[0] / n,
+                    t.sums[1] / n,
+                    t.sums[2] / n
+                );
+                t.sums = [0.0; MARKS - 1];
+                t.frames = 0;
+            }
+        }
         let mut turn = false;
         if let Some(w) = &mut self.watch {
             if std::mem::take(&mut w.pending) {

@@ -2760,6 +2760,7 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     Some(g) => g.under_gpu(&mut list, &target)?,
                     None => canvas.clear(&mut list, [0.06, 0.07, 0.09, 1.0])?,
                 }
+                canvas.mark(&mut list, 1)?;
                 let (head, now) = {
                     let s = sim.lock().unwrap();
                     (s.head_pose().position, [s.eye_pose(0), s.eye_pose(1)])
@@ -2783,9 +2784,11 @@ fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::c
                     depth_check: shared.depth_flip_auto.load(Ordering::Relaxed),
                 };
                 canvas.compose(&mut list, scene)?;
+                canvas.mark(&mut list, 2)?;
                 if let Some(g) = &mut glass {
                     g.over_gpu(&mut list)?;
                 }
+                canvas.mark(&mut list, 3)?;
                 let turn = canvas.submit(list)?;
                 canvas.present()?;
                 Ok(turn)
