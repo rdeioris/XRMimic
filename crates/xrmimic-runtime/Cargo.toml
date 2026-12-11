@@ -27,7 +27,6 @@ libc = "0.2"
 # The headset window's interface.
 [target.'cfg(windows)'.dependencies]
 xrmimic-ui = { path = "../xrmimic-ui" }
-compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["d3d12"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ash = "0.38"
@@ -70,3 +69,7 @@ features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# The probe of the window's hub import (examples/hub_import.rs).
+[target.'cfg(windows)'.dev-dependencies]
+compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["d3d12"] }
