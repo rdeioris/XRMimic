@@ -8,10 +8,21 @@ float4 ps_down(FO i) : SV_Target {
     return src.SampleLevel(lin, i.uv, 0);
 }
 
+// An eighth of the size in one pass: each texel the mean of the 8 x 8 above
+// it, as 16 bilinear taps between texel quads (push.target: the source's size).
+float4 ps_seen(FO i) : SV_Target {
+    float2 t = 1 / push.target;
+    float4 sum = 0;
+    [unroll] for (int y = -3; y <= 3; y += 2)
+        [unroll] for (int x = -3; x <= 3; x += 2)
+            sum += src.SampleLevel(lin, i.uv + float2(x, y) * t, 0);
+    return sum / 16;
+}
+
 // The scene's light: what the app shows, very small, eased in over time.
 float4 ps_scene(FO i) : SV_Target {
     float3 sum = 0;
-    float lod = max(0, log2(push.region.z * push.target.x / 48));
+    float lod = max(0, log2(push.region.z * push.target.x / 48) - SEEN);
     [loop] for (int k = 0; k < 8; k++) {
         float2 j = float2(cos(k * 2.4), sin(k * 2.4)) * sqrt((k + 0.5) / 8) * 0.03;
         float2 uv = clamp(i.uv + j, 0.01, 0.99);

@@ -49,7 +49,7 @@ float box(float2 p, float2 hb, float r, bool sm) {
 // The picture behind, blurred: taps spread like a Gaussian, in a mip level
 // coarse enough that they meet.
 float3 blurred(float2 px, float sigma) {
-    float lod = max(0, log2(sigma * 0.75));
+    float lod = max(0, log2(sigma * 0.75) - SEEN);
     float3 sum = 0;
     const int N = 24;
     [loop] for (int k = 0; k < N; k++) {

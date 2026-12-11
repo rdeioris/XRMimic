@@ -169,8 +169,12 @@ struct Target {
     canvas: Texture,
     size: (u32, u32),
     scale: f32,
-    /// What the window shows so far, with mips, for the glass to blur.
+    /// What the window shows so far, an eighth of its size and with mips,
+    /// for the glass to blur.
     copy: Texture,
+    /// What draws the copy's first level (`first`) from the canvas.
+    seen: Rasterizer,
+    first: Texture,
     shapes: Rasterizer,
     scene: Rasterizer,
     /// Views of the copy's levels from the second, and what draws each from the one above.
@@ -217,6 +221,7 @@ struct Shaders {
     ink: (Shader, Shader),
     full: Shader,
     down: Shader,
+    seen: Shader,
     scene: Shader,
     spread: Shader,
     ground: Shader,
@@ -233,6 +238,7 @@ impl Renderer {
             ink: (shader(device, blob!(INK_VS_DXIL, INK_VS_SPV)), shader(device, blob!(INK_PS_DXIL, INK_PS_SPV))),
             full: shader(device, blob!(FULL_VS_FULL_DXIL, FULL_VS_FULL_SPV)),
             down: shader(device, blob!(FULL_PS_DOWN_DXIL, FULL_PS_DOWN_SPV)),
+            seen: shader(device, blob!(FULL_PS_SEEN_DXIL, FULL_PS_SEEN_SPV)),
             scene: shader(device, blob!(FULL_PS_SCENE_DXIL, FULL_PS_SCENE_SPV)),
             spread: shader(device, blob!(FULL_PS_SPREAD_DXIL, FULL_PS_SPREAD_SPV)),
             ground: shader(device, blob!(FULL_PS_GROUND_DXIL, FULL_PS_GROUND_SPV)),
@@ -335,7 +341,7 @@ impl Renderer {
         self.ground = None;
     }
 
-    /// Draw on `canvas` (a 2D texture of [`FORMAT`]) from now on; `scale`:
+    /// Draw on `canvas` (a 2D texture of [`FORMAT`], read by the glass too) from now on; `scale`:
     /// pixels in a logical one. Call once a frame, before anything else, once
     /// the last frame's submission is done.
     pub fn begin(&mut self, canvas: &Texture, scale: f32) -> Result<()> {
@@ -353,7 +359,13 @@ impl Renderer {
             }
         }
         self.release();
-        let copy = self.device.create_texture(TextureDesc::d2(size.0, size.1, FORMAT).with_mips(0))?;
+        // An eighth of the size: the glass's blur reads mip SEEN (3) and below.
+        let copy = self.device.create_texture(TextureDesc::d2(size.0.div_ceil(8), size.1.div_ceil(8), FORMAT).with_mips(0))?;
+        let seen = self.device.create_rasterizer(
+            &self.shaders.full,
+            &self.shaders.seen,
+            RasterizerDesc { rtv_formats: &[FORMAT], srv: &[canvas], samplers: &[&self.sampler], push_size: 48, cull: CullMode::None, ..Default::default() },
+        )?;
         let shapes = self.shapes_pipeline(&copy)?;
         let scene = self.device.create_rasterizer(
             &self.shaders.full,
@@ -386,7 +398,8 @@ impl Renderer {
             RasterizerDesc { rtv_formats: &[FORMAT], srv: &[&self.spread_tex], samplers: &[&self.sampler], push_size: 48, cull: CullMode::None, ..Default::default() },
         )?;
         self.ground = Some((canvas.clone(), ground));
-        self.target = Some(Target { canvas: canvas.clone(), size, scale, copy, shapes, scene, mips });
+        let first = copy.mip_view(0)?;
+        self.target = Some(Target { canvas: canvas.clone(), size, scale, copy, seen, first, shapes, scene, mips });
         Ok(())
     }
 
@@ -445,8 +458,10 @@ impl Renderer {
     /// What the target shows so far becomes what glass shows through.
     fn see(&mut self, list: &mut CommandList) -> Result<()> {
         let Some(t) = &self.target else { return Ok(()) };
-        list.copy(&t.canvas, &t.copy, &CopyRegion::default())?;
         let push = self.push();
+        list.begin_render(&RenderPassDesc { color: &Self::pass(&t.first, Load::DontCare), depth: None })?;
+        list.draw(&t.seen, 3, 1, 0, 0, push.bytes())?;
+        list.end_render()?;
         for (view, r) in &t.mips {
             list.begin_render(&RenderPassDesc { color: &Self::pass(view, Load::DontCare), depth: None })?;
             list.draw(r, 3, 1, 0, 0, push.bytes())?;

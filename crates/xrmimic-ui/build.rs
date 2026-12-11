@@ -8,7 +8,7 @@ use std::path::PathBuf;
 const SHADERS: &[(&str, &[(&str, &str)])] = &[
     ("shapes", &[("vs", "vs_6_0"), ("ps", "ps_6_0")]),
     ("ink", &[("vs", "vs_6_0"), ("ps", "ps_6_0")]),
-    ("full", &[("vs_full", "vs_6_0"), ("ps_down", "ps_6_0"), ("ps_scene", "ps_6_0"), ("ps_spread", "ps_6_0"), ("ps_ground", "ps_6_0")]),
+    ("full", &[("vs_full", "vs_6_0"), ("ps_down", "ps_6_0"), ("ps_seen", "ps_6_0"), ("ps_scene", "ps_6_0"), ("ps_spread", "ps_6_0"), ("ps_ground", "ps_6_0")]),
 ];
 
 fn main() {

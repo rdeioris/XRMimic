@@ -11,6 +11,10 @@ struct Push {
 };
 [[vk::push_constant]] ConstantBuffer<Push> push : register(b0);
 
+// What glass sees through starts at an eighth of the target's size (its
+// level 0 is the target's level SEEN): what reads it subtracts SEEN.
+static const float SEEN = 3;
+
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 float noise(float2 px) { return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715)))); }
