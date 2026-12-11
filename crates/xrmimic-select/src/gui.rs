@@ -3,6 +3,7 @@
 //! (crate xrmimic-ui), as the headset window is.
 
 use crate::select::{self, code, Item};
+#[cfg(windows)]
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -25,7 +26,9 @@ use xrmimic_runtime::runtimes::{self, Root};
 use xrmimic_runtime::shortcuts;
 use xrmimic_ui::draw::rgba;
 use xrmimic_ui::theme::*;
-use xrmimic_ui::ui::{Cursor, Look, Mods};
+#[cfg(windows)]
+use xrmimic_ui::ui::Cursor;
+use xrmimic_ui::ui::{Look, Mods};
 #[cfg(windows)]
 use xrmimic_ui::win::{self, Events};
 use xrmimic_ui::{Align, Color, Font, Icon, Id, Key, Rect, Shape, State, Ui};

@@ -1,7 +1,9 @@
 //! What the selector does, without its window: list the runtimes, make one
 //! the system's active runtime (elevating for HKLM), remember the previous.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 use xrmimic_runtime::runtimes::{self, Root, RuntimeEntry, WriteError};
 
 /// Exit codes of `--set`.

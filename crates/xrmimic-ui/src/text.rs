@@ -91,10 +91,10 @@ impl Faces {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
         let mut list = Vec::new();
-        let mut pair = |families: &[&str], generic: fontdb::Family, list: &mut Vec<Face>| -> Option<[usize; 2]> {
+        let pair = |families: &[&str], generic: fontdb::Family, list: &mut Vec<Face>| -> Option<[usize; 2]> {
             let mut fam: Vec<fontdb::Family> = families.iter().map(|f| fontdb::Family::Name(f)).collect();
             fam.push(generic);
-            let mut one = |weight: u16| -> Option<Face> {
+            let one = |weight: u16| -> Option<Face> {
                 let id = db.query(&fontdb::Query { families: &fam, weight: fontdb::Weight(weight), ..Default::default() })?;
                 let (src, index) = db.face_source(id)?;
                 let data = match src {
@@ -118,7 +118,19 @@ impl Faces {
             fontdb::Family::Monospace,
             &mut list,
         );
-        Faces::from(list, sans, mono, None)
+        // Symbols the faces above often lack (arrows, check marks).
+        let fallback = ["DejaVu Sans", "Noto Sans Symbols 2", "Symbola"].iter().find_map(|f| {
+            let id = db.query(&fontdb::Query { families: &[fontdb::Family::Name(f)], ..Default::default() })?;
+            let (src, index) = db.face_source(id)?;
+            let data = match src {
+                fontdb::Source::File(p) => read(&p)?,
+                fontdb::Source::Binary(b) | fontdb::Source::SharedFile(_, b) => Arc::new(b.as_ref().as_ref().to_vec()),
+            };
+            let f = Face::load(data, index as usize, None)?;
+            list.push(f);
+            Some(list.len() - 1)
+        });
+        Faces::from(list, sans, mono, fallback)
     }
 
     fn from(list: Vec<Face>, sans: Option<[usize; 2]>, mono: Option<[usize; 2]>, fallback: Option<usize>) -> Faces {
