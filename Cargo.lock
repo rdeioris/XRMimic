@@ -2499,6 +2499,7 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bincode",
+ "compushady",
  "libc",
  "openxr-sys",
  "png",
