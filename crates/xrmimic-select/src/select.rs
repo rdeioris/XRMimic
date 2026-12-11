@@ -73,6 +73,7 @@ pub fn absolute(manifest: &str) -> String {
     abs.display().to_string()
 }
 
+#[cfg(windows)]
 /// The folders Chrome's sandbox must read for this manifest: the manifest's,
 /// and the DLL's when it is not inside it.
 fn grant_dirs(manifest: &str) -> Vec<PathBuf> {
@@ -89,6 +90,7 @@ fn grant_dirs(manifest: &str) -> Vec<PathBuf> {
     out
 }
 
+#[cfg(windows)]
 /// `icacls <dir> /grant *S-1-15-2-1:(OI)(CI)(RX)`: ALL APPLICATION PACKAGES
 /// (Chrome's sandboxed XR process) may read and run what is in `dir`.
 fn grant(dir: &Path) -> Result<(), String> {
@@ -118,7 +120,9 @@ pub fn apply(root: &Root, manifest: &str, log: &mut Vec<String>) -> Result<(), (
         Err(WriteError::Denied) => return Err((code::REGISTRY, format!("not allowed to write {}", root.describe()))),
         Err(WriteError::Other(e)) => return Err((code::REGISTRY, e)),
     }
+    #[cfg(windows)]
     let json = std::fs::read_to_string(manifest).ok();
+    #[cfg(windows)]
     if runtimes::is_xrmimic(manifest, json.as_deref()) {
         for dir in grant_dirs(manifest) {
             grant(&dir).map_err(|e| (code::GRANT, e))?;

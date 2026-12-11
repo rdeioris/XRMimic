@@ -14,7 +14,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod select;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod gui;
 
 use std::path::PathBuf;
@@ -23,7 +23,7 @@ const USAGE: &str = "usage: xrmimic-select [--list | --set <manifest> | --restor
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if args.is_empty() {
         gui::run(None);
         return;
@@ -63,7 +63,7 @@ fn cli(args: &[String]) -> i32 {
                 }
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         Some("--snapshot") => match value("--snapshot") {
             Some(out) => gui::run(Some((PathBuf::from(out), value("--row").and_then(|r| r.parse().ok())))),
             None => usage(),

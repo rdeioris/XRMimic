@@ -7,18 +7,26 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::Foundation::*;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::*;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::*;
 use xrmimic_runtime::runtimes::{self, Root};
 use xrmimic_runtime::shortcuts;
 use xrmimic_ui::draw::rgba;
 use xrmimic_ui::theme::*;
 use xrmimic_ui::ui::{Cursor, Look, Mods};
+#[cfg(windows)]
 use xrmimic_ui::win::{self, Events};
 use xrmimic_ui::{Align, Color, Font, Icon, Id, Key, Rect, Shape, State, Ui};
 
@@ -45,6 +53,7 @@ const CARD_GLASS: Glass = Glass {
 };
 
 /// A switch, or something started, has finished (in DONE).
+#[cfg(windows)]
 const WM_FINISHED: u32 = WM_APP + 1;
 
 enum Finished {
@@ -55,6 +64,7 @@ enum Finished {
 
 static DONE: Mutex<Vec<Finished>> = Mutex::new(Vec::new());
 
+#[cfg(windows)]
 /// What the window procedure leaves for the loop.
 struct Host {
     events: Events,
@@ -68,10 +78,12 @@ struct Host {
     resized: bool,
 }
 
+#[cfg(windows)]
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
 }
 
+#[cfg(windows)]
 fn host<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
     HOST.with(|h| h.borrow_mut().as_mut().map(f))
 }
@@ -79,7 +91,11 @@ fn host<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 /// Open the window; with `snapshot`, save a picture of it there (a row picked)
 /// and exit.
 pub fn run(snapshot: Option<(PathBuf, Option<usize>)>) -> i32 {
-    match unsafe { open(snapshot) } {
+    #[cfg(windows)]
+    let r = unsafe { open(snapshot) };
+    #[cfg(not(windows))]
+    let r = linux::open(snapshot);
+    match r {
         Ok(code) => code,
         Err(e) => {
             eprintln!("xrmimic-select: {e}");
@@ -88,6 +104,7 @@ pub fn run(snapshot: Option<(PathBuf, Option<usize>)>) -> i32 {
     }
 }
 
+#[cfg(windows)]
 unsafe fn open(snapshot: Option<(PathBuf, Option<usize>)>) -> std::result::Result<i32, String> {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     let hinst: HINSTANCE = GetModuleHandleW(None).map_err(|e| e.to_string())?.into();
@@ -140,7 +157,7 @@ unsafe fn open(snapshot: Option<(PathBuf, Option<usize>)>) -> std::result::Resul
     win::dark_title(hwnd);
 
     let mut screen = Screen::new(hwnd).map_err(|e| format!("no GPU: {e}"))?;
-    let mut home = Home::new(hwnd, snapshot.as_ref().and_then(|s| s.1));
+    let mut home = Home::new(hwnd.0 as isize, snapshot.as_ref().and_then(|s| s.1));
     if let Some((out, _)) = snapshot {
         home.st.still = true;
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -175,6 +192,7 @@ unsafe fn open(snapshot: Option<(PathBuf, Option<usize>)>) -> std::result::Resul
     Ok(0)
 }
 
+#[cfg(windows)]
 /// Dispatch the messages waiting: how many; None: the window is gone.
 unsafe fn drain() -> Option<usize> {
     let mut msg = MSG::default();
@@ -190,6 +208,7 @@ unsafe fn drain() -> Option<usize> {
     Some(n)
 }
 
+#[cfg(windows)]
 /// The window's GPU: compushady, D3D12 (or Vulkan where D3D12 is missing).
 struct Screen {
     hwnd: HWND,
@@ -197,6 +216,7 @@ struct Screen {
     started: Instant,
 }
 
+#[cfg(windows)]
 impl Screen {
     unsafe fn new(hwnd: HWND) -> std::result::Result<Screen, String> {
         use compushady::{BackendKind, Device};
@@ -287,9 +307,9 @@ fn ours(item: &Item) -> bool {
 }
 
 impl Home {
-    fn new(hwnd: HWND, row: Option<usize>) -> Home {
+    fn new(hwnd: isize, row: Option<usize>) -> Home {
         let mut home = Home {
-            hwnd: hwnd.0 as isize,
+            hwnd,
             st: State::default(),
             items: Vec::new(),
             mine: Vec::new(),
@@ -303,14 +323,21 @@ impl Home {
             trouble: None,
             asks: match Root::from_env() {
                 Root::Machine if select::elevated() => None,
+                Root::Machine if cfg!(not(windows)) => None,
                 Root::Machine => Some("Windows will ask for permission.".into()),
                 test => Some(format!("[{}]", test.describe())),
             },
+            #[cfg(windows)]
             demo: beside(&["xrmimic-demo.exe", r"examples\scene.exe"]),
+            #[cfg(windows)]
             script: beside(&["xrmimic-chrome.ps1", r"..\..\xrmimic-chrome.ps1"]),
+            #[cfg(not(windows))]
+            demo: beside(&["xrmimic-demo", "examples/scene"]),
+            #[cfg(not(windows))]
+            script: beside(&["xrmimic-chrome.sh", "../../xrmimic-chrome.sh"]),
         };
-        home.st.still = win::still();
-        home.st.opaque = win::opaque();
+        home.st.still = still();
+        home.st.opaque = opaque();
         home.refresh();
         // XRMimic, which is what this is for.
         let usable = |i: &&Item| i.problem.is_none();
@@ -642,9 +669,7 @@ impl Home {
         let enter = !ui.st.keyboard && !self.shortcuts && ui.input.keys.contains(&(Key::Enter, Mods::default()));
         let r = Rect::new(w - EDGE - bw, y, bw, 44.0);
         if ui.button(Id::of("close"), r, None, "Done", Look::Strong, self.busy.is_none()).clicked || enter {
-            unsafe {
-                let _ = PostMessageW(Some(HWND(self.hwnd as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+            close(self.hwnd);
         }
         if let Some(name) = &self.busy {
             let hint = format!("Answer Windows to switch to {name}.");
@@ -730,6 +755,7 @@ impl Home {
     /// The test page, in a Chrome of its own (xrmimic-chrome.ps1, without a
     /// window of its own).
     fn open_page(&mut self) {
+        #[cfg(windows)]
         use std::os::windows::process::CommandExt;
         let Some(script) = self.script.clone() else { return };
         self.trouble = None;
@@ -737,10 +763,16 @@ impl Home {
         std::thread::spawn(move || {
             let said = std::env::temp_dir().join(format!("xrmimic-select-{}-page.log", std::process::id()));
             let run = || -> std::io::Result<bool> {
+                #[cfg(windows)]
                 let mut cmd = std::process::Command::new("powershell");
-                cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script);
+                #[cfg(windows)]
+                cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                #[cfg(not(windows))]
+                let mut cmd = std::process::Command::new("sh");
+                #[cfg(not(windows))]
+                cmd.arg(&script);
                 cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-                cmd.stderr(std::fs::File::create(&said)?).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                cmd.stderr(std::fs::File::create(&said)?);
                 Ok(cmd.status()?.success())
             };
             let error = match run() {
@@ -766,9 +798,41 @@ impl Home {
 /// Leave word for the window's thread.
 fn finish(hwnd: isize, what: Finished) {
     DONE.lock().unwrap().push(what);
+    #[cfg(windows)]
     unsafe {
         let _ = PostMessageW(Some(HWND(hwnd as _)), WM_FINISHED, WPARAM(0), LPARAM(0));
     }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
+/// Close the window (the next frame, on Linux).
+fn close(hwnd: isize) {
+    #[cfg(windows)]
+    unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        linux::CLOSE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The system's "Animation effects" is off.
+fn still() -> bool {
+    #[cfg(windows)]
+    return win::still();
+    #[cfg(not(windows))]
+    false
+}
+
+/// The system's "Transparency effects" is off (tests: XRMIMIC_TEST_OPAQUE says).
+fn opaque() -> bool {
+    #[cfg(windows)]
+    return win::opaque();
+    #[cfg(not(windows))]
+    std::env::var_os("XRMIMIC_TEST_OPAQUE").is_some_and(|v| v != "0")
 }
 
 /// What a failed switch means.
@@ -808,9 +872,11 @@ fn outline(ui: &mut Ui, r: Rect, fill: Color, line: Color, w: f32) {
 
 // ------------------------------------------------------------- the window
 
+#[cfg(windows)]
 /// WM_MOUSELEAVE.
 const MOUSE_LEAVE: u32 = 0x02A3;
 
+#[cfg(windows)]
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEMOVE | MOUSE_LEAVE | WM_LBUTTONUP | WM_MOUSEWHEEL => {
@@ -879,6 +945,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
+#[cfg(windows)]
 /// The whole window, title bar included, as DWM composes it
 /// (PrintWindow, PW_RENDERFULLCONTENT): (width, height, BGRA).
 unsafe fn capture(hwnd: HWND) -> std::result::Result<(i32, i32, Vec<u8>), String> {
@@ -915,12 +982,14 @@ unsafe fn capture(hwnd: HWND) -> std::result::Result<(i32, i32, Vec<u8>), String
     Ok((w, h, bgra))
 }
 
+#[cfg(windows)]
 /// Whether the text is in the picture (DWM may hand over a frame from before
 /// the window drew).
 fn drawn(bgra: &[u8]) -> bool {
     bgra.chunks(4).filter(|p| p[..3].iter().all(|c| *c > 200)).count() > 400
 }
 
+#[cfg(windows)]
 /// The window as a PNG, once its contents are in the picture.
 unsafe fn save_snapshot(hwnd: HWND, path: &std::path::Path, mut step: impl FnMut()) -> std::result::Result<(), String> {
     let start = Instant::now();
@@ -942,4 +1011,122 @@ unsafe fn save_snapshot(hwnd: HWND, path: &std::path::Path, mut step: impl FnMut
     enc.set_depth(png::BitDepth::Eight);
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(&rgba).map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------ the window (Linux)
+
+/// The selector in a winit window (X11 or Wayland), drawn with compushady on
+/// Vulkan.
+#[cfg(not(windows))]
+mod linux {
+    use super::*;
+    use compushady::utils::window::{App, WindowDesc};
+    use compushady::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use xrmimic_ui::app::Events;
+    use xrmimic_ui::gpu::{Renderer, FORMAT};
+
+    /// "Done" was pressed.
+    pub static CLOSE: AtomicBool = AtomicBool::new(false);
+
+    pub fn open(snapshot: Option<(PathBuf, Option<usize>)>) -> std::result::Result<i32, String> {
+        let e = |e: compushady::Error| e.to_string();
+        let device = Device::best(BackendKind::Vulkan).map_err(|e| format!("no Vulkan: {e}"))?;
+        let mut app = App::new().map_err(e)?;
+        let fixed: Option<f32> = std::env::var("XRMIMIC_TEST_SCALE").ok().and_then(|v| v.parse().ok());
+        let mut scale = fixed.unwrap_or(1.0);
+        let size = |k: f32| ((SIZE.0 * k).round() as u32, (SIZE.1 * k).round() as u32);
+        let desc = WindowDesc {
+            title: "XRMimic".into(),
+            width: size(scale).0,
+            height: size(scale).1,
+            resizable: false,
+            format: FORMAT,
+            visible: snapshot.is_none(),
+            ..Default::default()
+        };
+        let id = app.create_window(&device, &desc).map_err(e)?;
+        let mut renderer = Renderer::new(&device).map_err(e)?;
+        let mut home = Home::new(0, snapshot.as_ref().and_then(|s| s.1));
+        if snapshot.is_some() {
+            home.st.still = true;
+        }
+        let mut events = Events::default();
+        let mut canvas: Option<Texture> = None;
+        let started = Instant::now();
+        let mut frames = 0;
+        let mut until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let busy = Instant::now() < until || snapshot.is_some();
+            let open = if busy { app.poll() } else { app.wait(Some(Duration::from_millis(250))) }.map_err(e)?;
+            if !open || CLOSE.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(w) = app.window(id).filter(|w| w.is_open()) else { break };
+            if fixed.is_none() {
+                scale = w.scale_factor() as f32;
+            }
+            let (pw, ph) = w.size();
+            if pw == 0 || ph == 0 {
+                continue;
+            }
+            let input = events.frame(w.input(), scale);
+            let moved = input.mouse.is_some() || input.pressed || !input.keys.is_empty() || !input.typed.is_empty();
+            let finished = !DONE.lock().unwrap().is_empty();
+            if moved || finished {
+                until = Instant::now() + Duration::from_millis(1500);
+            }
+            if !busy && !moved && !finished {
+                continue;
+            }
+            if canvas.as_ref().is_none_or(|c| c.info().texture.is_some_and(|t| (t.width, t.height) != (pw, ph))) {
+                canvas = Some(device.create_texture(TextureDesc::d2(pw, ph, FORMAT)).map_err(e)?);
+            }
+            let canvas = canvas.as_ref().unwrap();
+            if input.keys.iter().any(|(k, _)| *k == Key::Tab) {
+                home.st.keyboard = true;
+            }
+            let mut st = std::mem::take(&mut home.st);
+            let time = started.elapsed().as_secs_f64();
+            let mut ui = Ui::new(&mut st, input, &mut renderer.text, (pw as f32 / scale, ph as f32 / scale), TIPS + 1, time);
+            home.build(&mut ui);
+            let frame = ui.finish(TIPS);
+            home.st = st;
+            renderer.begin(canvas, scale).map_err(e)?;
+            let mut list = device.create_command_list().map_err(e)?;
+            renderer.backdrop(&mut list).map_err(e)?;
+            for (i, l) in frame.layers.iter().enumerate() {
+                renderer.layer(&mut list, l, i > GROUND).map_err(e)?;
+            }
+            device.submit(list).map_err(e)?.wait().map_err(e)?;
+            w.present(canvas, 0, 0).map_err(e)?;
+            frames += 1;
+            if let Some((out, _)) = &snapshot {
+                if frames == 30 {
+                    save(canvas, out)?;
+                    println!("{}", out.display());
+                    break;
+                }
+            }
+        }
+        Ok(0)
+    }
+
+    fn save(canvas: &Texture, out: &std::path::Path) -> std::result::Result<(), String> {
+        let e = |e: compushady::Error| e.to_string();
+        let t = canvas.info().texture.unwrap();
+        let rb = canvas
+            .device()
+            .create_buffer(BufferDesc { size: canvas.size(), heap_type: HeapType::Readback, ..Default::default() })
+            .map_err(e)?;
+        canvas.copy_to(&rb, &CopyRegion::default()).map_err(e)?;
+        let bgra = rb.readback2d(canvas.row_pitch(), t.width, t.height, 4).map_err(e)?;
+        let rgba: Vec<u8> = bgra.chunks(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+        let file = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), t.width, t.height);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().map_err(|e| e.to_string())?;
+        w.write_image_data(&rgba).map_err(|e| e.to_string())
+    }
 }

@@ -13,6 +13,10 @@ png = "0.17"
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false }
 
+# Linux: the window is winit's.
+[target.'cfg(target_os = "linux")'.dependencies]
+xrmimic-ui = { path = "../xrmimic-ui", features = ["app"] }
+
 [build-dependencies]
 embed-resource = "3"
 

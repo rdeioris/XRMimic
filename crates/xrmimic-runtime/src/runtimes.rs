@@ -49,6 +49,10 @@ impl Root {
 
     pub fn parse(v: Option<&str>) -> Root {
         let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else { return Root::Machine };
+        // Linux: a folder standing in for $XDG_CONFIG_HOME.
+        if cfg!(not(windows)) {
+            return Root::Test(v.to_string());
+        }
         let upper = v.to_ascii_uppercase();
         for prefix in [r"HKCU\", r"HKEY_CURRENT_USER\"] {
             if upper.starts_with(prefix) {
@@ -63,6 +67,12 @@ impl Root {
     }
 
     pub fn describe(&self) -> String {
+        #[cfg(not(windows))]
+        return match self {
+            Root::Machine => "$XDG_CONFIG_HOME/openxr/1/active_runtime.json".into(),
+            Root::Test(k) => format!("{k}/openxr/1/active_runtime.json (test)"),
+        };
+        #[cfg(windows)]
         match self {
             Root::Machine => format!(r"HKLM\{KEY}"),
             Root::Test(k) => format!(r"HKCU\{k} (test)"),
@@ -512,6 +522,186 @@ pub use win::{
     set_active, set_active_elevated, write_active, WriteError, REQUEST, RESULT,
 };
 
+/// Linux: the OpenXR loader's files. The active runtime is
+/// `$XDG_CONFIG_HOME/openxr/1/active_runtime.json` (a link to a manifest),
+/// else the one under `$XDG_CONFIG_DIRS` or `/etc`; runtimes are the
+/// manifests in the `openxr/1` folders of the data and config dirs. A test
+/// root is a folder standing in for `$XDG_CONFIG_HOME`.
+#[cfg(not(windows))]
+mod unix {
+    use super::*;
+
+    fn home() -> PathBuf {
+        std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    fn env_dir(var: &str, default: &str) -> PathBuf {
+        std::env::var_os(var).filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| home().join(default))
+    }
+
+    fn env_dirs(var: &str, default: &str) -> Vec<PathBuf> {
+        let v = std::env::var(var).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string());
+        v.split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect()
+    }
+
+    /// The writable config home: the user's, or the test folder.
+    fn config(root: &Root) -> PathBuf {
+        match root {
+            Root::Machine => env_dir("XDG_CONFIG_HOME", ".config"),
+            Root::Test(k) => {
+                let p = PathBuf::from(k.replace('\\', "/"));
+                if p.is_absolute() {
+                    p
+                } else {
+                    std::env::temp_dir().join(p)
+                }
+            }
+        }
+    }
+
+    fn active_file(root: &Root) -> PathBuf {
+        config(root).join("openxr/1/active_runtime.json")
+    }
+
+    /// Where the loader looks for the active runtime, in its order.
+    fn active_files(root: &Root) -> Vec<PathBuf> {
+        let mut out = vec![active_file(root)];
+        if *root == Root::Machine {
+            out.extend(env_dirs("XDG_CONFIG_DIRS", "/etc/xdg").into_iter().map(|d| d.join("openxr/1/active_runtime.json")));
+            out.push(PathBuf::from("/etc/openxr/1/active_runtime.json"));
+        }
+        out
+    }
+
+    /// A link is shown as what it points to.
+    fn resolved(p: &Path) -> String {
+        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string()
+    }
+
+    pub fn active_runtime() -> Option<String> {
+        active_runtime_in(&Root::from_env())
+    }
+
+    pub fn active_runtime_in(root: &Root) -> Option<String> {
+        active_files(root).into_iter().find(|f| f.exists()).map(|f| resolved(&f))
+    }
+
+    pub fn available_runtimes(root: &Root) -> Vec<String> {
+        let mut dirs = vec![config(root).join("openxr/1")];
+        if *root == Root::Machine {
+            dirs.push(env_dir("XDG_DATA_HOME", ".local/share").join("openxr/1"));
+            dirs.extend(env_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share").into_iter().map(|d| d.join("openxr/1")));
+            dirs.extend(env_dirs("XDG_CONFIG_DIRS", "/etc/xdg").into_iter().map(|d| d.join("openxr/1")));
+            dirs.push(PathBuf::from("/etc/openxr/1"));
+        }
+        let mut out: Vec<String> = Vec::new();
+        for d in dirs {
+            let Ok(list) = std::fs::read_dir(&d) else { continue };
+            let mut found: Vec<PathBuf> = list.flatten().map(|e| e.path()).collect();
+            found.sort();
+            for p in found {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if !name.ends_with(".json") || name.starts_with("active_runtime") {
+                    continue;
+                }
+                let m = resolved(&p);
+                if !out.iter().any(|o| same_path(o, &m)) {
+                    out.push(m);
+                }
+            }
+        }
+        if *root == Root::Machine {
+            for steam in [".steam/steam", ".local/share/Steam"] {
+                let m = home().join(steam).join("steamapps/common/SteamVR/steamxr_linux64.json");
+                if m.exists() && !out.iter().any(|o| same_path(o, &resolved(&m))) {
+                    out.push(resolved(&m));
+                }
+            }
+        }
+        out
+    }
+
+    /// No 32-bit runtimes here.
+    pub fn available_runtimes_32_only(_root: &Root) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn list() -> Vec<RuntimeEntry> {
+        list_with(&[])
+    }
+
+    pub fn list_with(extra: &[String]) -> Vec<RuntimeEntry> {
+        let root = Root::from_env();
+        let mut candidates = available_runtimes(&root);
+        candidates.extend(extra.iter().cloned());
+        let active = active_runtime_in(&root);
+        candidates.extend(active.iter().cloned());
+        build_list(&candidates, active.as_deref(), |p| std::fs::read_to_string(p).ok())
+    }
+
+    #[derive(Debug, PartialEq)]
+    pub enum WriteError {
+        Denied,
+        Other(String),
+    }
+
+    /// Link `active_runtime.json` in the config home to `manifest`.
+    pub fn write_active(root: &Root, manifest: &str) -> Result<(), WriteError> {
+        let f = active_file(root);
+        let fail = |what: &str, e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                WriteError::Denied
+            } else {
+                WriteError::Other(format!("{what} {}: {e}", f.display()))
+            }
+        };
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d).map_err(|e| fail("cannot make the folder of", e))?;
+        }
+        let tmp = f.with_extension("json.xrmimic-new");
+        let _ = std::fs::remove_file(&tmp);
+        std::os::unix::fs::symlink(manifest, &tmp).map_err(|e| fail("cannot link", e))?;
+        std::fs::rename(&tmp, &f).map_err(|e| fail("cannot replace", e))
+    }
+
+    fn previous_file(root: &Root) -> PathBuf {
+        config(root).join("xrmimic/previous_runtime")
+    }
+
+    pub fn previous_runtime(root: &Root) -> Option<String> {
+        std::fs::read_to_string(previous_file(root)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
+    pub fn save_previous(root: &Root, manifest: &str) -> Result<(), String> {
+        let f = previous_file(root);
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        std::fs::write(&f, manifest).map_err(|e| format!("cannot save the previous runtime: {e}"))
+    }
+
+    /// No elevation here: the user's own config.
+    pub fn set_active(manifest: &str) -> Result<(), String> {
+        set_active_elevated(manifest)
+    }
+
+    pub fn set_active_elevated(manifest: &str) -> Result<(), String> {
+        let root = Root::from_env();
+        let previous = active_runtime_in(&root);
+        write_active(&root, manifest).map_err(|e| format!("{e:?}"))?;
+        if let Some(p) = previous.filter(|p| !same_path(p, manifest)) {
+            save_previous(&root, &p)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+pub use unix::{
+    active_runtime, active_runtime_in, available_runtimes, available_runtimes_32_only, list, list_with, previous_runtime, save_previous, set_active,
+    set_active_elevated, write_active, WriteError,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,6 +750,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn test_root_from_the_variable() {
         assert_eq!(Root::parse(None), Root::Machine);
         assert_eq!(Root::parse(Some("")), Root::Machine);
@@ -567,6 +758,30 @@ mod tests {
         assert_eq!(Root::parse(Some(r"HKCU\Software\X\1")), Root::Test(r"Software\X\1".into()));
         assert_eq!(Root::parse(Some(r"HKEY_CURRENT_USER\Software\Y")), Root::Test(r"Software\Y".into()));
         assert_eq!(Root::parse(Some(r"Software\Z\")), Root::Test(r"Software\Z".into()));
+    }
+
+    /// Linux: switching links active_runtime.json in a test config home.
+    #[test]
+    #[cfg(not(windows))]
+    fn links_the_active_runtime() {
+        let dir = std::env::temp_dir().join(format!("xrmimic-runtimes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = Root::Test(dir.display().to_string());
+        let rt = dir.join("openxr/1");
+        std::fs::create_dir_all(&rt).unwrap();
+        let (a, b) = (rt.join("a.json"), rt.join("b.json"));
+        std::fs::write(&a, "{}").unwrap();
+        std::fs::write(&b, "{}").unwrap();
+        assert_eq!(available_runtimes(&root).len(), 2);
+        assert_eq!(active_runtime_in(&root), None);
+        write_active(&root, &a.display().to_string()).unwrap();
+        assert!(active_runtime_in(&root).is_some_and(|m| m.ends_with("a.json")));
+        write_active(&root, &b.display().to_string()).unwrap();
+        assert!(active_runtime_in(&root).is_some_and(|m| m.ends_with("b.json")));
+        assert_eq!(available_runtimes(&root).len(), 2);
+        save_previous(&root, "x").unwrap();
+        assert_eq!(previous_runtime(&root).as_deref(), Some("x"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
