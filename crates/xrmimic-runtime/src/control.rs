@@ -715,7 +715,7 @@ pub fn png_bytes(i: &crate::shared::Image) -> Result<Vec<u8>, String> {
 
 /// Keep the runtime's DLL in the process until it exits.
 #[cfg(windows)]
-fn pin_module() {
+pub(crate) fn pin_module() {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::System::LibraryLoader::{
@@ -732,7 +732,7 @@ fn pin_module() {
 
 /// Keep the runtime's shared library in the process until it exits.
 #[cfg(unix)]
-fn pin_module() {
+pub(crate) fn pin_module() {
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
         if libc::dladdr(pin_module as fn() as *const libc::c_void, &mut info) != 0 && !info.dli_fname.is_null() {

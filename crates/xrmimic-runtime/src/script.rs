@@ -73,6 +73,9 @@ pub fn claim_first_session() -> bool {
 pub fn session_started() {
     let Some(path) = env_script() else { return };
     ENV_SCRIPT.call_once(|| {
+        // The script outlives the instance (XRMIMIC_SCRIPT_EXIT waits for the app to
+        // go): keep this DLL loaded, or the loader unloads it under the sleeping thread.
+        control::pin_module();
         let _ = std::thread::Builder::new().name("xrmimic-script".into()).spawn(move || {
             RUNNING.store(true, Ordering::SeqCst);
             let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()));
