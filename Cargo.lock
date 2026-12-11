@@ -2515,6 +2515,7 @@ dependencies = [
 name = "xrmimic-select"
 version = "0.1.0"
 dependencies = [
+ "compushady",
  "embed-resource",
  "png",
  "windows",
@@ -2536,6 +2537,7 @@ dependencies = [
  "compushady",
  "fontdb",
  "png",
+ "raw-window-handle",
  "swash",
  "windows",
  "windows-numerics",

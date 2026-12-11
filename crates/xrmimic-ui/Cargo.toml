@@ -16,6 +16,7 @@ app = ["compushady/utils-window"]
 [dependencies]
 swash = "0.2"
 zeno = "0.3"
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["d3d12"] }

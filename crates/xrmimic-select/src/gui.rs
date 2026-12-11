@@ -7,12 +7,8 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use windows::core::{w, Interface, Result};
+use windows::core::w;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
-use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::*;
@@ -23,7 +19,7 @@ use xrmimic_runtime::shortcuts;
 use xrmimic_ui::draw::rgba;
 use xrmimic_ui::theme::*;
 use xrmimic_ui::ui::{Cursor, Look, Mods};
-use xrmimic_ui::win::{self, Events, Renderer};
+use xrmimic_ui::win::{self, Events};
 use xrmimic_ui::{Align, Color, Font, Icon, Id, Key, Rect, Shape, State, Ui};
 
 /// The window, in logical pixels.
@@ -143,7 +139,7 @@ unsafe fn open(snapshot: Option<(PathBuf, Option<usize>)>) -> std::result::Resul
     let _ = SetWindowPos(hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     win::dark_title(hwnd);
 
-    let mut screen = Screen::new(hwnd).map_err(|e| format!("no Direct3D 11: {e}"))?;
+    let mut screen = Screen::new(hwnd).map_err(|e| format!("no GPU: {e}"))?;
     let mut home = Home::new(hwnd, snapshot.as_ref().and_then(|s| s.1));
     if let Some((out, _)) = snapshot {
         home.st.still = true;
@@ -194,101 +190,51 @@ unsafe fn drain() -> Option<usize> {
     Some(n)
 }
 
-/// The window's Direct3D.
+/// The window's GPU: compushady, D3D12 (or Vulkan where D3D12 is missing).
 struct Screen {
     hwnd: HWND,
-    device: ID3D11Device,
-    swapchain: IDXGISwapChain1,
-    renderer: Renderer,
+    gpu: xrmimic_ui::gpu::Screen,
     started: Instant,
 }
 
 impl Screen {
-    unsafe fn new(hwnd: HWND) -> Result<Screen> {
-        let mut device = None;
-        let mut made = Ok(());
-        // Without a graphics card: Windows' own rasterizer.
-        for kind in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
-            made = D3D11CreateDevice(
-                None,
-                kind,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            );
-            if made.is_ok() {
-                break;
-            }
-        }
-        made?;
-        let device: ID3D11Device = device.unwrap();
-        let dxgi: IDXGIDevice = device.cast()?;
-        let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            ..Default::default()
-        };
-        let swapchain = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)?;
-        let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-        let renderer = Renderer::new(&device)?;
-        Ok(Screen { hwnd, device, swapchain, renderer, started: Instant::now() })
+    unsafe fn new(hwnd: HWND) -> std::result::Result<Screen, String> {
+        use compushady::{BackendKind, Device};
+        let device = Device::best(BackendKind::D3D12).or_else(|_| Device::best(BackendKind::Vulkan)).map_err(|e| e.to_string())?;
+        let gpu = xrmimic_ui::gpu::Screen::hwnd(&device, hwnd.0 as isize).map_err(|e| e.to_string())?;
+        Ok(Screen { hwnd, gpu, started: Instant::now() })
     }
 
     unsafe fn frame(&mut self, home: &mut Home) {
-        let Some((input, scale, refresh, shortcuts, resized)) = host(|h| {
+        let Some((input, scale, refresh, shortcuts)) = host(|h| {
             let i = h.events.input.clone();
             h.events.input.next();
             let t = std::mem::take;
-            (i, h.scale, t(&mut h.refresh), t(&mut h.shortcuts), t(&mut h.resized))
+            h.resized = false;
+            (i, h.scale, t(&mut h.refresh), t(&mut h.shortcuts))
         }) else {
             return;
         };
-        if resized {
-            self.renderer.release();
-            let _ = self.swapchain.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0));
-        }
         if refresh && home.busy.is_none() {
             home.refresh();
         }
         home.shortcuts ^= shortcuts;
         let mut r = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut r);
-        let size = (r.right.max(1) as f32 / scale, r.bottom.max(1) as f32 / scale);
+        let px = (r.right.max(1) as u32, r.bottom.max(1) as u32);
+        let size = (px.0 as f32 / scale, px.1 as f32 / scale);
         // Tab walks the controls.
         if input.keys.iter().any(|(k, _)| *k == Key::Tab) {
             home.st.keyboard = true;
         }
         let mut st = std::mem::take(&mut home.st);
         let time = self.started.elapsed().as_secs_f64();
-        let mut ui = Ui::new(&mut st, input, &mut self.renderer.text, size, TIPS + 1, time);
+        let mut ui = Ui::new(&mut st, input, &mut self.gpu.renderer.text, size, TIPS + 1, time);
         home.build(&mut ui);
         let frame = ui.finish(TIPS);
         home.st = st;
         host(|h| h.cursor = frame.cursor);
-
-        let draw = || -> Result<()> {
-            let back: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
-            let mut rtv = None;
-            self.device.CreateRenderTargetView(&back, None, Some(&mut rtv))?;
-            let rtv = rtv.unwrap();
-            self.renderer.begin(&back, scale)?;
-            self.renderer.backdrop(&rtv);
-            for (i, l) in frame.layers.iter().enumerate() {
-                self.renderer.layer(&back, &rtv, l, i > GROUND);
-            }
-            Ok(())
-        };
-        if { draw }().is_ok() {
-            let _ = self.swapchain.Present(1, DXGI_PRESENT(0));
-        } else {
+        if self.gpu.frame(px, scale, &frame.layers, |i| i > GROUND).is_err() {
             std::thread::sleep(Duration::from_millis(100));
         }
     }

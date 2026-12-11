@@ -612,3 +612,64 @@ impl Renderer {
         Ok(Some((base as u32, out.len() as u32)))
     }
 }
+
+/// A window the interface fills: its swapchain, the picture it is drawn in,
+/// and the renderer. For windows that show the interface alone (the
+/// selector); the headset window composes more under it.
+pub struct Screen {
+    pub device: Device,
+    pub renderer: Renderer,
+    display: raw_window_handle::RawDisplayHandle,
+    window: raw_window_handle::RawWindowHandle,
+    swapchain: Option<(Swapchain, (u32, u32))>,
+    canvas: Option<Texture>,
+}
+
+impl Screen {
+    /// # Safety
+    /// The handles must stay valid as long as the screen.
+    pub unsafe fn new(device: &Device, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Screen> {
+        Ok(Screen { device: device.clone(), renderer: Renderer::new(device)?, display, window, swapchain: None, canvas: None })
+    }
+
+    /// A Win32 window's.
+    ///
+    /// # Safety
+    /// `hwnd` must stay valid as long as the screen.
+    #[cfg(windows)]
+    pub unsafe fn hwnd(device: &Device, hwnd: isize) -> Result<Screen> {
+        use raw_window_handle::*;
+        let h = std::num::NonZeroIsize::new(hwnd).ok_or_else(|| Error::Value("no window".into()))?;
+        unsafe { Self::new(device, RawDisplayHandle::Windows(WindowsDisplayHandle::new()), RawWindowHandle::Win32(Win32WindowHandle::new(h))) }
+    }
+
+    /// What was drawn last.
+    pub fn canvas(&self) -> Option<&Texture> {
+        self.canvas.as_ref()
+    }
+
+    /// Draw a frame `size` pixels big: the ground, then the layers (`through`:
+    /// whether a layer's glass sees the layers under it), and show it.
+    pub fn frame(&mut self, size: (u32, u32), scale: f32, layers: &[Layer], through: impl Fn(usize) -> bool) -> Result<()> {
+        let size = (size.0.max(1), size.1.max(1));
+        if self.swapchain.as_ref().is_none_or(|s| s.1 != size) {
+            self.swapchain = None;
+            let desc = SwapchainDesc { format: FORMAT, num_buffers: 2, width: size.0, height: size.1, ..Default::default() };
+            let s = unsafe { self.device.create_swapchain(self.display, self.window, desc)? };
+            self.swapchain = Some((s, size));
+        }
+        if self.canvas.as_ref().is_none_or(|c| c.info().texture.is_some_and(|t| (t.width, t.height) != size)) {
+            self.renderer.release();
+            self.canvas = Some(self.device.create_texture(TextureDesc::d2(size.0, size.1, FORMAT))?);
+        }
+        let canvas = self.canvas.as_ref().unwrap();
+        self.renderer.begin(canvas, scale)?;
+        let mut list = self.device.create_command_list()?;
+        self.renderer.backdrop(&mut list)?;
+        for (i, l) in layers.iter().enumerate() {
+            self.renderer.layer(&mut list, l, through(i))?;
+        }
+        self.device.submit(list)?.wait()?;
+        self.swapchain.as_ref().unwrap().0.present(canvas, 0, 0)
+    }
+}
