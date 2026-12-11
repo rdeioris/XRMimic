@@ -27,10 +27,6 @@ pub struct Item {
 }
 
 impl Item {
-    pub fn title(&self) -> String {
-        format!("{}{}{}", if self.entry.active { "\u{25CF} " } else { "" }, self.entry.name, if self.entry.active { " (active)" } else { "" })
-    }
-
     pub fn line(&self) -> String {
         let mut s = format!("{}{}", if self.entry.active { "\u{25CF} " } else { "  " }, self.entry.name);
         if self.entry.active {
@@ -44,11 +40,14 @@ impl Item {
     }
 }
 
-/// `xrmimic.json` beside this exe, when there is one: listed, registered or not.
+/// `xrmimic.json` beside this exe, or the checkout's it was built in: listed,
+/// registered or not.
 pub fn own_manifest() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let m = exe.parent()?.join("xrmimic.json");
-    m.exists().then(|| m.display().to_string())
+    let dir = exe.parent()?;
+    let built = || dir.ends_with(Path::new("target").join("release")).then(|| dir.join(r"..\..\xrmimic.json"));
+    let m = Some(dir.join("xrmimic.json")).filter(|m| m.exists()).or_else(built).filter(|m| m.exists())?;
+    Some(absolute(&m.display().to_string()))
 }
 
 pub fn items() -> Vec<Item> {
