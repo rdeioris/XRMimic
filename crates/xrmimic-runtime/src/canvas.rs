@@ -355,6 +355,11 @@ pub struct Canvas {
     display: raw_window_handle::RawDisplayHandle,
     window: raw_window_handle::RawWindowHandle,
     swapchain: Option<(Swapchain, (u32, u32))>,
+    /// The window's own DXGI swapchain on the queue, its buffers adopted: the
+    /// copy into one goes in the frame's own submission (compushady's present
+    /// makes a submission of its own). XRMIMIC_CS_PRESENT=compushady: theirs.
+    own: Option<Own>,
+    hwnd: windows::Win32::Foundation::HWND,
     target: Option<Target>,
     comp: Option<Comp>,
     eyes: Option<Eyes>,
@@ -417,6 +422,46 @@ pub fn device_on(luid: LUID) -> Result<Device> {
         };
         // The adopted device holds references of its own to the device and queues.
         Device::adopt_native(&native)
+    }
+}
+
+/// A DXGI flip swapchain on the window's queue, its buffers adopted.
+struct Own {
+    /// The adopted buffers go first: they borrow the resources.
+    buffers: Vec<(Texture, ID3D12Resource)>,
+    chain: windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
+}
+
+impl Own {
+    unsafe fn new(device: &Device, queue: &ID3D12CommandQueue, hwnd: windows::Win32::Foundation::HWND, size: (u32, u32)) -> Result<Own> {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        let fail = |what: &'static str| move |e: windows::core::Error| Error::Backend(format!("{what}: {e}"));
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(fail("DXGI factory"))?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: size.0,
+            Height: size.1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
+            Stereo: false.into(),
+        };
+        let chain: IDXGISwapChain1 = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(fail("the window's swapchain"))?;
+        let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+        let chain: IDXGISwapChain3 = chain.cast().map_err(fail("IDXGISwapChain3"))?;
+        let mut buffers = Vec::new();
+        for i in 0..2 {
+            let r: ID3D12Resource = chain.GetBuffer(i).map_err(fail("a swapchain buffer"))?;
+            let native = NativeResource { version: NATIVE_VERSION, handles: [r.as_raw() as u64, 0], state: NATIVE_STATE_COMMON, ..Default::default() };
+            let t = device.adopt_texture(&native, TextureDesc::d2(size.0, size.1, FORMAT))?;
+            buffers.push((t, r));
+        }
+        Ok(Own { buffers, chain })
     }
 }
 
@@ -514,6 +559,8 @@ impl Canvas {
             display: RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
             window: RawWindowHandle::Win32(Win32WindowHandle::new(h)),
             swapchain: None,
+            own: None,
+            hwnd: windows::Win32::Foundation::HWND(hwnd as _),
             target: None,
             comp: None,
             eyes: None,
@@ -554,12 +601,17 @@ impl Canvas {
             return Ok(false);
         }
         self.swapchain = None;
+        self.own = None;
         let tex = self.gpu.device.create_texture(TextureDesc::d2(size.0, size.1, FORMAT).with_mutable_format(true))?;
         let srgb = tex.view(&ViewDesc::new().with_format(FORMAT_SRGB))?;
         self.target = Some(Target { size, tex, srgb });
-        let desc = SwapchainDesc { format: FORMAT, num_buffers: 2, width: size.0, height: size.1, ..Default::default() };
-        let s = unsafe { self.gpu.device.create_swapchain(self.display, self.window, desc)? };
-        self.swapchain = Some((s, size));
+        if std::env::var("XRMIMIC_CS_PRESENT").is_ok_and(|v| v == "compushady") {
+            let desc = SwapchainDesc { format: FORMAT, num_buffers: 2, width: size.0, height: size.1, ..Default::default() };
+            let s = unsafe { self.gpu.device.create_swapchain(self.display, self.window, desc)? };
+            self.swapchain = Some((s, size));
+        } else {
+            self.own = Some(unsafe { Own::new(&self.gpu.device, &self.queue, self.hwnd, size)? });
+        }
         Ok(true)
     }
 
@@ -1071,11 +1123,17 @@ impl Canvas {
     /// Submit the frame (its queue waiting for the app's frame on the GPU)
     /// and wait for it; then whether the depth should be turned over.
     pub fn submit(&mut self, mut list: CommandList) -> Result<bool> {
+        if let (Some(o), Some(t)) = (&self.own, &self.target) {
+            let i = unsafe { o.chain.GetCurrentBackBufferIndex() } as usize;
+            list.copy(&t.tex, &o.buffers[i].0, &CopyRegion::default())?;
+        }
         self.gpu.finish()?;
         if let Some(t) = &self.timing {
             list.resolve_timestamps(&t.queries, 0..MARKS as u32, &t.buffer, 0)?;
         }
-        if let (Some(value), Some(eyes)) = (self.wait.take(), &self.eyes) {
+        // The GPU waits for the hub's frame only if it is not done yet (a wait
+        // is one more thing on the queue, and the GPU counters charge for it).
+        if let (Some(value), Some(eyes)) = (self.wait.take().filter(|v| self.eyes.as_ref().is_some_and(|e| unsafe { e.fence.GetCompletedValue() } < *v)), &self.eyes) {
             let lock = |on: bool| {
                 let f = if on { self.queue_lock.lock } else { self.queue_lock.unlock };
                 if let Some(f) = f {
@@ -1129,6 +1187,17 @@ impl Canvas {
 
     /// Show the canvas.
     pub fn present(&self) -> Result<()> {
+        if let Some(o) = &self.own {
+            let lock = |on: bool| {
+                if let Some(f) = if on { self.queue_lock.lock } else { self.queue_lock.unlock } {
+                    unsafe { f(self.queue_lock.ctx) }
+                }
+            };
+            lock(true);
+            let r = unsafe { o.chain.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)) };
+            lock(false);
+            return r.ok().map_err(|e| Error::Backend(format!("Present: {e}")));
+        }
         match (&self.swapchain, &self.target) {
             (Some((s, _)), Some(t)) => s.present(&t.tex, 0, 0),
             _ => Ok(()),
