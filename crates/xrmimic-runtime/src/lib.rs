@@ -7,6 +7,7 @@
 
 pub mod log;
 pub mod runtimes;
+pub mod shortcuts;
 #[cfg(windows)]
 pub mod icon;
 pub mod time;
@@ -19,6 +20,7 @@ mod script;
 mod headset;
 mod devstore;
 mod input;
+mod notify;
 mod shared;
 mod simthread;
 mod state;
@@ -54,6 +56,10 @@ mod opengl;
 use vk as gfx;
 
 // The "headset": a desktop window on Windows, a headless thread on Linux.
+#[cfg(windows)]
+mod settings;
+#[cfg(windows)]
+mod glass;
 #[cfg(windows)]
 mod devicetab;
 #[cfg(windows)]

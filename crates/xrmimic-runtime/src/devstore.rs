@@ -1,7 +1,8 @@
 //! The device the runtime pretends to be, shared by the OpenXR side and the
 //! headset window's Device tab, and saved between runs.
 //!
-//! Start-up: `XRMIMIC_DEVICE_FILE` (if it exists) on top of Quest 2, then
+//! Start-up: `XRMIMIC_DEVICE_FILE` (if it exists; by default device.ini in
+//! `%LOCALAPPDATA%\XRMimic`, which tests leave alone) on top of Quest 2, then
 //! `XRMIMIC_DEVICE=<preset>` if set (tests and quick switches).
 
 use crate::xlog;
@@ -27,8 +28,16 @@ static DEVICE: LazyLock<RwLock<DeviceProfile>> = LazyLock::new(|| {
     RwLock::new(d)
 });
 
+/// Where the device is kept: `XRMIMIC_DEVICE_FILE`, else (on Windows, outside
+/// automation) `%LOCALAPPDATA%\XRMimic\device.ini`.
 fn file() -> Option<std::path::PathBuf> {
-    std::env::var_os("XRMIMIC_DEVICE_FILE").map(std::path::PathBuf::from)
+    if let Some(p) = std::env::var_os("XRMIMIC_DEVICE_FILE") {
+        return Some(p.into());
+    }
+    #[cfg(windows)]
+    return crate::settings::folder().map(|d| d.join("device.ini"));
+    #[cfg(not(windows))]
+    None
 }
 
 /// Bumped on every change, so views of the device (the Device tab) can see

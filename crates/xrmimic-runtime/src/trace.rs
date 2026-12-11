@@ -4,7 +4,7 @@
 //! and, with `XRMIMIC_TRACE_FILE`, to a file. `XRMIMIC_TRACE=0` turns it off.
 
 use openxr_sys as xr;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void, CStr};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -26,6 +26,8 @@ pub struct Entry {
     pub result: xr::Result,
     pub outs: String,
     pub dur_us: u32,
+    /// The app has been making this call on every frame.
+    pub often: bool,
 }
 
 /// Calls an app makes on every frame: the frame loop, view and space
@@ -45,7 +47,7 @@ pub fn is_per_frame(name: &str, result: xr::Result) -> bool {
 
 impl Entry {
     pub fn per_frame(&self) -> bool {
-        is_per_frame(self.name, self.result)
+        self.often || is_per_frame(self.name, self.result)
     }
 
     pub fn line(&self) -> String {
@@ -64,13 +66,38 @@ pub struct Ring {
     pub entries: VecDeque<Arc<Entry>>,
     pub seq: u64,
     file: Option<std::io::LineWriter<std::fs::File>>,
+    habits: Habits,
+}
+
+/// What an app calls frame after frame, whatever it is.
+#[derive(Default)]
+struct Habits {
+    frame: u64,
+    /// By call: the last frame it was made on, and how many before that
+    /// without a gap.
+    runs: HashMap<&'static str, (u64, u32)>,
+}
+
+impl Habits {
+    /// A call is made: whether it was on each of the last three frames too.
+    fn seen(&mut self, name: &'static str) -> bool {
+        if name == "xrEndFrame" {
+            self.frame += 1;
+        }
+        let (last, run) = self.runs.entry(name).or_insert((self.frame, 0));
+        if *last != self.frame {
+            *run = if *last + 1 == self.frame { *run + 1 } else { 0 };
+            *last = self.frame;
+        }
+        *run >= 3
+    }
 }
 
 pub static RING: LazyLock<Mutex<Ring>> = LazyLock::new(|| {
     let file = std::env::var_os("XRMIMIC_TRACE_FILE")
         .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
         .map(std::io::LineWriter::new);
-    Mutex::new(Ring { entries: VecDeque::with_capacity(4096), seq: 0, file })
+    Mutex::new(Ring { entries: VecDeque::with_capacity(4096), seq: 0, file, habits: Habits::default() })
 });
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -80,6 +107,15 @@ fn thread_number() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     thread_local!(static N: u32 = NEXT.fetch_add(1, Ordering::Relaxed));
     N.with(|n| *n)
+}
+
+/// The entries after number `seq`, oldest first.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn since(seq: u64) -> Vec<Arc<Entry>> {
+    let ring = RING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut new: Vec<_> = ring.entries.iter().rev().take_while(|e| e.seq > seq).cloned().collect();
+    new.reverse();
+    new
 }
 
 /// The entries from `after` (exclusive) on, oldest first.
@@ -130,6 +166,8 @@ pub fn call(name: &'static str, args: &[(&'static str, &dyn TraceArg)], f: impl 
     let t_ms = t0.duration_since(*START).as_secs_f64() * 1e3;
     let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
     ring.seq += 1;
+    // Events and failures are news however often they come.
+    let often = ring.habits.seen(name) && name != "xrPollEvent" && r.into_raw() >= 0;
     let e = Arc::new(Entry {
         seq: ring.seq,
         t_ms,
@@ -139,6 +177,7 @@ pub fn call(name: &'static str, args: &[(&'static str, &dyn TraceArg)], f: impl 
         result: r,
         outs,
         dur_us: dur.as_micros().min(u32::MAX as u128) as u32,
+        often,
     });
     if let Some(f) = ring.file.as_mut() {
         let _ = writeln!(f, "{}", e.line());
@@ -150,7 +189,7 @@ pub fn call(name: &'static str, args: &[(&'static str, &dyn TraceArg)], f: impl 
     r
 }
 
-/// A line of the runtime's own in the trace (and so in the window's Logs
+/// A line of the runtime's own in the trace (and so in the window's Calls
 /// tab): `name` stands where a call's name would, `text` for its arguments.
 pub fn note(name: &'static str, text: String) {
     let t_ms = Instant::now().duration_since(*START).as_secs_f64() * 1e3;
@@ -165,6 +204,7 @@ pub fn note(name: &'static str, text: String) {
         result: xr::Result::SUCCESS,
         outs: String::new(),
         dur_us: 0,
+        often: false,
     });
     if let Some(f) = ring.file.as_mut() {
         let _ = writeln!(f, "{}", e.line());
@@ -950,5 +990,20 @@ mod tests {
         for n in ["xrCreateSession", "xrBeginSession", "xrCreateSwapchain", "xrApplyHapticFeedback", "xrGetSystem"] {
             assert!(!is_per_frame(n, xr::Result::SUCCESS), "{n}");
         }
+    }
+
+    #[test]
+    fn what_comes_on_every_frame_is_a_habit() {
+        let mut h = Habits::default();
+        for frame in 0..30 {
+            assert_eq!(h.seen("xrPathToString"), frame >= 3, "frame {frame}");
+            // Twice a frame, and now and then.
+            h.seen("xrPathToString");
+            assert!(frame % 5 != 0 || !h.seen("xrStringToPath"), "frame {frame}");
+            h.seen("xrEndFrame");
+        }
+        // A gap, and it is news again.
+        h.seen("xrEndFrame");
+        assert!(!h.seen("xrPathToString"));
     }
 }

@@ -282,6 +282,11 @@ fn current_profile() -> (String, bool, bool) {
     }
 }
 
+/// The session the H key works on (the glass window has no Input tab of these).
+pub fn share(shared: Arc<Shared>) {
+    SHARED.with(|s| *s.borrow_mut() = Some(shared));
+}
+
 /// Put the controllers down or pick them up (the checkbox and the H key).
 pub unsafe fn toggle_hands() {
     let on = SHARED.with(|s| {

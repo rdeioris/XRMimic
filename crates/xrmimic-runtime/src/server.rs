@@ -227,6 +227,7 @@ fn handle(req: Request, client: &Client) -> Reply {
         }
         Request::State { session: id, state, running } => {
             let Some(s) = session(client, id) else { return no_session(id) };
+            s.headset.lock().unwrap().report_state(&state, running);
             let mut i = s.info.lock().unwrap();
             i.state = state;
             i.running = running;

@@ -358,6 +358,10 @@ impl Headset for LocalHeadset {
         }
     }
 
+    fn report_state(&self, state: &str, _running: bool) {
+        *self.shared.session_state.lock().unwrap() = state.to_string();
+    }
+
     fn report_dpad(&self, dpad: Vec<(usize, &'static str, [bool; 5])>) {
         let mut d = self.shared.dpad.lock().unwrap();
         if *d != dpad {
@@ -372,6 +376,12 @@ impl Headset for LocalHeadset {
         self.shared.gate.open();
         self.shared.stop.store(true, Ordering::SeqCst);
         xlog!("headset stopping");
+        // A recording still running is kept, not lost with the session.
+        if crate::record::on() {
+            if let Err(e) = crate::record::stop() {
+                xlog!("record: {e}");
+            }
+        }
         Some(Box::new(move || {
             window.stop();
             if let Some(t) = user {

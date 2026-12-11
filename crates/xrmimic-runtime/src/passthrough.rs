@@ -13,11 +13,8 @@ use crate::camera::{self, Camera, Choice};
 use crate::shared::FrameBlend;
 use crate::xlog;
 use std::time::{Duration, Instant};
-use windows::core::HSTRING;
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
 use xrmimic_core::math::{Fov, Pose};
 
 /// How long passthrough must be off before the camera closes.
@@ -73,9 +70,14 @@ impl Passthrough {
         }
     }
 
-    /// Once per window frame: open or close the camera, take its newest
-    /// picture, and say in `label` what the frame is blended with.
-    pub unsafe fn tick(&mut self, device: &ID3D11Device, blend: FrameBlend, frames: u64, label: HWND) {
+    /// What the frame is blended with ("Opaque", or where passthrough comes from).
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Once per window frame: open or close the camera and take its newest
+    /// picture. True: the label changed.
+    pub unsafe fn tick(&mut self, device: &ID3D11Device, blend: FrameBlend, frames: u64) -> bool {
         let now = Instant::now();
         if frames != self.frames_seen {
             self.frames_seen = frames;
@@ -122,10 +124,9 @@ impl Passthrough {
         } else {
             String::new()
         };
-        if text != self.label {
-            let _ = SetWindowTextW(label, &HSTRING::from(text.as_str()));
-            self.label = text;
-        }
+        let changed = text != self.label;
+        self.label = text;
+        changed
     }
 
     unsafe fn upload(&mut self, device: &ID3D11Device, f: &camera::Frame) {
