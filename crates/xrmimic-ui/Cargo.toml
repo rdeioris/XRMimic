@@ -1,14 +1,29 @@
 [package]
 name = "xrmimic-ui"
-description = "XRMimic's interface kit: frosted glass drawn with Direct3D 11, text with DirectWrite"
+description = "XRMimic's interface kit: frosted glass and text drawn with compushady (D3D12, Vulkan)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# The core (theme, layout, animation, widgets) depends on nothing; only the
-# renderer (crate::win) is for Windows.
+# The core (theme, layout, animation, widgets) depends on nothing. The text
+# (crate::text) is platform-free too: faces from the system, shaped and
+# rasterised by swash. The renderer (crate::gpu) draws with compushady;
+# crate::win is the Win32 glue (and, for now, the Direct3D 11 renderer).
+[features]
+# crate::app: the interface in a compushady (winit) window.
+app = ["compushady/utils-window"]
+
+[dependencies]
+swash = "0.2"
+zeno = "0.3"
+
 [target.'cfg(windows)'.dependencies]
+compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["d3d12"] }
 windows-numerics = "0.3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["vulkan"] }
+fontdb = "0.23"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
@@ -31,3 +46,15 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# The shaders are compiled here, at build time, and embedded (DXIL and
+# SPIR-V): the runtime runs inside browser sandboxes, where no compiler loads.
+[build-dependencies]
+compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["dxc", "dxc-download"] }
+
+[dev-dependencies]
+png = "0.17"
+
+[[example]]
+name = "demo"
+required-features = ["app"]

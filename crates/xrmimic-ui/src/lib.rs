@@ -4,13 +4,19 @@
 //!
 //! The interface is rebuilt every frame: code asks a [`Ui`] for panels and
 //! controls, which answer whether they were clicked and leave behind a list
-//! of [`Layer`]s to draw. Nothing here touches Windows but [`win`], which
-//! draws the layers: shapes and glass in one shader (Direct3D 11), text and
-//! icons with Direct2D and DirectWrite.
+//! of [`Layer`]s to draw. [`gpu`] draws the layers with compushady (D3D12 on
+//! Windows, Vulkan on Linux): shapes and glass in one shader, text and icons
+//! from an atlas that [`text`] fills. [`win`] is the Win32 glue (messages,
+//! clipboard, settings) and the Direct3D 11 renderer it had before.
 
+#[cfg(feature = "app")]
+pub mod app;
 pub mod draw;
 pub mod edit;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod gpu;
 pub mod svg;
+pub mod text;
 pub mod theme;
 pub mod ui;
 #[cfg(windows)]
