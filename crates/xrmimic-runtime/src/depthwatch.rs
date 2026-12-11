@@ -79,11 +79,7 @@ pub struct DepthWatch {
     target: ID3D11Texture2D,
     rtv: ID3D11RenderTargetView,
     staging: ID3D11Texture2D,
-    decider: Decider,
-    upright_in_a_row: u32,
-    countdown: u32,
-    /// Checks made (the first few are logged with their scores).
-    checks: u32,
+    watch: Watch,
 }
 
 impl DepthWatch {
@@ -134,10 +130,7 @@ impl DepthWatch {
             target,
             rtv: rtv?,
             staging: staging?,
-            decider: Decider::new(3),
-            upright_in_a_row: 0,
-            countdown: EVERY,
-            checks: 0,
+            watch: Watch::default(),
         })
     }
 
@@ -152,22 +145,10 @@ impl DepthWatch {
         colour: &ID3D11ShaderResourceView,
         eyes: [EyeDepth; 2],
     ) -> bool {
-        if self.countdown > 0 {
-            self.countdown -= 1;
+        if !self.watch.due() {
             return false;
         }
-        let settled = self.upright_in_a_row >= 3;
-        self.countdown = if settled { EVERY_SETTLED } else { EVERY };
-        let mut v = Vec::with_capacity(20);
-        for e in &eyes {
-            let r = e.slot.rect;
-            v.extend([r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32]);
-        }
-        for e in &eyes {
-            let i = e.slot.info;
-            v.extend([i.min, i.max, i.near, i.far]);
-        }
-        v.extend([G as f32, 0.0, 0.0, 0.0]);
+        let v = Watch::constants([eyes[0].slot, eyes[1].slot]);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         if context.Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).is_err() {
             return false;
@@ -201,17 +182,74 @@ impl DepthWatch {
         if context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).is_err() {
             return false;
         }
+        let rows = |y: usize| {
+            std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize) as *const f32, G as usize * 4).to_vec()
+        };
+        let turn = self.watch.judge(rows);
+        context.Unmap(&self.staging, 0);
+        turn
+    }
+}
+
+/// The checks' timing and their votes, whatever draws the grid.
+pub struct Watch {
+    decider: Decider,
+    upright_in_a_row: u32,
+    countdown: u32,
+    /// Checks made (the first few are logged with their scores).
+    checks: u32,
+}
+
+impl Default for Watch {
+    fn default() -> Watch {
+        Watch { decider: Decider::new(3), upright_in_a_row: 0, countdown: EVERY, checks: 0 }
+    }
+}
+
+/// The grid's cells per eye, a side; the grid is 2G x G texels of (luminance, log distance).
+pub const GRID: u32 = G;
+
+impl Watch {
+    /// Once per window frame: is a check due now?
+    pub fn due(&mut self) -> bool {
+        if self.countdown > 0 {
+            self.countdown -= 1;
+            return false;
+        }
+        let settled = self.upright_in_a_row >= 3;
+        self.countdown = if settled { EVERY_SETTLED } else { EVERY };
+        true
+    }
+
+    /// The check's constants: per eye its depth rectangle, then per eye its
+    /// range, then the grid's size.
+    pub fn constants(eyes: [&crate::gfx::DepthSlot; 2]) -> Vec<f32> {
+        let mut v = Vec::with_capacity(20);
+        for e in &eyes {
+            let r = e.rect;
+            v.extend([r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32]);
+        }
+        for e in &eyes {
+            let i = e.info;
+            v.extend([i.min, i.max, i.near, i.far]);
+        }
+        v.extend([G as f32, 0.0, 0.0, 0.0]);
+        v
+    }
+
+    /// The grid read back (`row(y)`: row y's 2G texels of two floats): true
+    /// when the depth should be turned over.
+    pub fn judge(&mut self, row: impl Fn(usize) -> Vec<f32>) -> bool {
         let g = G as usize;
         let (mut lum, mut depth) = ([vec![0f32; g * g], vec![0f32; g * g]], [vec![0f32; g * g], vec![0f32; g * g]]);
         for y in 0..g {
-            let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize) as *const f32, g * 4);
+            let row = row(y);
             for x in 0..g * 2 {
                 let (e, cx) = (x / g, x % g);
                 lum[e][y * g + cx] = row[x * 2];
                 depth[e][y * g + cx] = row[x * 2 + 1];
             }
         }
-        context.Unmap(&self.staging, 0);
         // XRMIMIC_DEPTH_CHECK_DUMP=<file>: the first check's grids, for study
         // (per eye: G x G luminance, then G x G log distance, f32 little-endian).
         if self.checks == 0 {

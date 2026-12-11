@@ -38,6 +38,11 @@ pub struct Passthrough {
     frames_seen: u64,
     frames_at: Instant,
     seq: u64,
+    /// The camera's newest picture, not yet on the GPU.
+    pending: Option<camera::Frame>,
+    /// The size of the camera's pictures, once one came.
+    size: Option<(u32, u32)>,
+    /// The picture on the D3D11 window's GPU.
     texture: Option<CameraTexture>,
     label: String,
     /// Tangent of half the camera's horizontal field of view; None: fill each eye.
@@ -62,6 +67,8 @@ impl Passthrough {
             frames_seen: 0,
             frames_at: Instant::now(),
             seq: 0,
+            pending: None,
+            size: None,
             texture: None,
             label: String::new(),
             tan_h: fov,
@@ -76,8 +83,9 @@ impl Passthrough {
     }
 
     /// Once per window frame: open or close the camera and take its newest
-    /// picture. True: the label changed.
-    pub unsafe fn tick(&mut self, device: &ID3D11Device, blend: FrameBlend, frames: u64) -> bool {
+    /// picture (the window takes it with `take_picture`, or `upload`). True:
+    /// the label changed.
+    pub fn tick(&mut self, blend: FrameBlend, frames: u64) -> bool {
         let now = Instant::now();
         if frames != self.frames_seen {
             self.frames_seen = frames;
@@ -97,24 +105,25 @@ impl Passthrough {
             if let Some(c) = self.camera.take() {
                 xlog!("passthrough off: closing the camera{}", c.name().map(|n| format!(" \"{n}\"")).unwrap_or_default());
             }
-            self.texture = None;
+            self.forget();
             self.gave_up = false;
             self.wanted_at = None;
         }
         if self.camera.as_ref().is_some_and(|c| c.failed()) {
             self.camera = None;
-            self.texture = None;
+            self.forget();
             self.gave_up = true;
         }
         if let Some(f) = self.camera.as_ref().and_then(|c| c.take_frame(&mut self.seq)) {
-            self.upload(device, &f);
+            self.size = Some((f.width, f.height));
+            self.pending = Some(f);
         }
         let [w, d] = crate::devstore::current().play_area;
         let (w, d) = if w > 0.0 && d > 0.0 { (w, d) } else { (4.0, 4.0) };
         self.room = [w * 0.5, d * 0.5, 2.6];
 
         let text = if blend.passthrough() {
-            let source = match (&self.camera, &self.texture) {
+            let source = match (&self.camera, &self.size) {
                 (Some(c), Some(_)) => c.name().unwrap_or_else(|| "camera".into()),
                 _ => "simulated room".into(),
             };
@@ -129,7 +138,26 @@ impl Passthrough {
         changed
     }
 
-    unsafe fn upload(&mut self, device: &ID3D11Device, f: &camera::Frame) {
+    fn forget(&mut self) {
+        self.texture = None;
+        self.size = None;
+        self.pending = None;
+    }
+
+    /// The camera's newest picture, if it has not been taken: (width, height, BGRA).
+    pub fn take_picture(&mut self) -> Option<camera::Frame> {
+        self.pending.take()
+    }
+
+    /// The camera shows (a picture came and it is still open).
+    pub fn camera_on(&self) -> bool {
+        self.camera.is_some() && self.size.is_some()
+    }
+
+    /// The D3D11 window: its newest picture on that GPU.
+    pub unsafe fn upload(&mut self, device: &ID3D11Device) {
+        let Some(f) = self.pending.take() else { return };
+        let f = &f;
         if self.texture.as_ref().is_none_or(|t| t.width != f.width || t.height != f.height) {
             self.texture = make_texture(device, f.width, f.height);
         }
@@ -148,9 +176,10 @@ impl Passthrough {
     /// The shader's Backdrop constants for one eye.
     pub fn constants(&self, eye: &Pose, fov: Fov, srgb: bool) -> [f32; 20] {
         let (q, p) = (eye.orientation, eye.position);
-        let (on, tan_h, tan_v) = match (&self.camera, &self.texture) {
-            (Some(_), Some(t)) => {
-                let aspect = t.height as f32 / t.width.max(1) as f32;
+        let (on, tan_h, tan_v) = match (&self.camera, &self.size) {
+            (Some(_), Some(size)) => {
+                let (width, height) = *size;
+                let aspect = height as f32 / width.max(1) as f32;
                 // Fill: wide enough for the eye's widest side, both ways.
                 let tan_h = self.tan_h.unwrap_or_else(|| {
                     let h = fov.left.tan().abs().max(fov.right.tan().abs());

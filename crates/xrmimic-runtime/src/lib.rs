@@ -69,6 +69,9 @@ mod handtrack;
 mod logview;
 #[cfg(windows)]
 mod window;
+// The window's picture, drawn with compushady.
+#[cfg(windows)]
+mod canvas;
 #[cfg(windows)]
 mod depthwatch;
 #[cfg(windows)]

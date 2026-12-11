@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::w;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11RenderTargetView, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -339,9 +339,32 @@ struct Model {
     library: library::Panel,
 }
 
+/// What draws the interface: the Direct3D 11 renderer (the old window,
+/// XRMIMIC_WINDOW=d3d11) or compushady's, in the canvas's command list.
+pub enum Paint {
+    D3d11(Renderer),
+    Gpu(xrmimic_ui::gpu::Renderer),
+}
+
+impl Paint {
+    fn text(&mut self) -> &mut dyn xrmimic_ui::Measure {
+        match self {
+            Paint::D3d11(r) => &mut r.text,
+            Paint::Gpu(r) => &mut r.text,
+        }
+    }
+
+    fn release(&mut self) {
+        match self {
+            Paint::D3d11(r) => r.release(),
+            Paint::Gpu(r) => r.release(),
+        }
+    }
+}
+
 pub struct Glass {
     hwnd: HWND,
-    renderer: Renderer,
+    renderer: Paint,
     st: State,
     model: Model,
     layers: Vec<Layer>,
@@ -363,8 +386,7 @@ pub unsafe fn dpi_aware() {
 
 impl Glass {
     /// Take the window over.
-    pub unsafe fn new(hwnd: HWND, device: &ID3D11Device, shared: Arc<Shared>, sim: Arc<Mutex<SimState>>) -> windows::core::Result<Glass> {
-        let renderer = Renderer::new(device)?;
+    pub unsafe fn new(hwnd: HWND, renderer: Paint, shared: Arc<Shared>, sim: Arc<Mutex<SimState>>) -> windows::core::Result<Glass> {
         win::dark_title(hwnd);
         let fixed: Option<f32> = std::env::var("XRMIMIC_TEST_SCALE").ok().and_then(|v| v.parse().ok());
         let scale = fixed.unwrap_or_else(|| (GetDpiForWindow(hwnd) as f32 / 96.0).max(0.5));
@@ -573,7 +595,7 @@ impl Glass {
         model.help ^= help;
         model.closing |= close;
         model.tick(time, &now);
-        let mut ui = Ui::new(&mut self.st, input, &mut self.renderer.text, size, LAYERS, time);
+        let mut ui = Ui::new(&mut self.st, input, self.renderer.text(), size, LAYERS, time);
         let picture = model.build(&mut ui, &now);
         let frame = ui.finish(TIPS);
         if let Some(t) = &frame.copy {
@@ -600,27 +622,62 @@ impl Glass {
 
     /// Draw what is behind the picture.
     pub fn under(&mut self, back: &ID3D11Texture2D, rtv: &ID3D11RenderTargetView) {
-        if let Err(e) = self.renderer.begin(back, self.scale) {
+        let Paint::D3d11(r) = &mut self.renderer else { return };
+        if let Err(e) = r.begin(back, self.scale) {
             xlog!("glass: no target: {e:?}");
             return;
         }
-        self.renderer.backdrop(rtv);
+        r.backdrop(rtv);
         if let Some(l) = self.layers.get(UNDER) {
-            self.renderer.layer(back, rtv, l, false);
+            r.layer(back, rtv, l, false);
+        }
+    }
+
+    /// How far the ambient light moves to the new picture this frame.
+    fn amount(&mut self) -> f32 {
+        let now = self.started.elapsed().as_secs_f64();
+        let dt = (now - std::mem::replace(&mut self.last, now)) as f32;
+        if self.still {
+            1.0
+        } else {
+            1.0 - (-dt / 0.25).exp()
         }
     }
 
     /// Draw the interface, the picture being there.
     pub fn over(&mut self, back: &ID3D11Texture2D, rtv: &ID3D11RenderTargetView) {
-        let now = self.started.elapsed().as_secs_f64();
-        let dt = (now - std::mem::replace(&mut self.last, now)) as f32;
+        let amount = self.amount();
+        let Paint::D3d11(r) = &mut self.renderer else { return };
         if let Some(p) = self.picture {
-            let amount = if self.still { 1.0 } else { 1.0 - (-dt / 0.25).exp() };
-            self.renderer.scene(back, p, amount);
+            r.scene(back, p, amount);
         }
         for (i, l) in self.layers.iter().enumerate().skip(BARS) {
-            self.renderer.layer(back, rtv, l, i >= NOTICES);
+            r.layer(back, rtv, l, i >= NOTICES);
         }
+    }
+
+    /// compushady: draw what is behind the picture on `canvas`, in `list`.
+    pub fn under_gpu(&mut self, list: &mut compushady::CommandList, canvas: &compushady::Texture) -> compushady::Result<()> {
+        let Paint::Gpu(r) = &mut self.renderer else { return Ok(()) };
+        r.begin(canvas, self.scale)?;
+        r.backdrop(list)?;
+        if let Some(l) = self.layers.get(UNDER) {
+            r.layer(list, l, false)?;
+        }
+        Ok(())
+    }
+
+    /// compushady: the interface, the picture being there.
+    pub fn over_gpu(&mut self, list: &mut compushady::CommandList) -> compushady::Result<()> {
+        let amount = self.amount();
+        let Paint::Gpu(r) = &mut self.renderer else { return Ok(()) };
+        if let Some(p) = self.picture {
+            r.scene(list, p, amount)?;
+        }
+        for (i, l) in self.layers.iter().enumerate().skip(BARS) {
+            r.layer(list, l, i >= NOTICES)?;
+        }
+        Ok(())
     }
 }
 

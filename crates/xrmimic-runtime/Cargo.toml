@@ -70,6 +70,14 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-# The probe of the window's hub import (examples/hub_import.rs).
-[target.'cfg(windows)'.dev-dependencies]
-compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["d3d12"] }
+# The headset window draws with compushady: D3D12 on Windows.
+[target.'cfg(windows)'.dependencies.compushady]
+git = "https://github.com/rdeioris/compushady"
+branch = "main"
+default-features = false
+features = ["d3d12"]
+
+# Its shaders are compiled here, at build time, and embedded (DXIL and
+# SPIR-V): the runtime runs inside browser sandboxes, where no compiler loads.
+[build-dependencies]
+compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["dxc", "dxc-download"] }
