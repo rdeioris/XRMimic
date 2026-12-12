@@ -157,7 +157,7 @@ profile would be handed to the running one, which keeps its old runtime.
 | R | that controller follows the head again |
 | P | take the headset off / put it back on (as the headset button in the bar) |
 | F9 | start / stop recording the user (as **Record** in the bar; see [Test scripts and recordings](#test-scripts-and-recordings)) |
-| Gamepad | sticks = the two thumbsticks, triggers, bumpers = grips, A/B/X/Y, Start = menu, d-pad walks and turns |
+| Gamepad | sticks = the two thumbsticks, triggers, bumpers = grips, A/B/X/Y, Start = menu, d-pad walks and turns (the first pad connected, any make; on Windows only while a window of the app's process has focus, the headset window included) |
 | F1 | every shortcut |
 | F6 | gives the keys to the interface (Tab, arrows, Enter) and back to the view |
 | Close the window | ends the app's session, after asking |
@@ -174,8 +174,8 @@ the active controller back to the head.
 as an orange bar down that hand's side of the view while it plays (wider and
 redder the stronger it is; a short pulse stays visible about 0.1 s), in the
 Input tab under each hand (its strength, how many were sent and the last
-one), in the Calls tab, and on the first XInput
-gamepad's motors (left motor, left hand). `XR_MIN_HAPTIC_DURATION` is a 10 ms
+one), in the Calls tab, and on the first gamepad's motors (strong motor,
+left hand). `XR_MIN_HAPTIC_DURATION` is a 10 ms
 pulse and `XR_INFINITE_DURATION` plays until `xrStopHapticFeedback` or the
 next pulse. The calls check what a runtime must: a vibration action, its set
 attached, a subaction path the action has, and a focused session (otherwise
@@ -710,8 +710,9 @@ keyboard controls, every layer composited, the Stereo, Centre, Depth and
 Reproject views, and `/v1/capture/window` reading it back. The app's frames
 reach it through images exported from the app's Vulkan device and opened by
 the window's on the same GPU. Not there on Linux: the camera and video
-passthrough picture (the backdrop is a plain colour), gamepads, rumble and the
-headset window in `xrmimic-server`. Opening a file uses `xdg-open`, deleting a
+passthrough picture (the backdrop is a plain colour). Gamepads need read access
+to `/dev/input/event*` (a desktop session's user has it; else the `input`
+group), and write access for rumble. Opening a file uses `xdg-open`, deleting a
 recording `gio trash`, and the window's settings live in
 `$XDG_CONFIG_HOME/XRMimic` (else `~/.config/XRMimic`).
 
@@ -944,7 +945,7 @@ On Linux the same steps apply (`target/release/xrmimic-server`, then
   runs headless, and the control API's `/v1/capture/eyes` and
   `/v1/capture/window` both answer with the eyes, read from the shared
   images (no layers, no Depth view).
-- Camera passthrough and gamepads stay Windows-only, as in-process. Whether
+- Camera passthrough stays Windows-only, as in-process. Whether
   Chrome's sandboxed XR process may reach the socket has not been tried.
 
 ## Vulkan apps on Windows
