@@ -46,7 +46,7 @@ pub fn rgba(size: u32) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba, info.width, info.height))
 }
 
-/// The icon nearest `size` pixels as a Windows icon (the D3D11 window's
+/// The icon nearest `size` pixels as a Windows icon (the selector's window
 /// class), or None if Windows refuses it.
 #[cfg(windows)]
 pub fn load(size: u32) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {

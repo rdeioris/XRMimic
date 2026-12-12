@@ -41,11 +41,11 @@ mod d3d;
 #[cfg(windows)]
 use d3d as gfx;
 // Vulkan: the whole backend on Linux; on Windows the app's side of it, its
-// frames taken on to the D3D11 window by vkd3d.
+// frames taken on to the D3D11 hub by vkd3d.
 mod vk;
 #[cfg(windows)]
 mod vkd3d;
-// D3D12 apps on Windows: their frames taken on to the D3D11 window.
+// D3D12 apps on Windows: their frames taken on to the D3D11 hub.
 #[cfg(windows)]
 mod d3d12;
 // OpenGL apps on Windows: the same, through WGL_NV_DX_interop2.
@@ -70,9 +70,6 @@ mod depthwatch;
 mod camera;
 mod passthrough;
 mod sceneinput;
-// The old Direct3D 11 window (XRMIMIC_WINDOW=d3d11).
-#[cfg(windows)]
-mod window;
 
 pub use exports::*;
 

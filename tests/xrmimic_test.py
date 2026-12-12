@@ -2540,9 +2540,6 @@ def child(test):
     # the caller's shell), but the same runtime as this process.
     env = {k: v for k, v in os.environ.items() if not k.startswith('XRMIMIC_')}
     env['XRMIMIC_TEST_DLL'] = DLL
-    # XRMIMIC_WINDOW=d3d11: the same tests against the old Direct3D 11 window.
-    if os.environ.get('XRMIMIC_WINDOW'):
-        env['XRMIMIC_WINDOW'] = os.environ['XRMIMIC_WINDOW']
     env.update(extra)
     env['XRMIMIC_LOG'] = os.path.join(work, 'xrmimic.log')
     env['XRMIMIC_CAPTURE'] = os.path.join(work, 'capture.bmp')

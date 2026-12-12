@@ -2,8 +2,7 @@
 //! starts and stops it.
 //!
 //! Windows: the window is always there (hidden with XRMIMIC_HIDDEN=1, its
-//! frames still drawn for the control API's pictures); XRMIMIC_WINDOW=d3d11
-//! is the old Direct3D 11 window (crate::window).
+//! frames still drawn for the control API's pictures).
 //!
 //! Linux: the window when there is a display, else none. Without a window
 //! the simulated user's thread (started by crate::headset) still moves the
@@ -17,8 +16,6 @@ use xrmimic_core::sim::SimState;
 
 enum Shown {
     Loop(crate::winloop::Window),
-    #[cfg(windows)]
-    D3d11(crate::window::Window),
     #[cfg(not(windows))]
     None,
 }
@@ -33,11 +30,9 @@ impl Window {
     /// window opens the frames on the same one.
     pub fn spawn(luid: (u32, i32), sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> Window {
         #[cfg(windows)]
-        let shown = if crate::window::d3d11() {
-            Shown::D3d11(crate::window::Window::spawn(luid, sim, shared.clone()))
-        } else {
-            Shown::Loop(crate::winloop::Window::spawn(luid, sim, shared.clone()))
-        };
+        removed_window();
+        #[cfg(windows)]
+        let shown = Shown::Loop(crate::winloop::Window::spawn(luid, sim, shared.clone()));
         // With the frame hub only: crate::vk::hub::wanted.
         #[cfg(not(windows))]
         let shown = if crate::vk::hub::wanted() {
@@ -53,10 +48,18 @@ impl Window {
         self.shared.stop.store(true, Ordering::SeqCst);
         match self.shown {
             Shown::Loop(w) => w.stop(),
-            #[cfg(windows)]
-            Shown::D3d11(w) => w.stop(),
             #[cfg(not(windows))]
             Shown::None => {}
         }
+    }
+}
+
+/// XRMIMIC_WINDOW=d3d11 asked for the Direct3D 11 window, which is gone:
+/// said once, and the window is the usual one.
+#[cfg(windows)]
+fn removed_window() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if std::env::var("XRMIMIC_WINDOW").is_ok_and(|v| v.eq_ignore_ascii_case("d3d11")) {
+        SAID.call_once(|| crate::xlog!("XRMIMIC_WINDOW=d3d11: the Direct3D 11 window was removed; opening the usual window"));
     }
 }

@@ -7,12 +7,7 @@
 use crate::xlog;
 use xrmimic_core::depthcheck::{scores, Decider, Vote};
 
-// The check drawn with Direct3D 11 (the old window, XRMIMIC_WINDOW=d3d11);
-// crate::canvas draws it with compushady.
-#[cfg(windows)]
-mod d3d11;
-#[cfg(windows)]
-pub use d3d11::{DepthWatch, EyeDepth};
+// crate::canvas draws the check with compushady.
 
 /// Grid cells per eye, a side.
 const G: u32 = 64;

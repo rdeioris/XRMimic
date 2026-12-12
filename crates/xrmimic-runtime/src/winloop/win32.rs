@@ -1,7 +1,7 @@
 //! What compushady's window lacks, on Windows, from its native handle: its
 //! place and size on a monitor, its smallest size, being shown without
 //! taking the focus (or off the screen, for tests), maximized, hidden, above
-//! the others. The old Direct3D 11 window uses some of it too.
+//! the others.
 
 use crate::xlog;
 use compushady::raw_window_handle::{HasWindowHandle, RawWindowHandle};

@@ -3,7 +3,7 @@
 //! creates them with the extensions listed here. Swapchain images are made
 //! on the app's device. On Linux this is the whole backend (it can read a
 //! submitted frame back for tests, `XRMIMIC_CAPTURE`); on Windows
-//! crate::vkd3d takes the frames on to the D3D11 window.
+//! crate::vkd3d takes the frames on to the D3D11 hub.
 #![cfg_attr(windows, allow(dead_code))]
 
 use crate::shared::Shared;
@@ -28,7 +28,7 @@ pub const EXTENSIONS: &[(&str, u32)] = &[
 ];
 
 /// XR_KHR_vulkan_enable: what the app must enable on the instance and device
-/// it creates (Windows: sharing frames with the D3D11 window).
+/// it creates (Windows: sharing frames with the D3D11 hub).
 #[cfg(windows)]
 const V1_INSTANCE_EXTENSIONS: &str =
     "VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities VK_KHR_get_physical_device_properties2";
@@ -506,7 +506,7 @@ unsafe extern "system" fn create_device(
         let exts: Vec<String> = (0..ci.enabled_extension_count as usize)
             .map(|i| CStr::from_ptr(*ci.pp_enabled_extension_names.add(i)).to_string_lossy().into_owned())
             .collect();
-        // Windows: what sharing frames with the D3D11 window takes.
+        // Windows: what sharing frames with the D3D11 hub takes.
         #[cfg(windows)]
         let mut own = windows_device_needs(ci, &exts);
         #[cfg(windows)]
@@ -546,7 +546,7 @@ unsafe extern "system" fn create_device(
     })
 }
 
-/// The app's device extensions plus the ones the D3D11 window needs, and
+/// The app's device extensions plus the ones the D3D11 hub needs, and
 /// timeline semaphores turned on (in the app's own feature struct if it
 /// chains one, else in one of ours put first).
 #[cfg(any(windows, target_os = "linux"))]

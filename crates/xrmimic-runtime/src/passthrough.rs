@@ -15,10 +15,6 @@ use crate::xlog;
 use std::time::{Duration, Instant};
 use xrmimic_core::math::{Fov, Pose};
 
-// The camera's picture on the D3D11 window's GPU (XRMIMIC_WINDOW=d3d11).
-#[cfg(windows)]
-mod d3d11;
-
 /// How long passthrough must be off before the camera closes.
 const LINGER: Duration = Duration::from_secs(2);
 
@@ -36,9 +32,6 @@ pub struct Passthrough {
     pending: Option<camera::Frame>,
     /// The size of the camera's pictures, once one came.
     size: Option<(u32, u32)>,
-    /// The picture on the D3D11 window's GPU.
-    #[cfg(windows)]
-    texture: Option<d3d11::CameraTexture>,
     label: String,
     /// Tangent of half the camera's horizontal field of view; None: fill each eye.
     tan_h: Option<f32>,
@@ -64,8 +57,6 @@ impl Passthrough {
             seq: 0,
             pending: None,
             size: None,
-            #[cfg(windows)]
-            texture: None,
             label: String::new(),
             tan_h: fov,
             mirror: std::env::var("XRMIMIC_PASSTHROUGH_MIRROR").is_ok_and(|v| v.trim() == "1"),
@@ -135,10 +126,6 @@ impl Passthrough {
     }
 
     fn forget(&mut self) {
-        #[cfg(windows)]
-        {
-            self.texture = None;
-        }
         self.size = None;
         self.pending = None;
     }

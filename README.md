@@ -351,8 +351,7 @@ the picture alone, filling the window, unless `XRMIMIC_TEST_CHROME=1`.
 The window is drawn with compushady on the app's GPU, on the same window loop
 on Windows and Linux, and keeps showing the app's frames while it is moved or
 resized. `XRMIMIC_HIDDEN=1` never shows it (Windows: it still draws, for the
-captures; Linux: the headset runs headless). `XRMIMIC_WINDOW=d3d11` opens the
-older Direct3D 11 window instead (Windows only), with the same interface.
+captures; Linux: the headset runs headless).
 
 ### Passthrough
 
@@ -1206,9 +1205,10 @@ action refused), STAGE's bounds, and that a controller put down by itself
   and its messages are in `pipe.rs`, the app's side in `remote.rs`, and the
   server's side in `server.rs`.
 - `crates/xrmimic-ui`: the kit the headset window's interface and the selector
-  are drawn with: theme, controls and text editing, which build anywhere, and
-  the Windows renderer (`win.rs`: shapes and glass in a D3D11 shader, text and
-  icons with Direct2D and DirectWrite).
+  are drawn with: theme, controls and text editing, which build anywhere, the
+  renderer (`gpu.rs`, with compushady), and the Win32 glue (`win.rs`: the
+  selector's messages, and a Direct3D 11 renderer the `compare` example
+  measures against).
 - `crates/xrmimic-launch`: the out-of-sandbox helper.
 - `crates/xrmimic-select`: the runtime selector (window and command line);
   the runtime list and registry code it shares with the headset window are in

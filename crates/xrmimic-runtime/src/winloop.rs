@@ -531,7 +531,7 @@ impl Open {
         if glass::wanted(snapshot.is_some()) {
             let made = xrmimic_ui::gpu::Renderer::new(&device)
                 .map_err(e)
-                .and_then(|r| glass::Glass::new(glass::Paint::Gpu(r), shared.clone(), sim.clone()));
+                .and_then(|r| glass::Glass::new(r, shared.clone(), sim.clone()));
             match made {
                 Ok(g) => glass = Some(g),
                 Err(err) => xlog!("glass interface failed, showing the picture alone: {err}"),

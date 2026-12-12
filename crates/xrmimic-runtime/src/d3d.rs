@@ -233,13 +233,12 @@ fn depth_formats(f: DXGI_FORMAT) -> Option<(DXGI_FORMAT, DXGI_FORMAT)> {
 /// D32_FLOAT_S8X24_UINT (Unity's 24-bit depth on D3D11), whose typeless
 /// format cannot be a shared texture, and upside-down ones (`flipped`). Their
 /// depth is drawn into an R32_FLOAT ring instead (sample 0 for MSAA). So is
-/// D16_UNORM and D24_UNORM_S8_UINT for the compushady window, which opens no
-/// shared depth texture (only R32_TYPELESS, as R32_FLOAT).
+/// D16_UNORM and D24_UNORM_S8_UINT: the window opens no shared depth texture
+/// (only R32_TYPELESS, as R32_FLOAT).
 fn depth_drawn(format: DXGI_FORMAT, sample_count: u32, flipped: bool) -> bool {
     flipped
         || sample_count > 1
-        || format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT
-        || (matches!(format, DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D24_UNORM_S8_UINT) && !crate::window::d3d11())
+        || matches!(format, DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_D24_UNORM_S8_UINT)
 }
 
 /// One quad layer as the window sees it: its own ring of shared textures

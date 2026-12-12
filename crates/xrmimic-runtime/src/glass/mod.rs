@@ -16,14 +16,9 @@ mod input;
 mod library;
 
 // The window the interface lives in: compushady's (winit) on every
-// platform, told by its thread (host); Windows' own parts, and the old
-// Direct3D 11 window's messages, in win.
+// platform, told by its thread (host).
 pub mod host;
 use host as platform;
-#[cfg(windows)]
-mod win;
-#[cfg(windows)]
-pub use win::{adopt, message};
 
 use crate::notify::{self, Act, Note};
 use crate::runtimes::{self, RuntimeEntry};
@@ -82,9 +77,6 @@ pub fn posed() -> bool {
 
 /// What the window's thread needs to know, and gathers for the next frame.
 struct Host {
-    /// The Direct3D 11 window that took the interface (glass::win), or 0.
-    #[cfg(windows)]
-    win32: isize,
     scale: f32,
     /// Tests: XRMIMIC_TEST_SCALE.
     fixed_scale: bool,
@@ -99,9 +91,6 @@ struct Host {
     modal: bool,
     /// The popover is open.
     pop: bool,
-    /// A press on the interface holds the mouse (the Direct3D 11 window).
-    #[cfg_attr(not(windows), allow(dead_code))]
-    grabbed: bool,
     cursor: Cursor,
     ask_close: bool,
     /// F1 was pressed; the window is asked to close.
@@ -119,7 +108,7 @@ fn host<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 
 // -------------------------------------------------------------- the model
 
-/// How the picture is shown (crate::window reads it every frame).
+/// How the picture is shown (the window reads it every frame).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Views {
     pub depth: bool,
@@ -185,34 +174,9 @@ struct Model {
     library: library::Panel,
 }
 
-/// What draws the interface: the Direct3D 11 renderer (the old window,
-/// XRMIMIC_WINDOW=d3d11) or compushady's, in the canvas's command list.
-pub enum Paint {
-    #[cfg(windows)]
-    D3d11(xrmimic_ui::win::Renderer),
-    Gpu(xrmimic_ui::gpu::Renderer),
-}
-
-impl Paint {
-    fn text(&mut self) -> &mut dyn xrmimic_ui::Measure {
-        match self {
-            #[cfg(windows)]
-            Paint::D3d11(r) => &mut r.text,
-            Paint::Gpu(r) => &mut r.text,
-        }
-    }
-
-    fn release(&mut self) {
-        match self {
-            #[cfg(windows)]
-            Paint::D3d11(r) => r.release(),
-            Paint::Gpu(r) => r.release(),
-        }
-    }
-}
-
 pub struct Glass {
-    renderer: Paint,
+    /// What draws the interface: compushady, in the canvas's command list.
+    renderer: xrmimic_ui::gpu::Renderer,
     st: State,
     model: Model,
     layers: Vec<Layer>,
@@ -229,7 +193,7 @@ pub struct Glass {
 
 impl Glass {
     /// Take the window's thread's window over.
-    pub fn new(renderer: Paint, shared: Arc<Shared>, sim: Arc<Mutex<SimState>>) -> platform::Result<Glass> {
+    pub fn new(renderer: xrmimic_ui::gpu::Renderer, shared: Arc<Shared>, sim: Arc<Mutex<SimState>>) -> platform::Result<Glass> {
         let fixed: Option<f32> = std::env::var("XRMIMIC_TEST_SCALE").ok().and_then(|v| v.parse().ok());
         let scale = fixed.unwrap_or_else(platform::scale);
         let set = settings::load();
@@ -243,8 +207,6 @@ impl Glass {
         }
         HOST.with(|h| {
             *h.borrow_mut() = Some(Host {
-                #[cfg(windows)]
-                win32: 0,
                 scale,
                 fixed_scale: fixed.is_some(),
                 events: host::Events::default(),
@@ -253,7 +215,6 @@ impl Glass {
                 keyboard: false,
                 modal: false,
                 pop: false,
-                grabbed: false,
                 cursor: Cursor::Arrow,
                 ask_close: false,
                 help: false,
@@ -406,7 +367,7 @@ impl Glass {
         model.help ^= help;
         model.closing |= close;
         model.tick(time, &now);
-        let mut ui = Ui::new(&mut self.st, input, self.renderer.text(), size, LAYERS, time);
+        let mut ui = Ui::new(&mut self.st, input, &mut self.renderer.text, size, LAYERS, time);
         let picture = model.build(&mut ui, &now);
         let frame = ui.finish(TIPS);
         if let Some(t) = &frame.copy {
@@ -443,9 +404,8 @@ impl Glass {
     }
 
     /// compushady: draw what is behind the picture on `canvas`, in `list`.
-    #[cfg_attr(not(windows), allow(irrefutable_let_patterns))]
     pub fn under_gpu(&mut self, list: &mut compushady::CommandList, canvas: &compushady::Texture) -> compushady::Result<()> {
-        let Paint::Gpu(r) = &mut self.renderer else { return Ok(()) };
+        let r = &mut self.renderer;
         r.begin(canvas, self.scale)?;
         r.backdrop(list)?;
         if let Some(l) = self.layers.get(UNDER) {
@@ -455,10 +415,9 @@ impl Glass {
     }
 
     /// compushady: the interface, the picture being there.
-    #[cfg_attr(not(windows), allow(irrefutable_let_patterns))]
     pub fn over_gpu(&mut self, list: &mut compushady::CommandList) -> compushady::Result<()> {
         let amount = self.amount();
-        let Paint::Gpu(r) = &mut self.renderer else { return Ok(()) };
+        let r = &mut self.renderer;
         if let Some(p) = self.picture {
             r.scene(list, p, amount)?;
         }

@@ -1,6 +1,6 @@
 //! Drawing the interface on Windows: shapes and glass in one shader (Direct3D
-//! 11), text and icons over them (Direct2D, DirectWrite); and the messages,
-//! clipboard and settings of the window it is in.
+//! 11), text and icons over them (Direct2D, DirectWrite); and the messages and
+//! settings of the window it is in.
 
 use crate::draw::*;
 use crate::svg::{self, Seg};
@@ -537,8 +537,8 @@ impl Renderer {
         }
     }
 
-    /// Let go of the back buffer (before the swapchain's ResizeBuffers).
-    pub fn release(&mut self) {
+    /// Let go of the back buffer.
+    fn release(&mut self) {
         unsafe { self.d2d.SetTarget(None) };
         self.target = None;
     }
@@ -921,13 +921,6 @@ impl Events {
         }
     }
 
-    /// WM_CHAR.
-    pub fn char(&mut self, c: u32) {
-        if let Some(c) = char::from_u32(c).filter(|c| !c.is_control()) {
-            self.input.typed.push(c);
-        }
-    }
-
     /// The button went up elsewhere (the window lost the mouse).
     pub fn lose(&mut self) {
         self.input.down = false;
@@ -967,53 +960,6 @@ pub fn set_cursor(c: Cursor) {
         if let Ok(h) = LoadCursorW(None, id) {
             SetCursor(Some(h));
         }
-    }
-}
-
-/// The clipboard's text.
-pub fn paste(hwnd: HWND) -> Option<String> {
-    use windows::Win32::System::DataExchange::*;
-    use windows::Win32::System::Memory::*;
-    unsafe {
-        OpenClipboard(Some(hwnd)).ok()?;
-        let text = GetClipboardData(CF_UNICODE).ok().and_then(|h| {
-            let h = HGLOBAL(h.0);
-            let p = GlobalLock(h) as *const u16;
-            if p.is_null() {
-                return None;
-            }
-            let most = GlobalSize(h) / 2;
-            let n = (0..most).take_while(|i| *p.add(*i) != 0).count();
-            let t = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
-            let _ = GlobalUnlock(h);
-            Some(t)
-        });
-        let _ = CloseClipboard();
-        text
-    }
-}
-
-const CF_UNICODE: u32 = 13;
-
-pub fn copy(hwnd: HWND, text: &str) {
-    use windows::Win32::System::DataExchange::*;
-    use windows::Win32::System::Memory::*;
-    let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    unsafe {
-        if OpenClipboard(Some(hwnd)).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
-            let p = GlobalLock(h) as *mut u16;
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
-                let _ = GlobalUnlock(h);
-                // The clipboard owns it now.
-                let _ = SetClipboardData(CF_UNICODE, Some(HANDLE(h.0)));
-            }
-        }
-        let _ = CloseClipboard();
     }
 }
 

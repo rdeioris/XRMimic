@@ -5,9 +5,6 @@
 //! asked for it (`Glass::wants_paste`, then `paste_text`). What the interface
 //! asks of the window waits for it the same way: text to copy (`take_copy`),
 //! and the headset and session buttons (`take_asks`).
-//!
-//! The old Direct3D 11 window (XRMIMIC_WINDOW=d3d11) is a Win32 window: its
-//! messages reach the interface through glass::win, the rest as here.
 
 use super::*;
 use std::cell::{Cell, RefCell};
@@ -47,9 +44,6 @@ pub struct Asks {
 pub struct Events {
     pub input: xrmimic_ui::ui::Input,
     app: xrmimic_ui::app::Events,
-    /// The Direct3D 11 window's messages (glass::win), when it is that one.
-    #[cfg(windows)]
-    pub(super) win: Option<xrmimic_ui::win::Events>,
 }
 
 impl Events {
@@ -70,15 +64,8 @@ impl Events {
 
     /// What waits, for the interface's frame; the next one starts.
     pub(super) fn take(&mut self) -> xrmimic_ui::ui::Input {
-        #[cfg(windows)]
-        let input = match &mut self.win {
-            Some(w) => &mut w.input,
-            None => &mut self.input,
-        };
-        #[cfg(not(windows))]
-        let input = &mut self.input;
-        let i = input.clone();
-        input.next();
+        let i = self.input.clone();
+        self.input.next();
         i
     }
 }
@@ -236,8 +223,46 @@ pub fn end_session() {
     ask(|a| a.end_session = true);
 }
 
+/// Open a file or folder as Explorer would.
 #[cfg(windows)]
-pub use super::win::{open, recycle};
+pub fn open(what: std::path::PathBuf, show: bool) {
+    use windows::core::{w, HSTRING};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    // Not on the window's thread: Windows may take its time.
+    std::thread::spawn(move || unsafe {
+        let path = HSTRING::from(what.as_os_str());
+        if show {
+            let args = HSTRING::from(format!("/select,\"{}\"", what.display()));
+            ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, None, SW_SHOWNORMAL);
+        } else {
+            ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL);
+        }
+    });
+}
+
+/// Move a file to the Recycle Bin.
+#[cfg(windows)]
+pub fn recycle(path: std::path::PathBuf) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::*;
+    // Not on the window's thread: Windows may take its time.
+    std::thread::spawn(move || {
+        // A list of one: two zeros end it.
+        let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(from.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
+            ..Default::default()
+        };
+        let r = unsafe { SHFileOperationW(&mut op) };
+        if r != 0 {
+            notify::post(Note::error("It was not deleted", format!("{}: error {r}", path.display())));
+        }
+    });
+}
 
 /// Open a file, or show it in its folder, with the desktop's own programs.
 #[cfg(not(windows))]
