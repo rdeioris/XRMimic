@@ -346,7 +346,7 @@ dependencies = [
 [[package]]
 name = "compushady"
 version = "1.0.0-alpha.3"
-source = "git+https://github.com/rdeioris/compushady?branch=xrmimic-gaps#500b8d6e0201d39835875de8406e77959a690868"
+source = "git+https://github.com/rdeioris/compushady?branch=main#f31a9119244444478c6ba8f21acdfb251a6cbc5d"
 dependencies = [
  "arboard",
  "ash",
