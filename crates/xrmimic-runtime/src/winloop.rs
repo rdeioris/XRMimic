@@ -277,11 +277,22 @@ struct Round {
     cursor: Option<xrmimic_ui::ui::Cursor>,
     /// The session was ended from the window.
     ended: bool,
+    /// The window is never shown (XRMIMIC_HIDDEN).
+    hidden: bool,
+    /// Where the picture was drawn last (x, y, w, h), and its blend mode.
+    picture: [f32; 4],
+    blend: String,
+    /// Window frames drawn.
+    passes: u64,
 }
 
 impl Round {
-    fn new(hwnd: isize) -> Round {
+    fn new(hwnd: isize, hidden: bool) -> Round {
         Round {
+            hidden,
+            picture: [0.0; 4],
+            blend: String::new(),
+            passes: 0,
             hwnd,
             scene: Scene::default(),
             presence: false,
@@ -429,18 +440,36 @@ impl Round {
         active: usize,
         image: impl Fn() -> Result<crate::shared::Image, String>,
     ) {
-        let views = std::mem::take(&mut *shared.view_request.lock().unwrap());
-        match glass.as_mut() {
-            Some(g) => g.request(views),
+        let ask = std::mem::take(&mut *shared.window_request.lock().unwrap());
+        self.passes += 1;
+        let passes = self.passes;
+        let state = match glass.as_mut() {
+            Some(g) => {
+                g.request(ask);
+                crate::shared::WindowState { picture: self.picture, blend: self.blend.clone(), passes, ..g.state(self.hidden) }
+            }
             None => {
                 let v = &mut self.views;
-                for (at, want) in [&mut v.depth, &mut v.centre, &mut v.reproject].into_iter().zip(views) {
+                for (at, want) in [(&mut v.depth, ask.depth), (&mut v.centre, ask.centre), (&mut v.reproject, ask.reproject), (&mut v.mask, ask.mask)] {
                     if let Some(on) = want {
                         *at = on;
                     }
                 }
+                crate::shared::WindowState {
+                    window: true,
+                    hidden: self.hidden,
+                    depth: v.depth,
+                    centre: v.centre,
+                    reproject: v.reproject,
+                    mask: v.mask,
+                    picture: self.picture,
+                    blend: self.blend.clone(),
+                    passes,
+                    ..Default::default()
+                }
             }
-        }
+        };
+        *shared.window_state.lock().unwrap() = Some(state);
         let waiting = std::mem::take(&mut *shared.window_requests.lock().unwrap());
         if !waiting.is_empty() {
             let image = image();
@@ -581,7 +610,7 @@ impl Open {
             id,
             canvas,
             glass,
-            round: Round::new(hwnd),
+            round: Round::new(hwnd, hidden),
             passthrough: Passthrough::new(),
             snapshot,
             hidden,
@@ -596,6 +625,7 @@ impl Open {
         drop(canvas);
         drop(glass);
         session.shared.window_up.store(false, Ordering::SeqCst);
+        *session.shared.window_state.lock().unwrap() = None;
         drop(session);
         id
     }
@@ -678,6 +708,8 @@ impl Open {
             }
             None => canvas::Stage { x: 0.0, y: 0.0, w: size.0 as f32, h: size.1 as f32 },
         };
+        round.picture = [stage.x, stage.y, stage.w, stage.h];
+        round.blend = passthrough.label().to_string();
         let drawn = (|| -> compushady::Result<bool> {
             let mut list = canvas.begin()?;
             let target = canvas.target().cloned().ok_or_else(|| compushady::Error::Value("no canvas".into()))?;
@@ -792,7 +824,7 @@ mod tests {
     fn window_events_drive_the_user() {
         let shared = Arc::new(Shared::default());
         let sim = Arc::new(Mutex::new(SimState::new(&crate::headset::device())));
-        let mut round = Round::new(0);
+        let mut round = Round::new(0, false);
         let key = |k: K, down: bool| event(EventKind::KEY, down as u32, k.0, (0.0, 0.0));
         let events = [
             key(K::W, true),

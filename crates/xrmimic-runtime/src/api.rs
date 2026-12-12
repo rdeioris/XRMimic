@@ -738,6 +738,8 @@ pub unsafe extern "system" fn destroy_session(session: xr::Session) -> xr::Resul
         if let Some(stop) = stop {
             stop();
         }
+        // A script sees its session end and writes its report before the app goes on (and exits).
+        crate::script::session_destroyed();
         xr::Result::SUCCESS
     })
 }

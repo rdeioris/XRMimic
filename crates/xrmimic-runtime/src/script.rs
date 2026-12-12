@@ -16,13 +16,19 @@
 //! - the user: `head(#{position, yaw, pitch})`, `eyes(#{yaw, pitch})`,
 //!   `presence(bool)`, `controller("right", #{trigger: 0.7, a: true})`,
 //!   `release("right")`, `put("left", #{position, orientation} | ())`,
-//!   `hands(bool)`, `device("index")`, `set_user(#{...})` (exact values, as
-//!   recordings write them); over frames: `turn(#{yaw, pitch}, frames)`,
-//!   `walk([dx, dy, dz], frames)`;
+//!   `hands(bool)`, `device("index" | "ipd_mm=70" | #{...})`, `set_user(#{...})`
+//!   (exact values, as recordings write them); over frames: `turn(#{yaw,
+//!   pitch}, frames)`, `walk([dx, dy, dz], frames)`;
+//! - the window's user: `key("w", true)`, `press("h")`, `drag("look", dx,
+//!   dy)`, `wheel(n)`, `release_keys()`, `active_hand("left")`; the window:
+//!   `views(#{depth, centre, reproject, mask})`, `window(#{panel, tab,
+//!   help})`, `close()`; `record("rec.rhai")`, `record_stop()`;
 //! - time: `frames(n)`, `frame()`, `wait_state("FOCUSED", timeout_ms)`,
 //!   `realtime()`, `stepped()`, `sleep(ms)`;
-//! - reading: `state()`, `pixel(eye, x, y)`, `capture("eyes.png")`,
-//!   `haptics("right")`, `called("xrSyncActions")`, `fps()`;
+//! - reading: `state()`, `states()`, `profile()`, `pixel(eye, x, y)`,
+//!   `eye_size()`, `capture("eyes.png")`, `window_pixel(x, y)`,
+//!   `window_size()`, `capture_window("w.png")`, `haptics("right")`,
+//!   `dpad("right")`, `called("xrSyncActions")`, `calls("xrEndFrame")`, `fps()`;
 //! - checks: `expect(cond, msg)`, `require(cond, msg)`, `near(a, b, tol)`, `log(msg)`;
 //! - hooks: `on("state" | "haptic" | "frame", |x| ...)`.
 //!
@@ -97,6 +103,16 @@ pub fn session_started() {
     });
 }
 
+/// A session was destroyed: a running script notices at its next step or
+/// wait; give it a moment to end and write its report, so an app that exits
+/// next does not cut it short.
+pub fn session_destroyed() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while RUNNING.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// XRMIMIC_SCRIPT_EXIT: ask the app to quit (as closing the window does);
 /// end the process if it fails (once the session is gone) or lingers.
 fn exit_after(passed: bool) {
@@ -105,8 +121,11 @@ fn exit_after(passed: bool) {
         c.request_close();
     }
     let deadline = Instant::now() + EXIT_GRACE;
+    // In xrmimic-server the app is in another process: once its session is
+    // gone there is nothing to wait for.
+    let server = crate::remote::IS_SERVER.load(Ordering::SeqCst);
     while Instant::now() < deadline {
-        if !passed && control::current().and_then(|s| s.info()).is_none() {
+        if (!passed || server) && control::current().and_then(|s| s.info()).is_none() {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -151,12 +170,10 @@ pub fn run_request(body: &Value) -> Result<Value, ApiError> {
 }
 
 /// Stop the running script (it ends at its next step or wait, as failed).
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn cancel() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub fn running() -> bool {
     RUNNING.load(Ordering::SeqCst)
 }
@@ -217,8 +234,9 @@ struct Ctx {
     seen_state: String,
     seen_haptics: [u64; 2],
     fps_mark: (Instant, u64),
-    /// The last capture, and the frame it is of (while the clock is held).
-    capture: Option<(u64, Arc<crate::shared::Image>)>,
+    /// The last capture of the eyes and of the window, and the frame each
+    /// is of (while the clock is held).
+    capture: [Option<(u64, Arc<crate::shared::Image>)>; 2],
     /// require() failed: the error that stops the script is not a second failure.
     required: bool,
 }
@@ -306,7 +324,7 @@ fn run(name: &str, source: Result<String, String>, base: Option<PathBuf>) -> Val
         seen_state: control::current().and_then(|s| s.info()).map(|i| i.state).unwrap_or_default(),
         seen_haptics: haptic_counts(),
         fps_mark: (Instant::now(), start_frame),
-        capture: None,
+        capture: [None, None],
         required: false,
     }));
     let result = source.and_then(|src| {
@@ -501,20 +519,22 @@ fn near(a: &Dynamic, b: &Dynamic, tol: f64) -> R<bool> {
     }
 }
 
-/// The eyes side by side as the app drew them: of the last frame it ended
-/// while the clock is held, else of the next frame.
-fn eyes_image(ctx: &Rc<RefCell<Ctx>>) -> R<Arc<crate::shared::Image>> {
+/// The eyes side by side as the app drew them (or the window: `window`): of
+/// the last frame it ended while the clock is held, else of the next frame.
+fn picture(ctx: &Rc<RefCell<Ctx>>, window: bool) -> R<Arc<crate::shared::Image>> {
     let held = ctx.borrow().held;
     let frame = frame_now();
+    let which = window as usize;
     if held {
-        if let Some((f, img)) = &ctx.borrow().capture {
+        if let Some((f, img)) = &ctx.borrow().capture[which] {
             if *f == frame {
                 return Ok(img.clone());
             }
         }
     }
     let timeout = Duration::from_secs(10);
-    let take = || control::capture(false, timeout).map_err(|e| err(format!("capture: {}", e.message())));
+    let what = if window { "capture_window" } else { "capture" };
+    let take = || control::capture(window, timeout).map_err(|e| err(format!("{what}: {}", e.message())));
     let mut img = take()?;
     if held {
         // The first answer may come from a window pass that began before the
@@ -522,8 +542,88 @@ fn eyes_image(ctx: &Rc<RefCell<Ctx>>) -> R<Arc<crate::shared::Image>> {
         img = take()?;
     }
     let img = Arc::new(img);
-    ctx.borrow_mut().capture = Some((frame, img.clone()));
+    ctx.borrow_mut().capture[which] = Some((frame, img.clone()));
     Ok(img)
+}
+
+fn eyes_image(ctx: &Rc<RefCell<Ctx>>) -> R<Arc<crate::shared::Image>> {
+    picture(ctx, false)
+}
+
+/// Write a picture as PNG (or BMP, by the extension); relative paths are
+/// the script's folder's.
+fn write_picture(ctx: &Rc<RefCell<Ctx>>, img: &crate::shared::Image, path: &str, what: &str) -> R<String> {
+    let p = resolve(ctx, path);
+    let bytes = if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bmp")) {
+        control::bmp_bytes(img)
+    } else {
+        control::png_bytes(img).map_err(err)?
+    };
+    std::fs::write(&p, bytes).map_err(|e| err(format!("{what}: {}: {e}", p.display())))?;
+    Ok(p.display().to_string())
+}
+
+/// A path as the script gives it: relative ones are in the script's folder.
+fn resolve(ctx: &Rc<RefCell<Ctx>>, path: &str) -> PathBuf {
+    let mut p = PathBuf::from(path);
+    if p.is_relative() {
+        if let Some(base) = &ctx.borrow().base {
+            p = base.join(p);
+        }
+    }
+    p
+}
+
+/// A device given as a map: settings lines, `preset` first (it loads the
+/// preset the other lines then change).
+fn device_lines(m: &Map) -> String {
+    let line = |k: &str, v: &Dynamic| {
+        let v = if v.is_string() { v.clone().into_string().unwrap_or_default() } else { v.to_string() };
+        format!("{k}={v}")
+    };
+    let preset = m.iter().filter(|(k, _)| k.as_str() == "preset");
+    let rest = m.iter().filter(|(k, _)| k.as_str() != "preset");
+    preset.chain(rest).map(|(k, v)| line(k.as_str(), v)).collect::<Vec<_>>().join("\n")
+}
+
+/// The window took what views() / window() asked (or there is no window to
+/// wait for, or a second went by).
+fn window_settles(ask: &Value) {
+    let Some(c) = control::current_control() else { return };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let Some(state) = c.window_state() else { return };
+        if !state.window {
+            return;
+        }
+        let have = serde_json::to_value(&state).unwrap_or_default();
+        let done = ask.as_object().is_none_or(|m| {
+            m.iter().all(|(k, v)| match k.as_str() {
+                "tab" => v.as_str().is_none_or(|t| have["tab"].as_str() == Some(&t.to_ascii_lowercase())),
+                _ => have[k] == *v,
+            })
+        });
+        if done {
+            // And drawn with it laid out (the picture's place follows a pass later).
+            let at = state.passes;
+            while Instant::now() < deadline && c.window_state().is_some_and(|s| s.passes < at + 2) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// `[r, g, b, a]` at (x, y) of the window's picture.
+fn window_pixel(ctx: &Rc<RefCell<Ctx>>, x: INT, y: INT) -> R<Array> {
+    let img = picture(ctx, true)?;
+    if x < 0 || y < 0 || x >= img.width as INT || y >= img.height as INT {
+        return Err(err(format!("window_pixel({x}, {y}): outside the window ({} x {})", img.width, img.height)));
+    }
+    let i = ((y * img.width as INT + x) * 4) as usize;
+    let p = &img.bgra[i..i + 4];
+    Ok([p[2], p[1], p[0], p[3]].iter().map(|v| Dynamic::from(*v as INT)).collect())
 }
 
 fn pixel(ctx: &Rc<RefCell<Ctx>>, eye: usize, x: INT, y: INT) -> R<Array> {
@@ -545,9 +645,19 @@ fn eye_index(e: &str) -> R<usize> {
     }
 }
 
+/// A line in the report and the log (`log(x)`).
+fn log_line(ctx: &Rc<RefCell<Ctx>>, s: String) {
+    xlog!("script: {s}");
+    ctx.borrow_mut().log.push(s);
+}
+
 /// The engine with XRMimic's functions over `ctx`.
 fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
     let mut e = Engine::new();
+    // `import "lib/probe" as probe;` reads lib/probe.rhai beside the script.
+    if let Some(base) = &ctx.borrow().base {
+        e.set_module_resolver(rhai::module_resolvers::FileModuleResolver::new_with_path(base));
+    }
     e.on_progress(|_| CANCEL.load(Ordering::SeqCst).then(|| STOPPED.into()));
     {
         let c = ctx.clone();
@@ -582,12 +692,64 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
     });
     e.register_fn("hands", |on: bool| -> R<()> { api("hands", json!({ "on": on })).map(|_| ()) });
     e.register_fn("device", |preset: &str| -> R<()> {
+        // Settings lines, as the Device tab saves them.
+        if preset.contains('=') {
+            return api("device", json!({ "settings": preset })).map(|_| ());
+        }
         // Already that device: leave its settings as they are.
         if crate::headset::device().preset.eq_ignore_ascii_case(preset) {
             return Ok(());
         }
         api("device", json!({ "preset": preset })).map(|_| ())
     });
+    e.register_fn("device", |m: Map| -> R<()> { api("device", json!({ "settings": device_lines(&m) })).map(|_| ()) });
+
+    // ------------------------------------------------ the window's user and the window
+    e.register_fn("key", |name: &str, down: bool| -> R<()> {
+        let k = if down { "down" } else { "up" };
+        api("keys", json!({ k: name })).map(|_| ())
+    });
+    e.register_fn("press", |name: &str| -> R<()> { api("keys", json!({ "press": name })).map(|_| ()) });
+    e.register_fn("release_keys", || -> R<()> { api("keys", json!({ "release_all": true })).map(|_| ()) });
+    e.register_fn("drag", |kind: &str, dx: Dynamic, dy: Dynamic| -> R<()> {
+        let (dx, dy) = (num(&dx).ok_or_else(|| err("drag: dx is a number"))?, num(&dy).ok_or_else(|| err("drag: dy is a number"))?);
+        api("keys", json!({ "drag": { "kind": kind, "dx": dx, "dy": dy } })).map(|_| ())
+    });
+    e.register_fn("wheel", |n: Dynamic| -> R<()> {
+        let n = num(&n).ok_or_else(|| err("wheel: notches, a number"))?;
+        api("keys", json!({ "wheel": n })).map(|_| ())
+    });
+    e.register_fn("active_hand", |hand: &str| -> R<()> { api("active_hand", json!({ "hand": hand_name(hand)? })).map(|_| ()) });
+    {
+        let c = ctx.clone();
+        e.register_fn("views", move |m: Map| -> R<()> {
+            let ask = to_json(&Dynamic::from_map(m))?;
+            api("views", ask.clone())?;
+            window_settles(&ask);
+            c.borrow_mut().capture[1] = None;
+            Ok(())
+        });
+    }
+    {
+        let c = ctx.clone();
+        e.register_fn("window", move |m: Map| -> R<()> {
+            let ask = to_json(&Dynamic::from_map(m))?;
+            api("window", ask.clone())?;
+            window_settles(&ask);
+            c.borrow_mut().capture[1] = None;
+            Ok(())
+        });
+    }
+    e.register_fn("close", || -> R<()> { api("close", json!({})).map(|_| ()) });
+    {
+        let c = ctx.clone();
+        e.register_fn("record", move |path: &str| -> R<String> {
+            let body = if path.is_empty() { json!({ "on": true }) } else { json!({ "on": true, "path": resolve(&c, path) }) };
+            Ok(api("record", body)?["path"].as_str().unwrap_or("").to_string())
+        });
+    }
+    e.register_fn("record", || -> R<String> { Ok(api("record", json!({ "on": true }))?["path"].as_str().unwrap_or("").to_string()) });
+    e.register_fn("record_stop", || -> R<Dynamic> { Ok(to_dyn(&api("record", json!({ "on": false }))?)) });
     e.register_fn("set_user", |m: Map| -> R<()> { api("user", to_json(&Dynamic::from_map(m))?).map(|_| ()) });
     {
         let c = ctx.clone();
@@ -643,11 +805,16 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
         let wait_state = move |nc: NativeCallContext, want: &str, timeout_ms: INT| -> R<bool> {
             let want = want.to_ascii_uppercase();
             let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+            // The states the session went through, kept after it ends: a
+            // state passed through quickly (STOPPING) still counts.
+            let control = control::current_control();
+            let seen = control.as_ref().map(|c| c.states().len()).unwrap_or(0);
             loop {
                 going()?;
                 let state = control::current().and_then(|s| s.info()).map(|i| i.state).unwrap_or_default();
                 poll_hooks(&nc, &c, None)?;
-                if state == want {
+                let passed = control.as_ref().is_some_and(|c| c.states().iter().skip(seen).any(|s| *s == want));
+                if state == want || passed {
                     return Ok(true);
                 }
                 if Instant::now() > deadline {
@@ -719,22 +886,55 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
         let c = ctx.clone();
         e.register_fn("capture", move |path: &str| -> R<String> {
             let img = eyes_image(&c)?;
-            let mut p = PathBuf::from(path);
-            if p.is_relative() {
-                if let Some(base) = &c.borrow().base {
-                    p = base.join(p);
-                }
-            }
-            let bytes = if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("bmp")) {
-                control::bmp_bytes(&img)
-            } else {
-                control::png_bytes(&img).map_err(err)?
-            };
-            std::fs::write(&p, bytes).map_err(|e| err(format!("capture: {}: {e}", p.display())))?;
-            Ok(p.display().to_string())
+            write_picture(&c, &img, path, "capture")
         });
     }
     e.register_fn("haptics", |hand: &str| -> R<Dynamic> { Ok(to_dyn(&haptics_json(hand_name(hand)?))) });
+    e.register_fn("states", || -> Array {
+        control::current_control().map(|c| c.states()).unwrap_or_default().into_iter().map(Dynamic::from).collect()
+    });
+    e.register_fn("profile", || -> String { control::state()["session"]["profile"].as_str().unwrap_or("").to_string() });
+    e.register_fn("dpad", |hand: &str| -> R<Map> {
+        let hand = hand_name(hand)?;
+        let mut out = Map::new();
+        for d in control::state()["session"]["dpad"].as_array().into_iter().flatten().filter(|d| d["hand"] == hand) {
+            let mut m = Map::new();
+            for k in ["up", "down", "left", "right", "center"] {
+                m.insert(k.into(), Dynamic::from(d[k].as_bool().unwrap_or(false)));
+            }
+            out.insert(d["input"].as_str().unwrap_or("").into(), Dynamic::from_map(m));
+        }
+        Ok(out)
+    });
+    e.register_fn("calls", |name: &str| -> Dynamic { to_dyn(&control::call("calls", &json!({ "name": name })).unwrap_or_default()["calls"]) });
+    e.register_fn("calls", |name: &str, n: INT| -> Dynamic {
+        to_dyn(&control::call("calls", &json!({ "name": name, "limit": n.max(0) })).unwrap_or_default()["calls"])
+    });
+    {
+        let c = ctx.clone();
+        e.register_fn("window_pixel", move |x: INT, y: INT| -> R<Array> { window_pixel(&c, x, y) });
+    }
+    {
+        let c = ctx.clone();
+        e.register_fn("window_size", move || -> R<Array> {
+            let img = picture(&c, true)?;
+            Ok(vec![Dynamic::from(img.width as INT), Dynamic::from(img.height as INT)])
+        });
+    }
+    {
+        let c = ctx.clone();
+        e.register_fn("eye_size", move || -> R<Array> {
+            let img = eyes_image(&c)?;
+            Ok(vec![Dynamic::from(img.width as INT / 2), Dynamic::from(img.height as INT)])
+        });
+    }
+    {
+        let c = ctx.clone();
+        e.register_fn("capture_window", move |path: &str| -> R<String> {
+            let img = picture(&c, true)?;
+            write_picture(&c, &img, path, "capture_window")
+        });
+    }
     e.register_fn("called", |name: &str| -> INT {
         crate::log::counts().into_iter().find(|(n, _)| *n == name).map(|(_, k)| k as INT).unwrap_or(0)
     });
@@ -782,13 +982,14 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
         let tol = num(&tol).ok_or_else(|| err("near: the tolerance is a number"))?;
         near(&a, &b, tol)
     });
+    // log(x) for any x (numbers too: not Rhai's logarithm).
     {
         let c = ctx.clone();
-        e.register_fn("log", move |msg: Dynamic| {
-            let s = msg.to_string();
-            xlog!("script: {s}");
-            c.borrow_mut().log.push(s);
-        });
+        e.register_fn("log", move |msg: Dynamic| log_line(&c, msg.to_string()));
+        let c = ctx.clone();
+        e.register_fn("log", move |x: FLOAT| log_line(&c, x.to_string()));
+        let c = ctx.clone();
+        e.register_fn("log", move |x: INT| log_line(&c, x.to_string()));
     }
 
     // ------------------------------------------------ hooks
@@ -820,7 +1021,7 @@ mod tests {
             seen_state: String::new(),
             seen_haptics: [0, 0],
             fps_mark: (Instant::now(), 0),
-            capture: None,
+            capture: [None, None],
             required: false,
         }));
         engine(&ctx).eval::<Dynamic>(src)

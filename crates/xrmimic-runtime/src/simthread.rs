@@ -90,7 +90,13 @@ impl Driver {
 
     /// One step of `dt` seconds with the input gathered since the last.
     pub fn step(&self, sim: &Mutex<SimState>, shared: &Shared, dt: f32) {
-        let (mut f, toggle) = shared.input.lock().unwrap().take();
+        let (mut f, mut toggle) = shared.input.lock().unwrap().take();
+        // The scene's keys and mouse as the control API drives them.
+        {
+            let (c, t) = shared.control_scene.lock().unwrap().frame(true);
+            crate::sceneinput::add_frame(&mut f, &c);
+            toggle |= t;
+        }
         let mut s = sim.lock().unwrap();
         if toggle {
             s.toggle_active_controller();

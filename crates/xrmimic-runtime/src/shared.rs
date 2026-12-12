@@ -159,9 +159,24 @@ pub struct Shared {
     pub stepped: AtomicBool,
     /// Frames held back or handed out by the control API (crate::headset).
     pub gate: Arc<crate::headset::FrameGate>,
-    /// Window views the control API asked for: Depth, Centre, Reproject.
+    /// What the control API asked of the window: its views and interface.
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub view_request: Mutex<[Option<bool>; 3]>,
+    pub window_request: Mutex<WindowRequest>,
+    /// What the window shows, as of its last frame (None: no window yet,
+    /// or it is gone).
+    pub window_state: Mutex<Option<WindowState>>,
+    /// The scene's keyboard and mouse as the control API holds and moves
+    /// them (crate::sceneinput), added to the window's.
+    pub control_scene: Mutex<crate::sceneinput::Scene>,
+    /// Each hand's haptics as they came, newest last (None: a stop), up to
+    /// [`HAPTIC_LOG`] of them.
+    pub haptic_log: Mutex<[std::collections::VecDeque<Option<xrmimic_core::haptics::Vibration>>; 2]>,
+    /// The session's states, in the order it went through them.
+    pub states: Mutex<Vec<String>>,
+    /// Linux without a window, while a script runs: the last frame's eyes
+    /// and window picture, for captures while the script holds the frames.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub last_pictures: Mutex<Option<(Image, Image)>>,
     /// Pictures the control API is waiting for: the next frame's eyes (both
     /// side by side) and the window.
     pub eye_requests: Mutex<Vec<std::sync::mpsc::Sender<Result<Image, String>>>>,
@@ -171,6 +186,47 @@ pub struct Shared {
     /// the graphics backend reads them back itself).
     #[cfg_attr(windows, allow(dead_code))]
     pub window_up: AtomicBool,
+}
+
+/// How many haptic events [`Shared::haptic_log`] keeps per hand.
+pub const HAPTIC_LOG: usize = 64;
+
+/// What the control API asks of the headset window (None: leave as it is).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowRequest {
+    pub depth: Option<bool>,
+    pub centre: Option<bool>,
+    pub reproject: Option<bool>,
+    /// The lens mask.
+    pub mask: Option<bool>,
+    /// The inspector panel, its tab (crate::glass's TABS), the shortcuts sheet.
+    pub panel: Option<bool>,
+    pub tab: Option<usize>,
+    pub help: Option<bool>,
+}
+
+/// What the headset window shows, for the control API's state.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct WindowState {
+    /// False: no window (Linux without a display); captures are the eyes,
+    /// and only the Depth view applies to them.
+    pub window: bool,
+    pub hidden: bool,
+    /// The glass interface is up (not when the picture fills the window).
+    pub interface: bool,
+    pub depth: bool,
+    pub centre: bool,
+    pub reproject: bool,
+    pub mask: bool,
+    pub panel: bool,
+    pub tab: String,
+    pub help: bool,
+    /// Where the app's picture is in the window: x, y, width, height (pixels).
+    pub picture: [f32; 4],
+    /// The blend mode the app submits, as the window's badge says it.
+    pub blend: String,
+    /// The window's own frames drawn so far (it draws while the app's wait).
+    pub passes: u64,
 }
 
 /// A picture: rows top down, 4 bytes a pixel (B, G, R, A).

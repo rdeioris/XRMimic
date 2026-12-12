@@ -18,13 +18,19 @@
 //! | `POST /v1/controller/{left,right}` `{input?, replace?, put?}` | hold inputs on a controller (merged into what is held unless `replace`); `put`: an aim pose `{position, orientation?}` to put it down at, or `null` to give it back to the head |
 //! | `POST /v1/hands` `{on}` | put the controllers down (tracked hands) or pick them up |
 //! | `POST /v1/device` `{preset?, settings?}` | a device preset, or settings lines as the Device tab saves them |
-//! | `POST /v1/views` `{depth?, centre?, reproject?}` | the window's views |
+//! | `POST /v1/views` `{depth?, centre?, reproject?, mask?}` | the window's views and lens mask |
+//! | `POST /v1/window` `{panel?, tab?, help?}` (and the views' keys) | the window's inspector panel, its tab (`input`, `device`, `calls`, `library`), the shortcuts sheet |
+//! | `POST /v1/keys` `{down?, up?, press?, release_all?, drag?, wheel?}` | the scene's keyboard and mouse, as the window's user has them: keys held or let go, pressed once; a drag `{kind, dx, dy}` (`look`, `pan`, `hand`, `hand_turn`), wheel notches |
+//! | `POST /v1/active_hand` `{hand}` | the hand the keyboard drives (Tab) |
+//! | `GET /v1/calls?name=&since=&limit=` | the OpenXR calls the app made (the Calls tab), newest last |
+//! | `POST /v1/close` | close the headset, as closing its window does: the app is asked to quit |
 //! | `POST /v1/clock` `{paused?, step?, wait?}` | hold frames back, allow `step` more, `wait` until they have ended |
 //! | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=` | until the app has ended frame N and/or the session is in that state |
 //! | `GET /v1/capture/eyes?format=png\|bmp` | the next frame's eyes side by side, as the app drew them |
 //! | `GET /v1/capture/window?format=png\|bmp` | the headset window (Windows) |
 //! | `POST /v1/user` `{head?, yaw?, pitch?, eyes?, present?, hands?, left?, right?}` | set the user exactly (what a recording's `set_user` lines do): head position, yaw and pitch, the eyes' `[yaw, pitch]`, worn, hands; per hand `{put?: pose\|null, input?}` |
 //! | `POST /v1/script` `{source? \| path?, async?}` | run a test script (crate::script); the report when it ends, or `{running}` at once with `async` |
+//! | `POST /v1/script/stop` | stop the running script (it ends failed, "stopped") |
 //! | `GET /v1/script` | whether a script runs, and the last report |
 //! | `POST /v1/record` `{on, path?}` | record the user as frames end; off: write the recording (a script) and return its path and text |
 //!
@@ -169,7 +175,7 @@ fn handle(request: &mut tiny_http::Request, token: Option<&str>) -> Reply {
         ("GET", "/v1/capture/eyes") => return capture_reply(&query, false),
         ("GET", "/v1/capture/window") => return capture_reply(&query, true),
         // GET: the query's values as JSON (numbers where they read as numbers).
-        ("GET", p) if p.starts_with("/v1/") && matches!(&p[4..], "state" | "wait" | "script") => {
+        ("GET", p) if p.starts_with("/v1/") && matches!(&p[4..], "state" | "wait" | "script" | "calls") => {
             let args: serde_json::Map<String, Value> = query
                 .iter()
                 .map(|(k, v)| (k.clone(), v.parse::<f64>().map(|n| json!(n)).unwrap_or_else(|_| json!(v))))
@@ -177,7 +183,7 @@ fn handle(request: &mut tiny_http::Request, token: Option<&str>) -> Reply {
             let op = if &p[4..] == "script" { "script/status" } else { &p[4..] };
             call(op, &Value::Object(args))
         }
-        ("POST", p) if p.starts_with("/v1/") && !matches!(&p[4..], "state" | "wait" | "script/status") => call(&p[4..], &body),
+        ("POST", p) if p.starts_with("/v1/") && !matches!(&p[4..], "state" | "wait" | "script/status" | "calls") => call(&p[4..], &body),
         _ => return error(404, format!("no {method} {path}; see GET /v1/state and the list in control.rs")),
     };
     match result {
@@ -220,10 +226,23 @@ pub fn call(op: &str, body: &Value) -> ApiResult {
             Ok(json!({ "ok": true, "hands": on }))
         }),
         "device" => set_device(body),
-        "views" => with_headset(|c| {
-            c.set_views([body["depth"].as_bool(), body["centre"].as_bool(), body["reproject"].as_bool()]);
+        "views" | "window" => with_headset(|c| window(c, body)),
+        "keys" => with_headset(|c| keys(c, body)),
+        "active_hand" => with_headset(|c| {
+            let hand = hand_of(body["hand"].as_str().unwrap_or(""))?;
+            c.set_active_hand(hand);
             Ok(json!({ "ok": true }))
         }),
+        "calls" => Ok(calls(body)),
+        "close" => with_headset(|c| {
+            c.request_close();
+            Ok(json!({ "ok": true }))
+        }),
+        "script/stop" => {
+            let running = crate::script::running();
+            crate::script::cancel();
+            Ok(json!({ "ok": true, "was_running": running }))
+        }
         "clock" => clock(body),
         "wait" => wait(body),
         "user" => with_headset(|c| set_user(c, body)),
@@ -465,6 +484,138 @@ fn set_controller(c: &dyn HeadsetControl, hand: usize, body: &Value) -> Result<V
     Ok(json!({ "ok": true, "aim": pose_json(&user.aim_pose(hand)), "input": input_json(&user.controllers[hand]) }))
 }
 
+/// `POST /v1/views`, `/v1/window`: what the window shows and how. Without
+/// a window (Linux, no display) only the Depth view means anything.
+fn window(c: &dyn HeadsetControl, body: &Value) -> Result<Value, String> {
+    let flag = |k: &str| -> Result<Option<bool>, String> {
+        match &body[k] {
+            Value::Null => Ok(None),
+            Value::Bool(b) => Ok(Some(*b)),
+            _ => Err(format!("{k}: true or false")),
+        }
+    };
+    let tab = match &body["tab"] {
+        Value::Null => None,
+        Value::String(t) => Some(
+            crate::glass::TABS
+                .iter()
+                .position(|n| n.eq_ignore_ascii_case(t))
+                .ok_or_else(|| format!("tab: input, device, calls or library, not {t:?}"))?,
+        ),
+        _ => return Err("tab: input, device, calls or library".into()),
+    };
+    let ask = crate::shared::WindowRequest {
+        depth: flag("depth")?,
+        centre: flag("centre")?,
+        reproject: flag("reproject")?,
+        mask: flag("mask")?,
+        panel: flag("panel")?,
+        tab,
+        help: flag("help")?,
+    };
+    if let Some(state) = c.window_state().filter(|s| !s.window) {
+        let wants = |o: Option<bool>| o == Some(true);
+        if wants(ask.centre) || wants(ask.reproject) || wants(ask.mask) || wants(ask.panel) || ask.tab.is_some() || wants(ask.help) {
+            return Err(format!(
+                "no headset window (headless): only the Depth view applies, to window captures (depth is {})",
+                if state.depth { "on" } else { "off" }
+            ));
+        }
+    }
+    c.request_window(ask);
+    Ok(json!({ "ok": true }))
+}
+
+/// `POST /v1/keys`: the scene's keyboard and mouse.
+fn keys(c: &dyn HeadsetControl, body: &Value) -> Result<Value, String> {
+    use crate::sceneinput::{Action, Drag, Key};
+    let names = |k: &str| -> Result<Vec<Key>, String> {
+        let list: Vec<&Value> = match &body[k] {
+            Value::Null => Vec::new(),
+            Value::String(_) => vec![&body[k]],
+            Value::Array(a) => a.iter().collect(),
+            _ => return Err(format!("{k}: a key name or a list of them")),
+        };
+        list.into_iter()
+            .map(|v| {
+                let n = v.as_str().unwrap_or("");
+                Key::from_name(n).ok_or_else(|| format!("{k}: no key {n:?} (w a s d q e i j k l f g m h p r 1 2 3 shift ctrl left right tab f9)"))
+            })
+            .collect()
+    };
+    let (down, up, press) = (names("down")?, names("up")?, names("press")?);
+    let drag = match &body["drag"] {
+        Value::Null => None,
+        d => {
+            let kind = d["kind"].as_str().unwrap_or("look");
+            let kind = Drag::from_name(kind).ok_or_else(|| format!("drag: kind look, pan, hand or hand_turn, not {kind:?}"))?;
+            Some((kind, f32_of(&d["dx"]).unwrap_or(0.0), f32_of(&d["dy"]).unwrap_or(0.0)))
+        }
+    };
+    let wheel = f32_of(&body["wheel"]);
+    let release_all = body["release_all"].as_bool().unwrap_or(false);
+    let mut held = Vec::new();
+    let actions = c.scene(&mut |scene| {
+        let mut acts = Vec::new();
+        if release_all {
+            scene.release_all();
+        }
+        for k in &up {
+            scene.key(*k, false, false);
+        }
+        for k in &down {
+            acts.extend(scene.key(*k, true, false));
+        }
+        for k in &press {
+            acts.extend(scene.key(*k, true, false));
+            scene.key(*k, false, false);
+        }
+        if let Some((kind, dx, dy)) = drag {
+            scene.drag_by(kind, dx, dy);
+        }
+        if let Some(n) = wheel {
+            scene.wheel(n);
+        }
+        held = scene.held();
+        acts
+    });
+    // The presses that act once, as the window carries them out.
+    for a in actions {
+        match a {
+            Action::ToggleHands => c.set_hands(!c.hands()),
+            Action::Presence => c.set_present(!c.user().user_present),
+            Action::Record => crate::record::toggle(),
+        }
+    }
+    Ok(json!({ "ok": true, "held": held }))
+}
+
+/// `GET /v1/calls {name?, since?, limit?}`: the OpenXR calls recorded
+/// (crate::trace; in the app's process), newest last.
+fn calls(body: &Value) -> Value {
+    let since = body["since"].as_f64().unwrap_or(0.0) as u64;
+    let limit = body["limit"].as_f64().map(|l| l as usize).unwrap_or(200);
+    let name = body["name"].as_str();
+    let all = crate::trace::since(since);
+    let last = all.last().map(|e| e.seq).unwrap_or(since);
+    let picked: Vec<Value> = all
+        .iter()
+        .filter(|e| name.is_none_or(|n| e.name == n))
+        .rev()
+        .take(limit)
+        .map(|e| {
+            json!({
+                "seq": e.seq, "t_ms": e.t_ms, "name": e.name, "args": e.args, "result": format!("{:?}", e.result),
+                "outs": e.outs, "per_frame": e.per_frame(),
+            })
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    json!({ "calls": picked, "last": last })
+}
+
 fn set_device(body: &Value) -> ApiResult {
     let mut d = headset::device();
     let mut problems = Vec::new();
@@ -569,9 +720,12 @@ pub fn state_name(s: xr::SessionState) -> &'static str {
 
 pub fn state() -> Value {
     let d = headset::device();
+    let fov = |f: xrmimic_core::math::Fov| [f.left, f.right, f.up, f.down];
     let device = json!({
-        "name": d.name, "preset": d.preset, "refresh_hz": d.default_refresh, "ipd": d.ipd,
-        "eye_size": [d.eye_width, d.eye_height], "play_area": d.play_area, "controllers": d.controllers,
+        "name": d.name, "preset": d.preset, "refresh_hz": d.default_refresh, "refresh_rates": d.refresh_rates,
+        "ipd": d.ipd, "eye_size": [d.eye_width, d.eye_height], "eye_height_m": d.eye_height_m,
+        "fov": [fov(d.fov(0)), fov(d.fov(1))], "vendor_id": d.vendor_id,
+        "play_area": d.play_area, "controllers": d.controllers, "extensions": d.extensions,
     });
     let none = json!({ "runtime": "XRMimic", "device": device, "session": null });
     let Some(session) = current() else { return none };
@@ -598,6 +752,21 @@ pub fn state() -> Value {
             })
         })
         .collect();
+    let log = control.haptic_log();
+    let vibration = |v: &Option<xrmimic_core::haptics::Vibration>| match v {
+        Some(v) => json!({ "amplitude": v.amplitude, "frequency": v.frequency, "duration_ns": v.duration_ns }),
+        None => json!({ "stop": true }),
+    };
+    let dpad: Vec<Value> = control
+        .dpad()
+        .iter()
+        .map(|(h, input, d)| {
+            json!({
+                "hand": if *h == LEFT { "left" } else { "right" }, "input": input,
+                "up": d[0], "down": d[1], "left": d[2], "right": d[3], "center": d[4],
+            })
+        })
+        .collect();
     let haptics: Vec<Value> = [LEFT, RIGHT]
         .iter()
         .map(|&i| {
@@ -609,6 +778,8 @@ pub fn state() -> Value {
                     "amplitude": v.amplitude, "frequency": v.frequency, "duration_ns": v.duration_ns,
                 })),
                 "count": hs.count,
+                "stops": log[i].iter().filter(|v| v.is_none()).count(),
+                "history": log[i].iter().map(vibration).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -621,6 +792,9 @@ pub fn state() -> Value {
             "frames_shown": info.shown, "app": info.app, "profile": info.profile, "bound": bound,
             "hands": control.hands(),
             "presence": user.user_present,
+            "states": control.states(),
+            "dpad": dpad,
+            "window": control.window_state(),
             "clock": { "stepped": stepped, "period_ns": period, "paused": paused, "allowed": allowed },
             "user": {
                 "present": user.user_present,
@@ -628,6 +802,7 @@ pub fn state() -> Value {
                 "yaw": user.yaw, "pitch": user.pitch,
                 "eyes": [pose_json(&user.eye_pose(0)), pose_json(&user.eye_pose(1))],
                 "gaze": gaze_json(&user),
+                "active_hand": if user.active_controller == LEFT { "left" } else { "right" },
                 "controllers": controllers,
             },
             "haptics": haptics,

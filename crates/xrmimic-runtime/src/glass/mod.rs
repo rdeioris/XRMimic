@@ -53,7 +53,7 @@ const SIDE_W: f32 = 400.0;
 /// The smallest the window's client area gets, in logical pixels.
 const SMALLEST: (f32, f32) = (980.0, 620.0);
 /// The inspector's tabs.
-const TABS: [&str; 4] = ["Input", "Device", "Calls", "Library"];
+pub const TABS: [&str; 4] = ["Input", "Device", "Calls", "Library"];
 const LIBRARY: usize = 3;
 
 /// The window has this interface (else the picture alone fills it: tests
@@ -306,13 +306,43 @@ impl Glass {
         self.model.views
     }
 
-    /// The control API's view switches: Depth, Centre, Reproject.
-    pub fn request(&mut self, want: [Option<bool>; 3]) {
-        let v = &mut self.model.views;
-        for (at, want) in [&mut v.depth, &mut v.centre, &mut v.reproject].into_iter().zip(want) {
+    /// What the control API asked: views, the panel and its tab, the shortcuts.
+    pub fn request(&mut self, ask: crate::shared::WindowRequest) {
+        let m = &mut self.model;
+        let v = &mut m.views;
+        for (at, want) in [(&mut v.depth, ask.depth), (&mut v.centre, ask.centre), (&mut v.reproject, ask.reproject), (&mut v.mask, ask.mask)] {
             if let Some(on) = want {
                 *at = on;
             }
+        }
+        if let Some(on) = ask.panel {
+            m.set.inspector = on;
+        }
+        if let Some(t) = ask.tab.filter(|t| *t < TABS.len()) {
+            m.set.inspector = true;
+            m.set.tab = t;
+        }
+        if let Some(on) = ask.help {
+            m.help = on;
+        }
+    }
+
+    /// What the window shows, for the control API.
+    pub fn state(&self, hidden: bool) -> crate::shared::WindowState {
+        let m = &self.model;
+        let v = m.views;
+        crate::shared::WindowState {
+            window: true,
+            hidden,
+            interface: true,
+            depth: v.depth,
+            centre: v.centre,
+            reproject: v.reproject,
+            mask: v.mask,
+            panel: m.set.inspector,
+            tab: TABS.get(m.set.tab).unwrap_or(&"").to_ascii_lowercase(),
+            help: m.help,
+            ..Default::default()
         }
     }
 

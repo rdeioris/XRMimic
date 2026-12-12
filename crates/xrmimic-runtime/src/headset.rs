@@ -19,7 +19,7 @@
 //! every time and as fast as the app renders. The control API can hold
 //! frames back and hand them out one by one ([`FrameGate`]).
 
-use crate::shared::{Image, Shared};
+use crate::shared::{Image, Shared, WindowRequest, WindowState};
 use crate::xlog;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
@@ -198,8 +198,21 @@ pub trait HeadsetControl: Send + Sync {
     fn hands(&self) -> bool;
     /// Each hand's haptics: (playing amplitude now, the last vibration, how many).
     fn haptics(&self, now: i64) -> [xrmimic_core::haptics::HapticState; 2];
-    /// Switch the window's views: Depth, Centre, Reproject (None: leave).
-    fn set_views(&self, views: [Option<bool>; 3]);
+    /// Each hand's haptics as they came, newest last (None: a stop).
+    fn haptic_log(&self) -> [Vec<Option<Vibration>>; 2];
+    /// The dpads the app read at its last sync: (hand, input, up/down/left/right/center).
+    fn dpad(&self) -> Vec<(usize, &'static str, [bool; 5])>;
+    /// The session's states so far, in order (kept after it ends).
+    fn states(&self) -> Vec<String>;
+    /// Ask the window for views and interface (what is None is left).
+    fn request_window(&self, ask: WindowRequest);
+    /// What the window shows (None: no window has drawn yet).
+    fn window_state(&self) -> Option<WindowState>;
+    /// The scene's keyboard and mouse as the control API drives them: `f`
+    /// presses, moves and lets go; the presses that act once come back.
+    fn scene(&self, f: &mut dyn FnMut(&mut crate::sceneinput::Scene) -> Vec<crate::sceneinput::Action>) -> Vec<crate::sceneinput::Action>;
+    /// The hand the keyboard drives.
+    fn set_active_hand(&self, hand: usize);
     /// The next frame's eyes side by side, as the app drew them.
     fn capture_eyes(&self, timeout: Duration) -> Result<Image, String>;
     /// The headset window as shown (Windows).
@@ -276,7 +289,12 @@ impl LocalHeadset {
 
 impl Headset for LocalHeadset {
     fn user(&self) -> SimState {
-        self.sim.lock().unwrap().clone()
+        // The eyes at the device's IPD now (with xrmimic-server the app's
+        // process locates the views, so eye_poses may not run here).
+        let ipd = device().ipd;
+        let mut sim = self.sim.lock().unwrap();
+        sim.ipd = ipd;
+        sim.clone()
     }
 
     fn eye_poses(&self) -> [Pose; 2] {
@@ -298,6 +316,13 @@ impl Headset for LocalHeadset {
     }
 
     fn haptic(&self, hand: usize, vibration: Option<Vibration>, now: i64) -> bool {
+        {
+            let mut log = self.shared.haptic_log.lock().unwrap();
+            if log[hand].len() >= crate::shared::HAPTIC_LOG {
+                log[hand].pop_front();
+            }
+            log[hand].push_back(vibration);
+        }
         let mut state = self.shared.haptics.lock().unwrap();
         let was_playing = state[hand].playing.is_some();
         match vibration {
@@ -359,6 +384,10 @@ impl Headset for LocalHeadset {
 
     fn report_state(&self, state: &str, _running: bool) {
         *self.shared.session_state.lock().unwrap() = state.to_string();
+        let mut states = self.shared.states.lock().unwrap();
+        if states.last().is_none_or(|s| s != state) {
+            states.push(state.to_string());
+        }
     }
 
     fn report_dpad(&self, dpad: Vec<(usize, &'static str, [bool; 5])>) {
@@ -396,6 +425,17 @@ struct LocalControl {
     shared: Arc<Shared>,
 }
 
+impl LocalControl {
+    /// No window to draw pictures between frames, and the frames are held
+    /// (a script steps them): the last frame's pictures (crate::vk keeps them).
+    fn held_pictures(&self) -> Option<(Image, Image)> {
+        if self.shared.window_up.load(Ordering::SeqCst) || self.shared.gate.status() != (true, 0) {
+            return None;
+        }
+        self.shared.last_pictures.lock().unwrap().clone()
+    }
+}
+
 /// Wait for a picture someone else makes, up to `timeout`.
 fn request_picture(
     queue: &Mutex<Vec<std::sync::mpsc::Sender<Result<Image, String>>>>,
@@ -409,7 +449,12 @@ fn request_picture(
 
 impl HeadsetControl for LocalControl {
     fn user(&self) -> SimState {
-        self.sim.lock().unwrap().clone()
+        // The eyes at the device's IPD now (with xrmimic-server the app's
+        // process locates the views, so eye_poses may not run here).
+        let ipd = device().ipd;
+        let mut sim = self.sim.lock().unwrap();
+        sim.ipd = ipd;
+        sim.clone()
     }
 
     fn held_inputs(&self) -> [ControllerInput; 2] {
@@ -471,22 +516,65 @@ impl HeadsetControl for LocalControl {
         *self.shared.haptics.lock().unwrap()
     }
 
-    fn set_views(&self, views: [Option<bool>; 3]) {
-        let mut v = self.shared.view_request.lock().unwrap();
-        for (slot, want) in v.iter_mut().zip(views) {
+    fn haptic_log(&self) -> [Vec<Option<Vibration>>; 2] {
+        let log = self.shared.haptic_log.lock().unwrap();
+        [log[0].iter().copied().collect(), log[1].iter().copied().collect()]
+    }
+
+    fn dpad(&self) -> Vec<(usize, &'static str, [bool; 5])> {
+        self.shared.dpad.lock().unwrap().clone()
+    }
+
+    fn states(&self) -> Vec<String> {
+        self.shared.states.lock().unwrap().clone()
+    }
+
+    fn request_window(&self, ask: WindowRequest) {
+        let mut guard = self.shared.window_request.lock().unwrap();
+        let r = &mut *guard;
+        let fields = [
+            (&mut r.depth, ask.depth),
+            (&mut r.centre, ask.centre),
+            (&mut r.reproject, ask.reproject),
+            (&mut r.mask, ask.mask),
+            (&mut r.panel, ask.panel),
+            (&mut r.help, ask.help),
+        ];
+        for (at, want) in fields {
             if want.is_some() {
-                *slot = want;
+                *at = want;
             }
+        }
+        if ask.tab.is_some() {
+            r.tab = ask.tab;
         }
     }
 
+    fn window_state(&self) -> Option<WindowState> {
+        self.shared.window_state.lock().unwrap().clone()
+    }
+
+    fn scene(&self, f: &mut dyn FnMut(&mut crate::sceneinput::Scene) -> Vec<crate::sceneinput::Action>) -> Vec<crate::sceneinput::Action> {
+        f(&mut self.shared.control_scene.lock().unwrap())
+    }
+
+    fn set_active_hand(&self, hand: usize) {
+        self.sim.lock().unwrap().active_controller = hand;
+    }
+
     fn capture_eyes(&self, timeout: Duration) -> Result<Image, String> {
+        if let Some((eyes, _)) = self.held_pictures() {
+            return Ok(eyes);
+        }
         request_picture(&self.shared.eye_requests, timeout, "frame")
     }
 
     // On Linux there is no window: the Vulkan side answers with the eyes, or
     // their depth while the Depth view is on.
     fn capture_window(&self, timeout: Duration) -> Result<Image, String> {
+        if let Some((_, window)) = self.held_pictures() {
+            return Ok(window);
+        }
         request_picture(&self.shared.window_requests, timeout, "window picture")
     }
 

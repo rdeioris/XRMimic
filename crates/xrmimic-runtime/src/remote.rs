@@ -341,7 +341,26 @@ impl HeadsetControl for NoControl {
     fn haptics(&self, _: i64) -> [HapticState; 2] {
         [HapticState::default(); 2]
     }
-    fn set_views(&self, _: [Option<bool>; 3]) {}
+    fn haptic_log(&self) -> [Vec<Option<Vibration>>; 2] {
+        [Vec::new(), Vec::new()]
+    }
+    fn dpad(&self) -> Vec<(usize, &'static str, [bool; 5])> {
+        Vec::new()
+    }
+    fn states(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn request_window(&self, _: crate::shared::WindowRequest) {}
+    fn window_state(&self) -> Option<crate::shared::WindowState> {
+        None
+    }
+    fn scene(
+        &self,
+        _: &mut dyn FnMut(&mut crate::sceneinput::Scene) -> Vec<crate::sceneinput::Action>,
+    ) -> Vec<crate::sceneinput::Action> {
+        Vec::new()
+    }
+    fn set_active_hand(&self, _: usize) {}
     fn capture_eyes(&self, _: Duration) -> Result<Image, String> {
         Err("the headset runs in xrmimic-server: use its control API".into())
     }

@@ -50,6 +50,79 @@ pub enum Key {
 
 const KEYS: usize = Key::F9 as usize + 1;
 
+impl Key {
+    /// A key by its name, as scripts and the control API give it: a letter
+    /// ("w"), a digit ("1"), "shift", "ctrl", "left", "right", "tab", "f9".
+    pub fn from_name(name: &str) -> Option<Key> {
+        use Key::*;
+        Some(match name.to_ascii_lowercase().as_str() {
+            "w" => W,
+            "a" => A,
+            "s" => S,
+            "d" => D,
+            "q" => Q,
+            "e" => E,
+            "i" => I,
+            "j" => J,
+            "k" => K,
+            "l" => L,
+            "f" => F,
+            "g" => G,
+            "m" => M,
+            "h" => H,
+            "p" => P,
+            "r" => R,
+            "1" => One,
+            "2" => Two,
+            "3" => Three,
+            "shift" => Shift,
+            "ctrl" | "control" => Ctrl,
+            "left" => Left,
+            "right" => Right,
+            "tab" => Tab,
+            "f9" => F9,
+            _ => return None,
+        })
+    }
+}
+
+impl Drag {
+    /// "look", "pan", "hand" (Ctrl + left drag), "hand_turn" (Ctrl + right drag).
+    pub fn from_name(name: &str) -> Option<Drag> {
+        Some(match name {
+            "look" => Drag::Look,
+            "pan" => Drag::Pan,
+            "hand" => Drag::Hand,
+            "hand_turn" => Drag::HandTurn,
+            _ => return None,
+        })
+    }
+}
+
+/// Add `more` to `into`: motion summed, held axes summed and kept in
+/// [-1, 1], presses and controllers combined.
+pub fn add_frame(into: &mut InputFrame, more: &InputFrame) {
+    into.mouse_dx += more.mouse_dx;
+    into.mouse_dy += more.mouse_dy;
+    into.pan_dx += more.pan_dx;
+    into.pan_dy += more.pan_dy;
+    into.zoom += more.zoom;
+    into.move_right = (into.move_right + more.move_right).clamp(-1.0, 1.0);
+    into.move_up = (into.move_up + more.move_up).clamp(-1.0, 1.0);
+    into.move_forward = (into.move_forward + more.move_forward).clamp(-1.0, 1.0);
+    into.sprint |= more.sprint;
+    into.turn_rate += more.turn_rate;
+    for (c, m) in into.controllers.iter_mut().zip(more.controllers) {
+        *c = c.merge(m);
+    }
+    into.hand_dx += more.hand_dx;
+    into.hand_dy += more.hand_dy;
+    into.hand_push += more.hand_push;
+    into.hand_turn_dx += more.hand_turn_dx;
+    into.hand_turn_dy += more.hand_turn_dy;
+    into.hand_reset |= more.hand_reset;
+}
+
 /// A press that does something once, for the window to carry out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -147,6 +220,33 @@ impl Scene {
         self.drag = None;
     }
 
+    /// A whole drag of (dx, dy) pixels at once, as a press, a move and a
+    /// release would make it (the control API's drags).
+    pub fn drag_by(&mut self, kind: Drag, dx: f32, dy: f32) {
+        let (to, i) = match kind {
+            Drag::Look => (&mut self.mouse[..], 0),
+            Drag::Pan => (&mut self.pan[..], 0),
+            Drag::Hand => (&mut self.hand[..], 0),
+            Drag::HandTurn => (&mut self.hand[..], 3),
+        };
+        to[i] += dx;
+        to[i + 1] += dy;
+    }
+
+    /// Let go of every key (the drag in progress ends too).
+    pub fn release_all(&mut self) {
+        self.lose();
+    }
+
+    /// The keys held, by name.
+    pub fn held(&self) -> Vec<&'static str> {
+        const NAMES: [&str; KEYS] = [
+            "w", "a", "s", "d", "q", "e", "i", "j", "k", "l", "f", "g", "m", "h", "p", "r", "1", "2", "3", "shift", "ctrl",
+            "left", "right", "tab", "f9",
+        ];
+        (0..KEYS).filter(|&i| self.keys[i]).map(|i| NAMES[i]).collect()
+    }
+
     /// A drag on the scene is going on.
     pub fn dragging(&self) -> bool {
         self.drag.is_some()
@@ -205,6 +305,37 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_and_drags_by_name() {
+        // Every name a script or the control API can hold comes back as itself.
+        let names = [
+            "w", "a", "s", "d", "q", "e", "i", "j", "k", "l", "f", "g", "m", "h", "p", "r", "1", "2", "3", "shift", "ctrl",
+            "left", "right", "tab", "f9",
+        ];
+        for n in names {
+            let mut s = Scene::default();
+            s.key(Key::from_name(n).unwrap_or_else(|| panic!("{n}")), true, false);
+            assert_eq!(s.held(), vec![n]);
+        }
+        assert_eq!(Key::from_name("Control"), Key::from_name("ctrl"));
+        assert!(Key::from_name("nokey").is_none());
+        let mut s = Scene::default();
+        s.key(Key::W, true, false);
+        s.drag_by(Drag::from_name("look").unwrap(), 10.0, -4.0);
+        s.drag_by(Drag::from_name("hand_turn").unwrap(), 2.0, 0.0);
+        assert!(Drag::from_name("spin").is_none());
+        let (f, _) = s.frame(true);
+        assert_eq!((f.mouse_dx, f.mouse_dy, f.hand_turn_dx, f.move_forward), (10.0, -4.0, 2.0, 1.0));
+        // The drag is taken by the frame; the key stays held until released.
+        let (f, _) = s.frame(true);
+        assert_eq!((f.mouse_dx, f.move_forward), (0.0, 1.0));
+        s.release_all();
+        assert!(s.held().is_empty());
+        let mut sum = InputFrame { move_forward: 1.0, ..Default::default() };
+        add_frame(&mut sum, &InputFrame { mouse_dx: 3.0, sprint: true, ..Default::default() });
+        assert_eq!((sum.move_forward, sum.mouse_dx, sum.sprint), (1.0, 3.0, true));
+    }
 
     #[test]
     fn drags_look_pan_and_move_the_hand() {

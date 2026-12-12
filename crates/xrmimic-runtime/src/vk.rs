@@ -1132,14 +1132,28 @@ impl SessionGfx {
         let eyes_shown = window && self.hub.is_some();
         #[cfg(not(target_os = "linux"))]
         let eyes_shown = false;
-        let views = if window { Default::default() } else { std::mem::take(&mut *self.shared.view_request.lock().unwrap()) };
-        if let Some(on) = views[0] {
-            self.depth_view = on;
+        if !window {
+            // No window: the Depth view is the only one, for window pictures.
+            let ask = std::mem::take(&mut *self.shared.window_request.lock().unwrap());
+            if let Some(on) = ask.depth {
+                self.depth_view = on;
+            }
+            *self.shared.window_state.lock().unwrap() =
+                Some(crate::shared::WindowState { window: false, hidden: true, depth: self.depth_view, ..Default::default() });
         }
         let eye_waiting = if eyes_shown { Vec::new() } else { std::mem::take(&mut *self.shared.eye_requests.lock().unwrap()) };
         let window_waiting = if window { Vec::new() } else { std::mem::take(&mut *self.shared.window_requests.lock().unwrap()) };
-        if !eye_waiting.is_empty() || !window_waiting.is_empty() {
+        // A script holding the frames asks for pictures between them: keep
+        // this frame's (crate::headset answers from them while frames wait).
+        let keep = !window && crate::script::running();
+        if !eye_waiting.is_empty() || !window_waiting.is_empty() || keep {
             let colour = unsafe { self.read_eyes(eyes) };
+            if keep {
+                if let Ok(c) = &colour {
+                    let picture = if self.depth_view { unsafe { self.read_depth_view(depths) }.unwrap_or_else(|_| c.clone()) } else { c.clone() };
+                    *self.shared.last_pictures.lock().unwrap() = Some((c.clone(), picture));
+                }
+            }
             for tx in eye_waiting {
                 let _ = tx.send(colour.clone());
             }
