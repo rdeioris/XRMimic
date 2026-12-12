@@ -1,5 +1,6 @@
 //! What the headset window remembers from one session to the next, in
-//! `%LOCALAPPDATA%\XRMimic\window.json`. Nothing is read or written in
+//! `%LOCALAPPDATA%\XRMimic\window.json` (Linux: `$XDG_CONFIG_HOME/XRMimic`,
+//! or `~/.config/XRMimic`). Nothing is read or written in
 //! automation (tests, scripts, the control API), so runs do not depend on
 //! what someone did by hand before.
 
@@ -55,9 +56,21 @@ pub fn folder() -> Option<PathBuf> {
     if automated() {
         return None;
     }
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("XRMimic");
+    let dir = base()?.join("XRMimic");
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
+}
+
+/// Where applications keep what they remember for the user.
+#[cfg(windows)]
+fn base() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?))
+}
+
+#[cfg(not(windows))]
+fn base() -> Option<PathBuf> {
+    let set = |v: &str| std::env::var_os(v).filter(|p| !p.is_empty()).map(PathBuf::from);
+    set("XDG_CONFIG_HOME").filter(|p| p.is_absolute()).or_else(|| Some(set("HOME")?.join(".config")))
 }
 
 fn file() -> Option<PathBuf> {

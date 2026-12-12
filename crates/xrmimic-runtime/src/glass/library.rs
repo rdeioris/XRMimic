@@ -92,7 +92,7 @@ impl Panel {
         ui.text(Rect::new(area.x, y, area.w - bw - 10.0, 30.0), &tail(&dir), Font::Mono, TEXT2);
         if ui.button(id.with(1), br, Some(Icon::Folder), "Open folder", Look::Plain, true).clicked {
             let _ = std::fs::create_dir_all(&dir);
-            open(dir, false);
+            platform::open(dir, false);
         }
         y += 42.0;
 
@@ -197,7 +197,7 @@ impl Panel {
             }
             if ui.button(rid.with(5), del, None, "Delete", Look::Danger, true).clicked {
                 self.delete = None;
-                recycle(f.path.clone());
+                platform::recycle(f.path.clone());
             }
             return h;
         }
@@ -271,7 +271,7 @@ fn file_name(p: &Path) -> String {
 /// A folder's last two names ("Documents\XRMimic").
 fn tail(p: &Path) -> String {
     let parts: Vec<_> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    parts[parts.len().saturating_sub(2)..].join("\\")
+    parts[parts.len().saturating_sub(2)..].join(std::path::MAIN_SEPARATOR_STR)
 }
 
 /// Give a recording another name, in the same folder.
@@ -314,28 +314,6 @@ fn ago(t: SystemTime) -> String {
     }
 }
 
-/// Move a file to the Recycle Bin.
-fn recycle(path: PathBuf) {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::*;
-    // Not on the window's thread: Windows may take its time.
-    std::thread::spawn(move || {
-        // A list of one: two zeros end it.
-        let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
-        let mut op = SHFILEOPSTRUCTW {
-            wFunc: FO_DELETE,
-            pFrom: PCWSTR(from.as_ptr()),
-            fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
-            ..Default::default()
-        };
-        let r = unsafe { SHFileOperationW(&mut op) };
-        if r != 0 {
-            notify::post(Note::error("It was not deleted", format!("{}: error {r}", path.display())));
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,12 +332,15 @@ mod tests {
         assert_eq!(t(130), "2 min ago");
         assert_eq!(t(3700), "1 hour ago");
         assert_eq!(t(3 * 86400), "3 days ago");
+        #[cfg(windows)]
         assert_eq!(tail(Path::new(r"C:\Users\x\Documents\XRMimic")), r"Documents\XRMimic");
+        #[cfg(not(windows))]
+        assert_eq!(tail(Path::new("/home/x/Documents/XRMimic")), "Documents/XRMimic");
     }
 
     #[test]
     fn a_new_name_is_a_name() {
-        let p = Path::new(r"C:\nowhere\a.rhai");
+        let p = Path::new(if cfg!(windows) { r"C:\nowhere\a.rhai" } else { "/nowhere/a.rhai" });
         assert!(rename(p, "").is_err());
         assert!(rename(p, r"..\b").is_err());
         assert!(rename(p, "a.rhai").is_ok(), "the name it has");

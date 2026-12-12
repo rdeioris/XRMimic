@@ -56,9 +56,11 @@ mod opengl;
 use vk as gfx;
 
 // The "headset": a desktop window on Windows, a headless thread on Linux.
-#[cfg(windows)]
+// The window's interface (glass), its picture (canvas, drawn with
+// compushady) and what they use are built on Linux too.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod settings;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod glass;
 #[cfg(windows)]
 mod devicetab;
@@ -69,14 +71,13 @@ mod handtrack;
 mod logview;
 #[cfg(windows)]
 mod window;
-// The window's picture, drawn with compushady.
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod canvas;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod depthwatch;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod camera;
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod passthrough;
 #[cfg(windows)]
 use window as ui;

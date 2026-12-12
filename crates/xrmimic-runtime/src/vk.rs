@@ -99,11 +99,97 @@ unsafe fn format_list(next: *const c_void) -> Vec<vk::Format> {
         .collect()
 }
 
-/// What the runtime and the headless headset thread exchange.
+/// One of the hub's shared images as the window sees it: a file descriptor
+/// of its memory (the runtime's; an import takes a dup() of it) and what an
+/// importer needs to make the image again.
 #[cfg(not(windows))]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Handle {
+    pub fd: i32,
+    pub width: u32,
+    pub height: u32,
+    /// The VkFormat.
+    pub format: i32,
+    /// Bytes of its dedicated allocation, and its memory type index.
+    pub size: u64,
+    pub memory_type: u32,
+}
+
+/// What the runtime and the window thread exchange about frames (the twin
+/// of crate::d3d's): file descriptors instead of NT handles, Vulkan formats
+/// instead of DXGI ones.
+#[cfg(not(windows))]
+#[derive(Default, Clone, Debug)]
+#[allow(dead_code)] // what the window reads (crate::canvas)
 pub struct Slot {
+    /// The ring of side-by-side images, and the timeline semaphore signalled
+    /// after each copy (-1: none, the copies were waited for on the CPU).
+    pub handles: Vec<Handle>,
+    pub fence: i32,
+    /// Ring slot holding the newest frame, and the semaphore value that marks it done.
+    pub latest: usize,
+    pub latest_value: u64,
+    pub generation: u64,
+    pub eye_w: u32,
+    pub eye_h: u32,
+    /// The VkFormat of the eyes' ring.
+    pub format: i32,
+    /// Frames submitted so far.
     pub frames: u64,
+    /// The newest frame's eye poses (STAGE space) and fields of view.
+    pub views: Vec<(xrmimic_core::math::Pose, xrmimic_core::math::Fov)>,
+    /// The newest frame's quad layers, in order.
+    pub quads: Vec<QuadSlot>,
+    /// The newest frame's depth buffers, one per eye that has one.
+    pub depth: Vec<DepthSlot>,
+    /// The newest frame's environment blend mode and projection-layer alpha.
+    pub blend: crate::shared::FrameBlend,
+    /// XR_VARJO_quad_views: the newest frame's focus views, if it sent them.
+    pub focus: Option<FocusSlot>,
+    /// The app's GPU (VkPhysicalDeviceIDProperties::deviceUUID): the window
+    /// opens its own device on it.
+    pub uuid: [u8; 16],
+    /// The queue families the images are shared across (CONCURRENT; empty:
+    /// EXCLUSIVE), the ones a compushady device on that GPU uses.
+    pub families: Vec<u32>,
+}
+
+/// The focus views of a quad-views frame: their own ring (same ring index
+/// and semaphore as the eyes), left then right side by side, each `eye_w` x
+/// `eye_h`, with their poses (STAGE) and fields of view.
+#[cfg(not(windows))]
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // what the window reads (crate::canvas)
+pub struct FocusSlot {
+    pub handles: Vec<Handle>,
+    pub generation: u64,
+    pub eye_w: u32,
+    pub eye_h: u32,
+    pub views: Vec<(xrmimic_core::math::Pose, xrmimic_core::math::Fov)>,
+}
+
+/// One eye's depth buffer: a ring of float (or unorm) images of the app's
+/// whole depth image, the VkFormat to read them as, the eye's rectangle in
+/// them (x, y, w, h) and how to read the values.
+#[cfg(not(windows))]
+#[derive(Clone, Debug)]
+pub struct DepthSlot {
+    pub eye: usize,
+    pub handles: Vec<Handle>,
+    pub generation: u64,
+    pub srv_format: i32,
+    pub rect: [i32; 4],
+    pub info: crate::shared::DepthInfo,
+}
+
+/// One quad layer: its own ring (same ring index and semaphore as the eyes)
+/// and where to draw it.
+#[cfg(not(windows))]
+#[derive(Clone, Debug)]
+pub struct QuadSlot {
+    pub handles: Vec<Handle>,
+    pub generation: u64,
+    pub meta: crate::shared::QuadMeta,
 }
 
 /// The app's vkGetInstanceProcAddr and the instance created for it, and the

@@ -135,7 +135,7 @@ impl Panel {
             let resp = ui.hit(key, head);
             ui.tip(resp, head, "Drive this hand with the keys (Tab)");
             if resp.clicked && now.active != hand {
-                crate::window::switch_hand();
+                platform::switch_hand();
             }
             ui.text(head, if hand == LEFT { "Left" } else { "Right" }, Font::Strong, TEXT);
             let (note, color) = match (placed[hand], active) {

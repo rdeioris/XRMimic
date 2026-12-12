@@ -24,9 +24,12 @@ rhai = { version = "1", features = ["serde", "f32_float"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The headset window's interface.
+# The headset window's interface (on Linux in a compushady window).
 [target.'cfg(windows)'.dependencies]
 xrmimic-ui = { path = "../xrmimic-ui" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+xrmimic-ui = { path = "../xrmimic-ui", features = ["app"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ash = "0.38"
@@ -76,6 +79,13 @@ git = "https://github.com/rdeioris/compushady"
 branch = "main"
 default-features = false
 features = ["d3d12"]
+
+# Vulkan on Linux, with its windows (winit) and clipboard.
+[target.'cfg(target_os = "linux")'.dependencies.compushady]
+git = "https://github.com/rdeioris/compushady"
+branch = "main"
+default-features = false
+features = ["vulkan", "utils-window"]
 
 # Its shaders are compiled here, at build time, and embedded (DXIL and
 # SPIR-V): the runtime runs inside browser sandboxes, where no compiler loads.

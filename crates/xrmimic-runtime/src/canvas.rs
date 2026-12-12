@@ -8,16 +8,27 @@
 //! App frames land in the hub (crate::gfx) as D3D11 textures shared by NT
 //! handle. The canvas opens them on its own D3D12 device, on the hub's
 //! adapter, and its queue waits on the hub's shared fence on the GPU before
-//! the frame that reads them: the CPU never waits for the app.
+//! the frame that reads them: the CPU never waits for the app. On Linux the
+//! hub's textures are Vulkan images shared by file descriptor, opened on a
+//! compushady Vulkan device on the app's GPU (crate::canvas::vulkan).
 
 use crate::gfx::{DepthSlot, Slot};
 use crate::xlog;
 use compushady::*;
 use std::collections::HashMap;
-use windows::core::Interface;
-use windows::Win32::Foundation::{HANDLE, LUID};
-use windows::Win32::Graphics::Direct3D12::*;
 use xrmimic_core::math::{Fov, Pose, Vec3};
+
+// How the hub's textures and fence are opened, and the window found.
+#[cfg(windows)]
+mod d3d12;
+#[cfg(windows)]
+use d3d12 as platform;
+#[cfg(target_os = "linux")]
+mod vulkan;
+#[cfg(target_os = "linux")]
+use vulkan as platform;
+#[cfg_attr(not(windows), allow(unused_imports))]
+pub use platform::device_on;
 
 mod blobs {
     include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
@@ -286,7 +297,8 @@ struct Mipped {
 struct Eyes {
     generation: u64,
     texs: Vec<Texture>,
-    fence: SharedTimeline,
+    /// None: the hub's copies are done before it says where they are.
+    fence: Option<SharedTimeline>,
     aspect: f32,
     /// The eyes are sRGB (or linear half floats): what is drawn from them
     /// goes through sRGB views.
@@ -349,7 +361,8 @@ pub struct Scene<'a> {
 
 pub struct Canvas {
     pub gpu: Gpu,
-    d12: ID3D12Device,
+    /// What opens the hub's textures here (crate::canvas::d3d12, ::vulkan).
+    native: platform::Native,
     display: raw_window_handle::RawDisplayHandle,
     window: raw_window_handle::RawWindowHandle,
     /// The canvas is copied into the acquired image in the frame's own
@@ -387,58 +400,6 @@ struct Timing {
 /// The marks: start, interface under, picture, interface over (the end).
 pub const MARKS: usize = 4;
 
-/// The compushady D3D12 device on the adapter of `luid` (nothing is created
-/// on the other adapters: a probe each costs the app's frames a stall).
-pub fn device_on(luid: LUID) -> Result<Device> {
-    let mut bytes = [0u8; 8];
-    bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
-    bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
-    Device::open(BackendKind::D3D12, bytes)
-}
-
-/// The compushady format of a DXGI one (compushady's are DXGI's numbers).
-fn format_of(dxgi: i32) -> Format {
-    Format(dxgi as u32)
-}
-
-/// A shared texture of the hub, opened here as `format` (its size, format
-/// and memory from the texture, when `size` is None).
-/// `typeless`: the texture may be its format's typeless one (R32_TYPELESS).
-unsafe fn import(device: &Device, d12: &ID3D12Device, handle: usize, format: Option<Format>, typeless: bool) -> Result<Texture> {
-    let mut r: Option<ID3D12Resource> = None;
-    d12.OpenSharedHandle(HANDLE(handle as _), &mut r).map_err(|e| Error::Value(format!("opening the shared handle: {e}")))?;
-    let r = r.ok_or_else(|| Error::Value("no resource".into()))?;
-    let d = r.GetDesc();
-    let (w, h) = (d.Width as u32, d.Height);
-    let format = format.unwrap_or(format_of(d.Format.0));
-    let bytes = d12.GetResourceAllocationInfo(0, &[d]).SizeInBytes;
-    // The handle stays the hub's: D3D12 opens it without taking it over.
-    let shared = SharedMemory {
-        version: SHARED_VERSION,
-        handle_type: SHARED_HANDLE_D3D12_RESOURCE,
-        handle: handle as u64,
-        size: bytes,
-        offset: 0,
-        dedicated: 1,
-        memory_type: u32::MAX,
-        dimension: 2,
-        width: w,
-        height: h,
-        depth: 1,
-        slices: 1,
-        mips: 1,
-        ..Default::default()
-    };
-    let typeless = typeless && d.Format.0 != format.0 as i32;
-    device.import_texture(&shared, TextureDesc::d2(w, h, format).with_mutable_format(typeless))
-}
-
-/// How a depth ring is opened: R32_FLOAT, over R32_TYPELESS (a D32_FLOAT
-/// copy) or an R32_FLOAT ring the hub drew (D16 and D24 depth, MSAA, turned).
-fn depth_format(srv_format: i32) -> Option<Format> {
-    (srv_format == 41).then_some(Format::R32_FLOAT)
-}
-
 /// Half of `vp` (one eye's), `e` = 0 left, 1 right.
 fn half(vp: Viewport, e: usize) -> Viewport {
     Viewport { x: vp.x + e as f32 * vp.width * 0.5, width: vp.width * 0.5, ..vp }
@@ -449,19 +410,18 @@ fn tans(f: Fov) -> [f32; 4] {
 }
 
 impl Canvas {
-    /// # Safety
-    /// `hwnd` must stay valid as long as the canvas.
-    pub unsafe fn new(device: &Device, hwnd: isize) -> Result<Canvas> {
-        use raw_window_handle::*;
-        let native = device.export_native()?;
-        let raw = native.handles[0] as *mut std::ffi::c_void;
-        let d12 = ID3D12Device::from_raw_borrowed(&raw).ok_or_else(|| Error::Value("no D3D12 device".into()))?.clone();
-        let h = std::num::NonZeroIsize::new(hwnd).ok_or_else(|| Error::Value("no window".into()))?;
+    /// The canvas for the window of `display` and `window`, on `device`.
+    fn make(
+        device: &Device,
+        native: platform::Native,
+        display: raw_window_handle::RawDisplayHandle,
+        window: raw_window_handle::RawWindowHandle,
+    ) -> Result<Canvas> {
         Ok(Canvas {
             gpu: Gpu::new(device)?,
-            d12,
-            display: RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
-            window: RawWindowHandle::Win32(Win32WindowHandle::new(h)),
+            native,
+            display,
+            window,
             swapchain: None,
             acquired: false,
             target: None,
@@ -521,12 +481,10 @@ impl Canvas {
             let open = || -> Result<Eyes> {
                 let mut texs = Vec::new();
                 for h in &slot.handles {
-                    texs.push(import(&device, &self.d12, *h, Some(format_of(slot.format)), false)?);
+                    texs.push(platform::import(&device, &self.native, h, Some(platform::format_of(slot.format)), false)?);
                 }
-                // The handle stays the hub's: the import does not take it over.
-                let shared = SharedFence { version: SHARED_FENCE_VERSION, handle_type: SHARED_FENCE_D3D12_FENCE, handle: slot.fence as u64 };
-                let fence = device.import_fence(&shared).map_err(|e| Error::Value(format!("opening the fence: {e}")))?;
-                let srgb_out = matches!(slot.format, 29 | 91 | 10);
+                let fence = platform::import_fence(&device, slot).map_err(|e| Error::Value(format!("opening the fence: {e}")))?;
+                let srgb_out = platform::srgb(slot.format);
                 Ok(Eyes {
                     generation: slot.generation,
                     texs,
@@ -547,17 +505,17 @@ impl Canvas {
                 }
             }
         }
-        let d12 = self.d12.clone();
+        let native = &self.native;
         let tried = &mut self.tried;
-        let ring = |tried: &mut std::collections::HashSet<u64>, handles: &[usize], generation: u64, format: Option<Format>, plane: bool, what: &str| {
-            open_ring(&device, &d12, tried, handles, generation, format, plane, what)
+        let ring = |tried: &mut std::collections::HashSet<u64>, handles: &[platform::Handle], generation: u64, format: Option<Format>, plane: bool, what: &str| {
+            open_ring(&device, native, tried, handles, generation, format, plane, what)
         };
         self.depth.resize_with(slot.depth.len(), || None);
         for (i, d) in slot.depth.iter().enumerate() {
             if self.depth[i].as_ref().map(|o| o.generation) == Some(d.generation) {
                 continue;
             }
-            let Some(format) = depth_format(d.srv_format) else {
+            let Some(format) = platform::depth_format(d.srv_format) else {
                 if tried.insert(d.generation) {
                     xlog!("depth buffer {i}: the window cannot read format {}", d.srv_format);
                 }
@@ -1033,8 +991,9 @@ impl Canvas {
         }
         // The GPU waits for the hub's frame only if it is not done yet (a wait
         // is one more thing on the queue, and the GPU counters charge for it).
-        if let (Some(value), Some(eyes)) = (self.wait.take().filter(|v| self.eyes.as_ref().is_some_and(|e| e.fence.value().is_ok_and(|done| done < *v))), &self.eyes) {
-            if let Err(e) = self.gpu.device.queue(QueueKind::Main).wait_shared(&eyes.fence, value) {
+        let fence = self.eyes.as_ref().and_then(|e| e.fence.as_ref());
+        if let (Some(value), Some(fence)) = (self.wait.take().filter(|v| fence.is_some_and(|f| f.value().is_ok_and(|done| done < *v))), fence) {
+            if let Err(e) = self.gpu.device.queue(QueueKind::Main).wait_shared(fence, value) {
                 xlog!("the window's queue could not wait for the frame: {e}");
             }
         }
@@ -1150,9 +1109,9 @@ pub fn centre_aspect(views: &[(Pose, Fov)]) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn open_ring(
     device: &Device,
-    d12: &ID3D12Device,
+    native: &platform::Native,
     tried: &mut std::collections::HashSet<u64>,
-    handles: &[usize],
+    handles: &[platform::Handle],
     generation: u64,
     format: Option<Format>,
     typeless: bool,
@@ -1163,7 +1122,7 @@ fn open_ring(
     }
     let mut texs = Vec::new();
     for h in handles {
-        match unsafe { import(device, d12, *h, format, typeless) } {
+        match unsafe { platform::import(device, native, h, format, typeless) } {
             Ok(t) => texs.push(t),
             Err(e) => {
                 xlog!("opening {what} failed: {e}");

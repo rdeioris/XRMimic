@@ -15,6 +15,19 @@ mod device;
 mod input;
 mod library;
 
+// The window the interface lives in: Win32 on Windows, a compushady (winit)
+// window on Linux.
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+use win as platform;
+#[cfg(windows)]
+pub use win::{dpi_aware, is, message};
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+use linux as platform;
+
 use crate::notify::{self, Act, Note};
 use crate::runtimes::{self, RuntimeEntry};
 use crate::settings::{self, Settings};
@@ -24,17 +37,10 @@ use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use windows::core::w;
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
-use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::*;
 use xrmimic_core::sim::{SimState, LEFT, RIGHT};
 use xrmimic_ui::draw::{rgb, rgba};
 use xrmimic_ui::theme::{Glass as Pane, *};
 use xrmimic_ui::ui::{Cursor, Look, Mods};
-use xrmimic_ui::win::{self, Events, Renderer};
 use xrmimic_ui::{Align, Color, Font, Icon, Id, Key, Layer, Rect, Resp, Shape, State, Ui};
 
 // The layers, bottom up. Under: drawn before the picture.
@@ -82,11 +88,12 @@ pub fn posed() -> bool {
 
 /// What the window procedure needs to know, and gathers for the next frame.
 struct Host {
-    hwnd: HWND,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    handle: platform::Handle,
     scale: f32,
     /// Tests: XRMIMIC_TEST_SCALE.
     fixed_scale: bool,
-    events: Events,
+    events: platform::Events,
     /// Where the interface is: the mouse there is not the scene's.
     rects: Vec<Rect>,
     /// A text field has the keys.
@@ -112,162 +119,6 @@ thread_local! {
 
 fn host<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
     HOST.with(|h| h.borrow_mut().as_mut().map(f))
-}
-
-/// This window has the glass interface.
-pub fn is(hwnd: HWND) -> bool {
-    host(|h| h.hwnd == hwnd).unwrap_or(false)
-}
-
-/// WM_MOUSELEAVE.
-const MOUSE_LEAVE: u32 = 0x02A3;
-
-/// The window procedure's first look at a message; None: the scene's.
-pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    if !is(hwnd) {
-        return None;
-    }
-    let done = Some(LRESULT(0));
-    match msg {
-        WM_MOUSEMOVE => {
-            // A drag on the scene does not touch the interface it crosses.
-            if !crate::window::dragging() {
-                host(|h| h.events.mouse(hwnd, msg, wp, lp, h.scale));
-            }
-            None
-        }
-        MOUSE_LEAVE => {
-            host(|h| h.events.mouse(hwnd, msg, wp, lp, h.scale));
-            done
-        }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-            let over = host(|h| {
-                let at = (lp.0 as i16 as f32 / h.scale, (lp.0 >> 16) as i16 as f32 / h.scale);
-                h.modal || h.rects.iter().any(|r| r.contains(at))
-            })?;
-            if over {
-                // First: coming to the front loses the keys once, and with
-                // them a press already noted.
-                let _ = SetFocus(Some(hwnd));
-                if msg == WM_LBUTTONDOWN {
-                    SetCapture(hwnd);
-                }
-            }
-            host(|h| {
-                h.events.mouse(hwnd, msg, wp, lp, h.scale);
-                h.grabbed = over && msg == WM_LBUTTONDOWN;
-            });
-            if over { done } else { None }
-        }
-        WM_LBUTTONUP => {
-            let grabbed = host(|h| {
-                h.events.mouse(hwnd, msg, wp, lp, h.scale);
-                std::mem::take(&mut h.grabbed)
-            })?;
-            if !grabbed {
-                return None;
-            }
-            let _ = ReleaseCapture();
-            done
-        }
-        // What ends a press; losing the keys does not.
-        WM_CAPTURECHANGED => {
-            host(|h| {
-                h.grabbed = false;
-                h.events.lose();
-            });
-            None
-        }
-        WM_MOUSEWHEEL => {
-            // This one's place is on the screen.
-            let mut p = POINT { x: lp.0 as i16 as i32, y: (lp.0 >> 16) as i16 as i32 };
-            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut p);
-            let over = host(|h| {
-                let p = (p.x as f32 / h.scale, p.y as f32 / h.scale);
-                let over = h.modal || h.rects.iter().any(|r| r.contains(p));
-                if over {
-                    h.events.input.mouse = Some(p);
-                    h.events.mouse(hwnd, msg, wp, lp, h.scale);
-                }
-                over
-            })?;
-            over.then_some(LRESULT(0))
-        }
-        WM_KEYDOWN => {
-            let vk = VIRTUAL_KEY((wp.0 & 0xff) as u16);
-            let ours = host(|h| match vk {
-                VK_F1 => {
-                    h.help = true;
-                    true
-                }
-                VK_F6 => {
-                    h.events.key(vk.0 as u32);
-                    true
-                }
-                // Recording works whatever has the keys.
-                VK_F9 => false,
-                _ if h.typing || h.modal => {
-                    h.events.key(vk.0 as u32);
-                    true
-                }
-                VK_ESCAPE if h.pop || h.keyboard => {
-                    h.events.key(vk.0 as u32);
-                    true
-                }
-                VK_TAB | VK_RETURN | VK_SPACE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if h.keyboard => {
-                    h.events.key(vk.0 as u32);
-                    true
-                }
-                _ => false,
-            })?;
-            ours.then_some(LRESULT(0))
-        }
-        WM_CHAR => {
-            host(|h| {
-                if h.typing {
-                    h.events.char(wp.0 as u32);
-                }
-            });
-            done
-        }
-        WM_SETCURSOR if (lp.0 & 0xffff) as u32 == HTCLIENT => {
-            win::set_cursor(host(|h| h.cursor).unwrap_or_default());
-            Some(LRESULT(1))
-        }
-        WM_ERASEBKGND => Some(LRESULT(1)),
-        WM_SIZE => {
-            if wp.0 as u32 != SIZE_MINIMIZED {
-                crate::window::resized((lp.0 & 0xffff) as u32, ((lp.0 >> 16) & 0xffff) as u32);
-            }
-            done
-        }
-        WM_DPICHANGED => {
-            host(|h| {
-                if !h.fixed_scale {
-                    h.scale = (wp.0 & 0xffff) as f32 / 96.0;
-                }
-            });
-            let r = *(lp.0 as *const RECT);
-            let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            done
-        }
-        WM_GETMINMAXINFO => {
-            let scale = host(|h| h.scale)?;
-            let m = &mut *(lp.0 as *mut MINMAXINFO);
-            m.ptMinTrackSize = POINT { x: (SMALLEST.0 * scale) as i32, y: (SMALLEST.1 * scale) as i32 };
-            // Photographs may be larger than the screen.
-            m.ptMaxTrackSize = POINT { x: 16384, y: 16384 };
-            done
-        }
-        WM_CLOSE => {
-            let ask = host(|h| {
-                h.close |= h.ask_close;
-                h.ask_close
-            })?;
-            ask.then_some(LRESULT(0))
-        }
-        _ => None,
-    }
 }
 
 // -------------------------------------------------------------- the model
@@ -314,7 +165,7 @@ struct Pop {
 
 /// What the interface shows and remembers.
 struct Model {
-    hwnd: HWND,
+    handle: platform::Handle,
     shared: Arc<Shared>,
     sim: Arc<Mutex<SimState>>,
     set: Settings,
@@ -342,13 +193,15 @@ struct Model {
 /// What draws the interface: the Direct3D 11 renderer (the old window,
 /// XRMIMIC_WINDOW=d3d11) or compushady's, in the canvas's command list.
 pub enum Paint {
-    D3d11(Renderer),
+    #[cfg(windows)]
+    D3d11(xrmimic_ui::win::Renderer),
     Gpu(xrmimic_ui::gpu::Renderer),
 }
 
 impl Paint {
     fn text(&mut self) -> &mut dyn xrmimic_ui::Measure {
         match self {
+            #[cfg(windows)]
             Paint::D3d11(r) => &mut r.text,
             Paint::Gpu(r) => &mut r.text,
         }
@@ -356,6 +209,7 @@ impl Paint {
 
     fn release(&mut self) {
         match self {
+            #[cfg(windows)]
             Paint::D3d11(r) => r.release(),
             Paint::Gpu(r) => r.release(),
         }
@@ -363,7 +217,7 @@ impl Paint {
 }
 
 pub struct Glass {
-    hwnd: HWND,
+    handle: platform::Handle,
     renderer: Paint,
     st: State,
     model: Model,
@@ -379,17 +233,12 @@ pub struct Glass {
     still: bool,
 }
 
-/// Before the window is made: its own pixels, sharp on any screen.
-pub unsafe fn dpi_aware() {
-    let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-}
-
 impl Glass {
     /// Take the window over.
-    pub unsafe fn new(hwnd: HWND, renderer: Paint, shared: Arc<Shared>, sim: Arc<Mutex<SimState>>) -> windows::core::Result<Glass> {
-        win::dark_title(hwnd);
+    pub unsafe fn new(handle: platform::Handle, renderer: Paint, shared: Arc<Shared>, sim: Arc<Mutex<SimState>>) -> platform::Result<Glass> {
+        platform::dress(handle);
         let fixed: Option<f32> = std::env::var("XRMIMIC_TEST_SCALE").ok().and_then(|v| v.parse().ok());
-        let scale = fixed.unwrap_or_else(|| (GetDpiForWindow(hwnd) as f32 / 96.0).max(0.5));
+        let scale = fixed.unwrap_or_else(|| platform::scale(handle));
         let set = settings::load();
         let on = |name: &str| std::env::var_os(name).is_some_and(|v| v != "0");
         let mut views = Views { mask: set.mask, reproject: set.reproject, ..Default::default() };
@@ -401,10 +250,10 @@ impl Glass {
         }
         HOST.with(|h| {
             *h.borrow_mut() = Some(Host {
-                hwnd,
+                handle,
                 scale,
                 fixed_scale: fixed.is_some(),
-                events: Events::default(),
+                events: platform::Events::default(),
                 rects: Vec::new(),
                 typing: false,
                 keyboard: false,
@@ -417,9 +266,9 @@ impl Glass {
                 close: false,
             })
         });
-        crate::inputtab::share(shared.clone());
+        platform::share(&shared);
         let mut model = Model {
-            hwnd,
+            handle,
             shared,
             sim,
             saved: set.clone(),
@@ -472,11 +321,11 @@ impl Glass {
         model.device.load();
         let mut st = State::default();
         let still = posed();
-        st.still = still || win::still();
-        st.opaque = win::opaque();
+        st.still = still || platform::still();
+        st.opaque = platform::opaque();
         xlog!("glass interface up (scale {scale})");
         Ok(Glass {
-            hwnd,
+            handle,
             renderer,
             st,
             model,
@@ -491,34 +340,10 @@ impl Glass {
         })
     }
 
-    /// Give the window its size: the one it had, or one that fits the screen.
-    /// `seen`: it goes on the screen (else it stays where it is).
-    pub unsafe fn place(&self, seen: bool) {
-        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
-        let mut m = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY);
-        let fits = seen && GetMonitorInfoW(monitor, &mut m).as_bool();
-        let work = m.rcWork;
-        let (mut w, mut h) = self.model.set.size.filter(|_| !posed()).unwrap_or((1440.0, 868.0));
-        if fits {
-            w = w.min((work.right - work.left) as f32 / self.scale * 0.96);
-            h = h.min((work.bottom - work.top) as f32 / self.scale * 0.92);
-        }
-        let (w, h) = (w.max(SMALLEST.0), h.max(SMALLEST.1));
-        let mut r = RECT { left: 0, top: 0, right: (w * self.scale) as i32, bottom: (h * self.scale) as i32 };
-        let style = WINDOW_STYLE(GetWindowLongW(self.hwnd, GWL_STYLE) as u32);
-        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), GetDpiForWindow(self.hwnd));
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let _ = SetWindowPos(self.hwnd, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        // All of it on the screen.
-        let mut at = RECT::default();
-        if fits && GetWindowRect(self.hwnd, &mut at).is_ok() {
-            let x = at.left.min(work.right - w).max(work.left);
-            let y = at.top.min(work.bottom - h).max(work.top);
-            if (x, y) != (at.left, at.top) {
-                let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        }
+    /// The interface asked for the clipboard's text (it reads it next frame).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn wants_paste(&self) -> bool {
+        self.want_paste
     }
 
     /// The window was maximized last time.
@@ -578,19 +403,16 @@ impl Glass {
         };
         self.scale = scale;
         if std::mem::take(&mut self.want_paste) {
-            input.paste = win::paste(self.hwnd);
+            input.paste = platform::paste(self.handle);
         }
         // Windows' own settings, now and then.
         if time - self.looks_at > 2.0 {
             self.looks_at = time;
-            self.st.still = self.still || win::still();
-            self.st.opaque = win::opaque();
+            self.st.still = self.still || platform::still();
+            self.st.opaque = platform::opaque();
         }
-        let mut r = RECT::default();
-        unsafe {
-            let _ = GetClientRect(self.hwnd, &mut r);
-        }
-        let size = (r.right.max(1) as f32 / scale, r.bottom.max(1) as f32 / scale);
+        let (w, h) = platform::client_size(self.handle);
+        let size = (w.max(1) as f32 / scale, h.max(1) as f32 / scale);
         let model = &mut self.model;
         model.help ^= help;
         model.closing |= close;
@@ -599,7 +421,7 @@ impl Glass {
         let picture = model.build(&mut ui, &now);
         let frame = ui.finish(TIPS);
         if let Some(t) = &frame.copy {
-            win::copy(self.hwnd, t);
+            platform::copy(self.handle, t);
         }
         self.want_paste = frame.want_paste;
         self.layers = frame.layers;
@@ -620,19 +442,6 @@ impl Glass {
         px
     }
 
-    /// Draw what is behind the picture.
-    pub fn under(&mut self, back: &ID3D11Texture2D, rtv: &ID3D11RenderTargetView) {
-        let Paint::D3d11(r) = &mut self.renderer else { return };
-        if let Err(e) = r.begin(back, self.scale) {
-            xlog!("glass: no target: {e:?}");
-            return;
-        }
-        r.backdrop(rtv);
-        if let Some(l) = self.layers.get(UNDER) {
-            r.layer(back, rtv, l, false);
-        }
-    }
-
     /// How far the ambient light moves to the new picture this frame.
     fn amount(&mut self) -> f32 {
         let now = self.started.elapsed().as_secs_f64();
@@ -644,19 +453,8 @@ impl Glass {
         }
     }
 
-    /// Draw the interface, the picture being there.
-    pub fn over(&mut self, back: &ID3D11Texture2D, rtv: &ID3D11RenderTargetView) {
-        let amount = self.amount();
-        let Paint::D3d11(r) = &mut self.renderer else { return };
-        if let Some(p) = self.picture {
-            r.scene(back, p, amount);
-        }
-        for (i, l) in self.layers.iter().enumerate().skip(BARS) {
-            r.layer(back, rtv, l, i >= NOTICES);
-        }
-    }
-
     /// compushady: draw what is behind the picture on `canvas`, in `list`.
+    #[cfg_attr(not(windows), allow(irrefutable_let_patterns))]
     pub fn under_gpu(&mut self, list: &mut compushady::CommandList, canvas: &compushady::Texture) -> compushady::Result<()> {
         let Paint::Gpu(r) = &mut self.renderer else { return Ok(()) };
         r.begin(canvas, self.scale)?;
@@ -668,6 +466,7 @@ impl Glass {
     }
 
     /// compushady: the interface, the picture being there.
+    #[cfg_attr(not(windows), allow(irrefutable_let_patterns))]
     pub fn over_gpu(&mut self, list: &mut compushady::CommandList) -> compushady::Result<()> {
         let amount = self.amount();
         let Paint::Gpu(r) = &mut self.renderer else { return Ok(()) };
@@ -725,22 +524,6 @@ fn chips(ui: &mut Ui, id: Id, area: Rect, items: &[(&str, Look)], h: f32, gap: f
     (picked, if items.is_empty() { area.y } else { y + h })
 }
 
-/// Open a file or folder as Explorer would.
-fn open(what: std::path::PathBuf, show: bool) {
-    use windows::core::HSTRING;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    // Not on the window's thread: Windows may take its time.
-    std::thread::spawn(move || unsafe {
-        let path = HSTRING::from(what.as_os_str());
-        if show {
-            let args = HSTRING::from(format!("/select,\"{}\"", what.display()));
-            ShellExecuteW(None, w!("open"), w!("explorer.exe"), &args, None, SW_SHOWNORMAL);
-        } else {
-            ShellExecuteW(None, w!("open"), &path, None, None, SW_SHOWNORMAL);
-        }
-    });
-}
-
 fn clock(secs: u64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
@@ -775,11 +558,9 @@ impl Model {
 
     /// Keep what should be there next time.
     fn remember(&mut self, size: (f32, f32)) {
-        unsafe {
-            self.set.maximized = IsZoomed(self.hwnd).as_bool();
-            if !self.set.maximized && !IsIconic(self.hwnd).as_bool() {
-                self.set.size = Some((size.0.round(), size.1.round()));
-            }
+        self.set.maximized = platform::zoomed(self.handle);
+        if !self.set.maximized && !platform::iconic(self.handle) {
+            self.set.size = Some((size.0.round(), size.1.round()));
         }
         self.set.mask = self.views.mask;
         self.set.reproject = self.views.reproject;
@@ -792,8 +573,8 @@ impl Model {
                 self.set.tab = LIBRARY;
                 self.library.replay(&path);
             }
-            Act::Show(path) => open(path, true),
-            Act::Log => open(crate::log::path(), false),
+            Act::Show(path) => platform::open(path, true),
+            Act::Log => platform::open(crate::log::path(), false),
         }
     }
 
@@ -1036,7 +817,7 @@ impl Model {
             (Look::Amber, "Put the headset on (P)")
         };
         if button(ui, "presence", Icon::Headset, look, tip) {
-            crate::window::toggle_presence();
+            platform::toggle_presence();
         }
         let look = if self.set.inspector { Look::Strong } else { Look::Bare };
         if button(ui, "inspector", Icon::Sidebar, look, "Inspector: input, device, calls, library") {
@@ -1120,7 +901,7 @@ impl Model {
         let tips = ["The keys drive the left hand (Tab)", "The keys drive the right hand (Tab)"];
         let on = (rgba(0x2D8CFF, 0.30), ICE_TEXT);
         if ui.segmented(Id::of("hand"), seg, &["L", "R"], now.active, on, &tips).is_some() {
-            crate::window::switch_hand();
+            platform::switch_hand();
         }
         let mut x = seg.right() + 14.0;
         if !text.is_empty() {
@@ -1306,7 +1087,7 @@ impl Model {
             y += 26.0;
         }
         if ui.button(id.with(3), Rect::new(x, y, w, 32.0), None, "Open log file", Look::Plain, true).clicked {
-            open(crate::log::path(), false);
+            platform::open(crate::log::path(), false);
         }
         y += 32.0 + 14.0;
         ui.set_tall(id, y - r.y);
@@ -1354,7 +1135,7 @@ impl Model {
             if ui.button(id.with(3), go, None, "End session", Look::Danger, true).clicked || enter {
                 self.closing = false;
                 self.set.ask_close &= !self.never_ask;
-                unsafe { crate::window::end_session(self.hwnd) };
+                platform::end_session(self.handle);
             }
         } else if self.help {
             if ui.shortcuts(Id::of("shortcuts"), &crate::shortcuts::KEYS) {
