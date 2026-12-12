@@ -24,15 +24,10 @@ rhai = { version = "1", features = ["serde", "f32_float"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The headset window's interface (on Linux in a compushady window).
-[target.'cfg(windows)'.dependencies]
-xrmimic-ui = { path = "../xrmimic-ui" }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-xrmimic-ui = { path = "../xrmimic-ui", features = ["app"] }
-
+# The headset window's interface, in a compushady (winit) window.
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ash = "0.38"
+xrmimic-ui = { path = "../xrmimic-ui", features = ["app"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
@@ -73,12 +68,13 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-# The headset window draws with compushady: D3D12 on Windows.
+# The headset window draws with compushady: D3D12 on Windows, with its
+# windows (winit) and clipboard.
 [target.'cfg(windows)'.dependencies.compushady]
 git = "https://github.com/rdeioris/compushady"
 branch = "main"
 default-features = false
-features = ["d3d12"]
+features = ["d3d12", "utils-window"]
 
 # Vulkan on Linux, with its windows (winit) and clipboard.
 [target.'cfg(target_os = "linux")'.dependencies.compushady]

@@ -1,6 +1,9 @@
-//! The "headset": a desktop window on its own thread and its own D3D11 device.
-//! It shows the latest submitted frame (both eyes side by side) and turns
-//! mouse, keyboard and gamepad input into the simulated user's motion.
+//! The old "headset" window (XRMIMIC_WINDOW=d3d11): a Win32 window on its own
+//! thread and its own D3D11 device. It shows the latest submitted frame (both
+//! eyes side by side), with the glass interface around it (or the picture
+//! alone, for tests photographing it), and turns mouse and keyboard input
+//! into the simulated user's motion. The headset window is crate::winloop's;
+//! this one stays until it is removed.
 
 use crate::passthrough::Passthrough;
 use crate::shared::Shared;
@@ -22,11 +25,8 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Input::XboxController::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use crate::runtimes::{self, RuntimeEntry};
-use windows::core::HSTRING;
-use windows::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, HBRUSH};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use xrmimic_core::sim::{ControllerInput, InputFrame, SimState, LEFT, RIGHT};
 
 pub struct Window {
@@ -43,7 +43,7 @@ impl Window {
             .name("xrmimic-window".into())
             .spawn(move || {
                 let luid = LUID { LowPart: luid.0, HighPart: luid.1 };
-                let r = if d3d11() { run_d3d11(luid, sim, s) } else { run(luid, sim, s) };
+                let r = run_d3d11(luid, sim, s);
                 if let Err(e) = r {
                     xlog!("window thread failed: {e:?}");
                 }
@@ -60,8 +60,8 @@ impl Window {
     }
 }
 
-/// XRMIMIC_WINDOW=d3d11: the window as it was, drawn with Direct3D 11 (else
-/// with compushady, crate::canvas).
+/// XRMIMIC_WINDOW=d3d11: this window, drawn with Direct3D 11 (else
+/// crate::winloop's, drawn with compushady, crate::canvas).
 pub(crate) fn d3d11() -> bool {
     std::env::var("XRMIMIC_WINDOW").is_ok_and(|v| v.eq_ignore_ascii_case("d3d11"))
 }
@@ -90,12 +90,7 @@ struct WinInput {
     drag: Option<(Drag, i32, i32)>,
     toggle: bool,
     resized: Option<(u32, u32)>,
-    /// The runtime list is open (so a selection is a deliberate choice).
-    dropped: bool,
-    /// Runtime picked from the list, by index.
-    choose: Option<usize>,
-    refresh: bool,
-    /// Take the headset off or put it back on (the toolbar button, P).
+    /// Take the headset off or put it back on (P, the interface's button).
     presence: bool,
 }
 
@@ -113,9 +108,6 @@ impl Default for WinInput {
             drag: None,
             toggle: false,
             resized: None,
-            dropped: false,
-            choose: None,
-            refresh: false,
             presence: false,
         }
     }
@@ -123,21 +115,6 @@ impl Default for WinInput {
 
 /// MK_CONTROL in a mouse message's wParam: Ctrl is held.
 const MK_CONTROL: usize = 0x0008;
-/// Height of the strip above the eye view that holds the runtime list.
-const TOOLBAR: i32 = 34;
-const ID_COMBO: usize = 100;
-const ID_DEPTH: usize = 101;
-const ID_CENTRE: usize = 102;
-const ID_PANEL: usize = 103;
-const ID_REPROJECT: usize = 104;
-/// "Take off" / "Put on" (XR_EXT_user_presence).
-const ID_PRESENCE: usize = 120;
-/// Width of the toolbar's Take off / Put on button.
-const PRESENCE_W: i32 = 70;
-/// "Record" / "Stop rec": record the user as a script (crate::record); F9 too.
-const ID_RECORD: usize = 121;
-const RECORD_W: i32 = 70;
-const ID_MASK: usize = 110;
 /// Quad views: the width of the soft edge where a focus view blends into its
 /// context view, as a fraction of the inset (the shader's fe.y).
 const FOCUS_EDGE: f32 = 0.06;
@@ -145,57 +122,9 @@ const FOCUS_EDGE: f32 = 0.06;
 /// corners (the shader's `mv` array) and how dark it leaves what it covers.
 const MASK_VERTICES: usize = xrmimic_core::mask::SEGMENTS * 6;
 const _: () = assert!(MASK_VERTICES == 384, "the shader's mv[384]");
-/// Width of the toolbar's blend-mode label.
-const BLEND_LABEL_W: i32 = 250;
-/// Width of the panel on the right that holds the Logs, Device and Input tabs.
-const PANEL_W: i32 = 600;
-const BS_AUTOCHECKBOX: u32 = 0x0003;
-const BM_GETCHECK: u32 = 0x00F0;
-const BM_SETCHECK: u32 = 0x00F1;
-const WM_RUNTIME_SWITCHED: u32 = WM_APP + 1;
-const CBS_DROPDOWNLIST: u32 = 0x0003;
-const CB_ADDSTRING: u32 = 0x0143;
-const CB_GETCURSEL: u32 = 0x0147;
-const CB_RESETCONTENT: u32 = 0x014B;
-const CB_SETCURSEL: u32 = 0x014E;
-const CBN_SELCHANGE: u32 = 1;
-const CBN_DROPDOWN: u32 = 7;
-const CBN_CLOSEUP: u32 = 8;
-const CBN_SELENDOK: u32 = 9;
-
-#[derive(Clone, Copy)]
-struct Hwnds {
-    frame: HWND,
-    view: HWND,
-    combo: HWND,
-    depth: HWND,
-    centre: HWND,
-    reproject: HWND,
-    /// Dim what the visibility mask hides (XR_KHR_visibility_mask).
-    mask: HWND,
-    panel: HWND,
-    /// The frame's blend mode: "Opaque", or where passthrough comes from.
-    blend_label: HWND,
-    /// Take the headset off / put it on.
-    presence: HWND,
-    /// Start or stop a recording.
-    record: HWND,
-}
-
 thread_local! {
     static INPUT: RefCell<WinInput> = RefCell::new(WinInput::default());
     static SHARED: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
-    static HWNDS: RefCell<Option<Hwnds>> = const { RefCell::new(None) };
-    static ENTRIES: RefCell<Vec<RuntimeEntry>> = const { RefCell::new(Vec::new()) };
-    /// The frame's client size, for laying out again when the panel toggles.
-    static FRAME_SIZE: RefCell<(i32, i32)> = const { RefCell::new((0, 0)) };
-}
-
-/// Keys go back to the headset view (WASD), e.g. after a click in the panel.
-pub(crate) unsafe fn focus_view() {
-    if let Some(h) = hwnds() {
-        let _ = SetFocus(Some(h.view));
-    }
 }
 
 /// A drag on the scene is going on.
@@ -203,19 +132,9 @@ pub(crate) fn dragging() -> bool {
     with_input(|i| i.drag.is_some())
 }
 
-/// The picture's window has this size now.
+/// The window has this size now.
 pub(crate) fn resized(w: u32, h: u32) {
     with_input(|i| i.resized = Some((w, h)));
-}
-
-/// The keys drive the other hand.
-pub(crate) fn switch_hand() {
-    with_input(|i| i.toggle = true);
-}
-
-/// Take the headset off or put it back on.
-pub(crate) fn toggle_presence() {
-    with_input(|i| i.presence = true);
 }
 
 /// Closing the headset ends the session; the runtime destroys the window
@@ -228,58 +147,6 @@ pub(crate) unsafe fn end_session(hwnd: HWND) {
     });
     let _ = ShowWindow(hwnd, SW_HIDE);
     end_drag();
-}
-
-unsafe fn panel_on() -> bool {
-    hwnds().is_some_and(|h| SendMessageW(h.panel, BM_GETCHECK, None, None).0 == 1)
-}
-
-/// The headset view on the left, always shown, with the runtime list and its
-/// checkboxes above it; the panel (Logs, Device, Input tabs) on the right.
-unsafe fn layout_frame(w: i32, h: i32) {
-    let Some(hw) = hwnds() else { return };
-    FRAME_SIZE.with(|f| *f.borrow_mut() = (w, h));
-    let on = panel_on();
-    let panel_w = if on { PANEL_W.min(w - 240).max(0) } else { 0 };
-    let view_w = (w - panel_w).max(1);
-    let _ = MoveWindow(hw.view, 0, TOOLBAR, view_w, (h - TOOLBAR).max(1), true);
-    // Right to left: Panel, Centre, Depth, Reproject, Mask, Take off, Record, the blend label.
-    let _ = MoveWindow(hw.combo, 8, 6, (view_w - 8 - 416 - PRESENCE_W - RECORD_W - BLEND_LABEL_W).max(120), 320, true);
-    let _ = MoveWindow(hw.blend_label, view_w - 404 - PRESENCE_W - RECORD_W - BLEND_LABEL_W, 10, BLEND_LABEL_W, 18, true);
-    let _ = MoveWindow(hw.record, view_w - 398 - PRESENCE_W - RECORD_W, 6, RECORD_W, 24, true);
-    let _ = MoveWindow(hw.presence, view_w - 392 - PRESENCE_W, 6, PRESENCE_W, 24, true);
-    let _ = MoveWindow(hw.mask, view_w - 384, 8, 58, 20, true);
-    let _ = MoveWindow(hw.reproject, view_w - 322, 8, 82, 20, true);
-    let _ = MoveWindow(hw.depth, view_w - 236, 8, 64, 20, true);
-    let _ = MoveWindow(hw.centre, view_w - 166, 8, 70, 20, true);
-    let _ = MoveWindow(hw.panel, view_w - 90, 8, 80, 20, true);
-    crate::logview::layout(view_w, panel_w, h, TOOLBAR);
-    crate::devicetab::layout(view_w, panel_w, h, TOOLBAR);
-    crate::inputtab::layout(view_w, panel_w, h, TOOLBAR);
-    crate::logview::show_tabs(on);
-    show_tab(if on { crate::logview::current_tab() } else { usize::MAX });
-}
-
-fn hwnds() -> Option<Hwnds> {
-    HWNDS.with(|h| *h.borrow())
-}
-
-/// Refill the runtime list and select the system's active runtime.
-unsafe fn fill_combo() {
-    let Some(h) = hwnds() else { return };
-    let entries = runtimes::list();
-    SendMessageW(h.combo, CB_RESETCONTENT, None, None);
-    let mut active = None;
-    for (i, e) in entries.iter().enumerate() {
-        let label = HSTRING::from(e.label().as_str());
-        SendMessageW(h.combo, CB_ADDSTRING, None, Some(LPARAM(label.as_ptr() as isize)));
-        if e.active {
-            active = Some(i);
-        }
-    }
-    let sel = active.map(|i| i as isize).unwrap_or(-1);
-    SendMessageW(h.combo, CB_SETCURSEL, Some(WPARAM(sel as usize)), None);
-    ENTRIES.with(|en| *en.borrow_mut() = entries);
 }
 
 fn with_input<R>(f: impl FnOnce(&mut WinInput) -> R) -> R {
@@ -306,14 +173,6 @@ unsafe fn end_drag() {
     }
 }
 
-/// The panel's page: 0 = Logs, 1 = Device, 2 = Input (anything else: none,
-/// the panel is hidden). The headset view stays visible either way.
-unsafe fn show_tab(tab: usize) {
-    crate::logview::show(tab == 0);
-    crate::devicetab::show(tab == 1);
-    crate::inputtab::show(tab == 2);
-}
-
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // The interface over the scene has the first word.
     if let Some(r) = crate::glass::message(hwnd, msg, wp, lp) {
@@ -335,7 +194,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             // H: put the controllers down / pick them up.
             if vk == b'H' as usize && !repeat {
-                crate::inputtab::toggle_hands();
+                SHARED.with(|s| {
+                    if let Some(s) = s.borrow().as_ref() {
+                        s.hands.fetch_xor(true, Ordering::SeqCst);
+                    }
+                });
             }
             // P: take the headset off / put it back on.
             if vk == b'P' as usize && !repeat {
@@ -357,16 +220,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // On the view: left drag looks around, right drag pans, the wheel
         // zooms; with Ctrl they move and turn the active controller instead.
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-            if hwnds().is_some_and(|h| h.view == hwnd) || crate::glass::is(hwnd) {
-                let ctrl = wp.0 & MK_CONTROL != 0;
-                let kind = match (msg == WM_LBUTTONDOWN, ctrl) {
-                    (true, false) => Drag::Look,
-                    (false, false) => Drag::Pan,
-                    (true, true) => Drag::Hand,
-                    (false, true) => Drag::HandTurn,
-                };
-                begin_drag(hwnd, kind, lp);
-            }
+            let ctrl = wp.0 & MK_CONTROL != 0;
+            let kind = match (msg == WM_LBUTTONDOWN, ctrl) {
+                (true, false) => Drag::Look,
+                (false, false) => Drag::Pan,
+                (true, true) => Drag::Hand,
+                (false, true) => Drag::HandTurn,
+            };
+            begin_drag(hwnd, kind, lp);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -424,82 +285,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SIZE => {
             let (w, h) = ((lp.0 & 0xffff) as u32, ((lp.0 >> 16) & 0xffff) as u32);
-            if hwnds().is_some_and(|hw| hw.frame == hwnd) {
-                // The frame lays out its children; the view reports its own size.
-                layout_frame(w as i32, h as i32);
-                return LRESULT(0);
-            }
             with_input(|i| i.resized = Some((w, h)));
-            LRESULT(0)
-        }
-        WM_COMMAND if (wp.0 & 0xffff) == ID_COMBO => {
-            let code = ((wp.0 >> 16) & 0xffff) as u32;
-            match code {
-                CBN_DROPDOWN => {
-                    with_input(|i| i.dropped = true);
-                    fill_combo(); // pick up changes made by other tools
-                }
-                CBN_SELENDOK if with_input(|i| i.dropped) => {
-                    let sel = SendMessageW(HWND(lp.0 as _), CB_GETCURSEL, None, None).0;
-                    if sel >= 0 {
-                        with_input(|i| i.choose = Some(sel as usize));
-                    }
-                }
-                // Typing in the closed list (e.g. W/A/S/D) must not switch runtimes.
-                CBN_SELCHANGE if !with_input(|i| i.dropped) => fill_combo(),
-                CBN_CLOSEUP => {
-                    with_input(|i| i.dropped = false);
-                    if let Some(h) = hwnds() {
-                        let _ = SetFocus(Some(h.view));
-                    }
-                }
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_COMMAND if (wp.0 & 0xffff) == ID_PRESENCE => {
-            with_input(|i| i.presence = true);
-            focus_view();
-            LRESULT(0)
-        }
-        WM_COMMAND if (wp.0 & 0xffff) == ID_RECORD => {
-            crate::record::toggle();
-            focus_view();
-            LRESULT(0)
-        }
-        WM_COMMAND if (wp.0 & 0xffff) == ID_PANEL => {
-            let (w, h) = FRAME_SIZE.with(|f| *f.borrow());
-            layout_frame(w, h);
-            focus_view();
-            LRESULT(0)
-        }
-        WM_COMMAND if matches!(wp.0 & 0xffff, ID_DEPTH | ID_CENTRE | ID_REPROJECT | ID_MASK) => {
-            // The checkbox toggled itself; keys go back to the view (WASD).
-            if let Some(h) = hwnds() {
-                let _ = SetFocus(Some(h.view));
-            }
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            let code = ((wp.0 >> 16) & 0xffff) as u32;
-            let id = wp.0 & 0xffff;
-            if !crate::logview::on_command(id, code)
-                && !crate::devicetab::on_command(id, code)
-                && !crate::inputtab::on_command(id, code)
-            {
-                return DefWindowProcW(hwnd, msg, wp, lp);
-            }
-            LRESULT(0)
-        }
-        WM_HSCROLL if lp.0 != 0 && crate::inputtab::on_scroll(HWND(lp.0 as _), wp.0 & 0xffff) => LRESULT(0),
-        WM_NOTIFY => {
-            if let Some(tab) = crate::logview::on_notify(lp) {
-                show_tab(tab);
-            }
-            LRESULT(0)
-        }
-        WM_RUNTIME_SWITCHED => {
-            with_input(|i| i.refresh = true);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -1144,244 +930,13 @@ struct Opened {
     srgb_out: bool,
 }
 
-/// The window classes the window registers (the Input tab's pad among them).
-const CLASSES: [PCWSTR; 3] = [w!("xrmimic-headset"), w!("xrmimic-view"), w!("xrmimic-pad")];
-
-/// The plain Windows controls around the view (XRMIMIC_UI=classic, and tests
-/// that photograph the window): the toolbar above it, the panel beside it.
-unsafe fn classic_controls(
-    hwnd: HWND,
-    hinst: HINSTANCE,
-    client_w: i32,
-    snapshot: bool,
-    shared: Arc<Shared>,
-) -> windows::core::Result<Hwnds> {
-    let combo = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("COMBOBOX"),
-        None,
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | WINDOW_STYLE(CBS_DROPDOWNLIST),
-        312,
-        6,
-        840,
-        320,
-        Some(hwnd),
-        Some(HMENU(ID_COMBO as _)),
-        Some(hinst),
-        None,
-    )?;
-    let font = GetStockObject(DEFAULT_GUI_FONT);
-    SendMessageW(combo, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    // Depth view: each eye's depth buffer (XR_KHR_composition_layer_depth)
-    // as greys instead of its colours.
-    let depth_box = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("BUTTON"),
-        w!("Depth"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX),
-        1164,
-        8,
-        70,
-        20,
-        Some(hwnd),
-        Some(HMENU(ID_DEPTH as _)),
-        Some(hinst),
-        None,
-    )?;
-    SendMessageW(depth_box, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    // Tests only: start in the depth view.
-    if std::env::var_os("XRMIMIC_TEST_DEPTH_VIEW").is_some_and(|v| v != "0") {
-        SendMessageW(depth_box, BM_SETCHECK, Some(WPARAM(1)), None);
-    }
-    // Centre view: one picture from between the eyes instead of two.
-    let centre_box = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("BUTTON"),
-        w!("Centre"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX),
-        1240,
-        8,
-        70,
-        20,
-        Some(hwnd),
-        Some(HMENU(ID_CENTRE as _)),
-        Some(hinst),
-        None,
-    )?;
-    SendMessageW(centre_box, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    if std::env::var_os("XRMIMIC_TEST_CENTRE_VIEW").is_some_and(|v| v != "0") {
-        SendMessageW(centre_box, BM_SETCHECK, Some(WPARAM(1)), None);
-    }
-    // Reproject: each eye redrawn from where it is now (positional
-    // timewarp through the depth buffers, rotation only without them).
-    let reproject_box = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("BUTTON"),
-        w!("Reproject"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX),
-        1160,
-        8,
-        82,
-        20,
-        Some(hwnd),
-        Some(HMENU(ID_REPROJECT as _)),
-        Some(hinst),
-        None,
-    )?;
-    SendMessageW(reproject_box, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    if std::env::var_os("XRMIMIC_TEST_REPROJECT").is_some_and(|v| v != "0") {
-        SendMessageW(reproject_box, BM_SETCHECK, Some(WPARAM(1)), None);
-    }
-    // Mask: dim what the visibility mask hides, the parts of each eye the
-    // lenses do not show (on; tests that photograph the view start
-    // without it unless XRMIMIC_TEST_MASK=1, as their pictures assume).
-    let mask_box = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("BUTTON"),
-        w!("Mask"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX),
-        1100,
-        8,
-        58,
-        20,
-        Some(hwnd),
-        Some(HMENU(ID_MASK as _)),
-        Some(hinst),
-        None,
-    )?;
-    SendMessageW(mask_box, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    let mask_default = std::env::var("XRMIMIC_TEST_MASK").map(|v| v != "0").unwrap_or(!snapshot);
-    SendMessageW(mask_box, BM_SETCHECK, Some(WPARAM(mask_default as usize)), None);
-    // The panel with the Logs, Device and Input tabs; untick for a wider view.
-    let panel_box = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("BUTTON"),
-        w!("Panel"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX),
-        0,
-        8,
-        80,
-        20,
-        Some(hwnd),
-        Some(HMENU(ID_PANEL as _)),
-        Some(hinst),
-        None,
-    )?;
-    SendMessageW(panel_box, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    // Tests that photograph the view start without the panel (their
-    // pictures assume the view fills the window); tab tests keep it.
-    let panel_default = std::env::var("XRMIMIC_TEST_PANEL")
-        .map(|v| v != "0")
-        .unwrap_or(!snapshot || std::env::var_os("XRMIMIC_TEST_TAB").is_some());
-    SendMessageW(panel_box, BM_SETCHECK, Some(WPARAM(panel_default as usize)), None);
-    // The frame's environment blend mode, and where passthrough comes from.
-    let blend_label = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("STATIC"),
-        w!(""),
-        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x2 | 0x80), // SS_RIGHT | SS_NOPREFIX
-        0,
-        10,
-        BLEND_LABEL_W,
-        18,
-        Some(hwnd),
-        None,
-        Some(hinst),
-        None,
-    )?;
-    SendMessageW(blend_label, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    // Take the headset off: the app loses focus (XR_EXT_user_presence); P too.
-    let presence = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("BUTTON"),
-        w!("Take off"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        0,
-        6,
-        PRESENCE_W,
-        24,
-        Some(hwnd),
-        Some(HMENU(ID_PRESENCE as _)),
-        Some(hinst),
-        None,
-    )?;
-    SendMessageW(presence, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    let record = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("BUTTON"),
-        w!("Record"),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-        0,
-        6,
-        RECORD_W,
-        24,
-        Some(hwnd),
-        Some(HMENU(ID_RECORD as _)),
-        Some(hinst),
-        None,
-    )?;
-    SendMessageW(record, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-    let view = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("xrmimic-view"),
-        None,
-        WS_CHILD | WS_VISIBLE,
-        0,
-        TOOLBAR,
-        1464,
-        768,
-        Some(hwnd),
-        None,
-        Some(hinst),
-        None,
-    )?;
-    let made = Hwnds {
-        frame: hwnd,
-        view,
-        combo,
-        depth: depth_box,
-        centre: centre_box,
-        reproject: reproject_box,
-        mask: mask_box,
-        panel: panel_box,
-        blend_label,
-        presence,
-        record,
-    };
-    HWNDS.with(|h| *h.borrow_mut() = Some(made));
-    fill_combo();
-    crate::logview::create(hwnd, hinst, windows::Win32::Graphics::Gdi::HFONT(font.0))?;
-    crate::devicetab::create(hwnd, hinst, windows::Win32::Graphics::Gdi::HFONT(font.0))?;
-    crate::inputtab::create(hwnd, hinst, windows::Win32::Graphics::Gdi::HFONT(font.0), shared)?;
-    // The Input tab is the one shown first.
-    crate::logview::select_tab(2);
-    layout_frame(client_w, 768 + TOOLBAR);
-    // Tests only: apply a preset through the Device tab, as a click would.
-    if let Ok(p) = std::env::var("XRMIMIC_TEST_DEVICE_APPLY") {
-        crate::devicetab::apply_preset_for_test(&p);
-    }
-    // Tests only: open on a given tab.
-    if std::env::var("XRMIMIC_TEST_TAB").is_ok_and(|t| t == "input") {
-        crate::logview::select_tab(2);
-        show_tab(2);
-    }
-    if std::env::var("XRMIMIC_TEST_TAB").is_ok_and(|t| t == "device") {
-        crate::logview::select_tab(1);
-        show_tab(1);
-    }
-    if let Some(t) = std::env::var("XRMIMIC_TEST_TAB").ok().filter(|t| t.starts_with("logs")) {
-        crate::logview::set_hide_per_frame(t == "logs-hide-frame");
-        crate::logview::select_tab(0);
-        show_tab(0);
-    }
-    Ok(made)
-}
+/// The window class the window registers.
+const CLASS: PCWSTR = w!("xrmimic-headset");
 
 /// The headset's top-level window, made but not shown yet.
 struct Frame {
     hwnd: HWND,
     hinst: HMODULE,
-    client_w: i32,
     hidden: bool,
     posed: bool,
     glass_on: bool,
@@ -1392,10 +947,10 @@ struct Frame {
 unsafe fn make_frame(shared: &Arc<Shared>) -> windows::core::Result<Frame> {
     SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
     let hidden = std::env::var_os("XRMIMIC_HIDDEN").is_some_and(|v| v != "0");
-    // The window classes belong to this DLL, not the app's EXE: an app
-    // that unloads and reloads the runtime (Unity, at each XR restart) may
-    // get it back at another address, and a class left registered under
-    // the EXE would still point at the old copy's window procedure.
+    // The window class belongs to this DLL, not the app's EXE: an app that
+    // unloads and reloads the runtime (Unity, at each XR restart) may get it
+    // back at another address, and a class left registered under the EXE
+    // would still point at the old copy's window procedure.
     let mut module = HMODULE::default();
     GetModuleHandleExW(
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1403,9 +958,7 @@ unsafe fn make_frame(shared: &Arc<Shared>) -> windows::core::Result<Frame> {
         &mut module,
     )?;
     let hinst = module;
-    for name in CLASSES {
-        let _ = UnregisterClassW(name, Some(hinst.into()));
-    }
+    let _ = UnregisterClassW(CLASS, Some(hinst.into()));
     let class = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -1414,69 +967,45 @@ unsafe fn make_frame(shared: &Arc<Shared>) -> windows::core::Result<Frame> {
         hIcon: crate::icon::load(32).unwrap_or_default(),
         hIconSm: crate::icon::load(16).unwrap_or_default(),
         hCursor: LoadCursorW(None, IDC_ARROW)?,
-        hbrBackground: HBRUSH((15 + 1) as _), // COLOR_BTNFACE + 1,
-        lpszClassName: w!("xrmimic-headset"),
+        hbrBackground: HBRUSH::default(),
+        lpszClassName: CLASS,
         ..Default::default()
     };
     RegisterClassExW(&class);
-    let view_class = WNDCLASSEXW { hbrBackground: HBRUSH::default(), lpszClassName: w!("xrmimic-view"), ..class };
-    RegisterClassExW(&view_class);
     let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
     // Tests only: a snapshot of the window, taken off-screen.
     let snapshot = std::env::var_os("XRMIMIC_TEST_SNAPSHOT").map(std::path::PathBuf::from);
     let glass_on = crate::glass::wanted(snapshot.is_some());
-    if glass_on {
-        crate::glass::dpi_aware();
-    }
-    // The view as before (1464 wide) plus the panel, within the screen.
-    let screen_w = GetSystemMetrics(SM_CXSCREEN);
-    let client_w = (1464 + PANEL_W).min(screen_w * 95 / 100).max(1000);
-    let mut r = RECT { left: 0, top: 0, right: client_w, bottom: 768 + TOOLBAR };
-    let _ = AdjustWindowRect(&mut r, style, false);
+    crate::winloop::os::dpi_aware();
     let posed = crate::glass::posed();
     let (x, y) = if posed { (-9000, -3000) } else { (CW_USEDEFAULT, CW_USEDEFAULT) };
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        w!("xrmimic-headset"),
-        w!("XRMimic"),
-        style,
-        x,
-        y,
-        r.right - r.left,
-        r.bottom - r.top,
-        None,
-        None,
-        Some(hinst.into()),
-        None,
-    )?;
-    Ok(Frame { hwnd, hinst, client_w, hidden, posed, glass_on, snapshot })
+    let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("XRMimic"), style, x, y, 1464, 768, None, None, Some(hinst.into()), None)?;
+    Ok(Frame { hwnd, hinst, hidden, posed, glass_on, snapshot })
 }
 
-/// The interface on the frame (glass, its renderer from `paint`, or the
-/// plain controls), and the frame shown: (glass, controls, the window the
-/// picture goes in).
+/// The interface on the frame (glass, its renderer from `paint`, or none:
+/// the picture alone), the frame placed and shown.
 unsafe fn dress_frame(
     f: &Frame,
     paint: impl FnOnce() -> windows::core::Result<crate::glass::Paint>,
     sim: &Arc<Mutex<SimState>>,
     shared: &Arc<Shared>,
-) -> windows::core::Result<(Option<crate::glass::Glass>, Option<Hwnds>, HWND)> {
+) -> Option<crate::glass::Glass> {
     let hwnd = f.hwnd;
     let mut glass = None;
     if f.glass_on {
-        match paint().and_then(|p| crate::glass::Glass::new(hwnd, p, shared.clone(), sim.clone())) {
+        let made = paint().map_err(|e| format!("{e:?}")).and_then(|p| crate::glass::Glass::new(p, shared.clone(), sim.clone()));
+        match made {
             Ok(g) => {
-                g.place(!f.posed && !f.hidden);
+                crate::glass::adopt(hwnd);
+                xrmimic_ui::win::dark_title(hwnd);
                 glass = Some(g);
             }
-            Err(e) => xlog!("glass interface failed, using the plain one: {e:?}"),
+            Err(e) => xlog!("glass interface failed, showing the picture alone: {e}"),
         }
     }
-    let classic = match glass {
-        Some(_) => None,
-        None => Some(classic_controls(hwnd, f.hinst.into(), f.client_w, f.snapshot.is_some(), shared.clone())?),
-    };
-    let view = classic.map_or(hwnd, |c| c.view);
+    let logical = glass.as_ref().map(|g| g.wanted_size()).unwrap_or((1464.0, 768.0));
+    crate::winloop::os::place(hwnd.0 as isize, logical, !f.posed && !f.hidden);
     if !f.hidden || f.posed {
         let maximized = glass.as_ref().is_some_and(|g| g.maximized());
         let _ = ShowWindow(hwnd, if maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE });
@@ -1486,15 +1015,12 @@ unsafe fn dress_frame(
     if std::env::var_os("XRMIMIC_TOPMOST").is_some_and(|v| v != "0") && !f.posed {
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
-    Ok((glass, classic, view))
+    glass
 }
 
-/// What both windows do around their drawing, frame after frame.
+/// What the window does around its drawing, frame after frame.
 struct Round {
     hwnd: HWND,
-    presence_shown: bool,
-    record_shown: bool,
-    logs_at: Instant,
     switch_result: Arc<Mutex<Option<Result<(), String>>>>,
     switching: bool,
     title_at: Instant,
@@ -1502,6 +1028,8 @@ struct Round {
     snapshot_at: Option<Instant>,
     /// Tests only: ask for a runtime switch once frames arrive, as a pick would.
     test_switch: Option<String>,
+    /// The views without the interface (it keeps its own).
+    views: crate::glass::Views,
 }
 
 /// This frame's input, as the drawing needs it.
@@ -1516,43 +1044,27 @@ impl Round {
     fn new(hwnd: HWND) -> Round {
         Round {
             hwnd,
-            presence_shown: true,
-            record_shown: false,
-            logs_at: Instant::now(),
             switch_result: Arc::default(),
             switching: false,
             title_at: Instant::now(),
             frames_at_title: 0,
             snapshot_at: None,
             test_switch: std::env::var("XRMIMIC_TEST_SWITCH_TO").ok(),
+            views: crate::winloop::plain_views(),
         }
     }
 
-    /// Messages, runtime switches, the headset taken off, the user's input.
-    unsafe fn input(
-        &mut self,
-        glass: &mut Option<crate::glass::Glass>,
-        classic: Option<Hwnds>,
-        sim: &Arc<Mutex<SimState>>,
-        shared: &Arc<Shared>,
-    ) -> Turn {
+    /// Messages, runtime switches, what the interface asked, the headset
+    /// taken off, the user's input.
+    unsafe fn input(&mut self, glass: &mut Option<crate::glass::Glass>, sim: &Arc<Mutex<SimState>>, shared: &Arc<Shared>) -> Turn {
         let hwnd = self.hwnd;
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        // Runtime list: a pick switches the system runtime (UAC prompt) off-thread.
-        let mut pick: Option<String> = None;
-        if let Some(i) = with_input(|i| i.choose.take()) {
-            match ENTRIES.with(|e| e.borrow().get(i).cloned()) {
-                Some(e) if !e.active && !self.switching => pick = Some(e.manifest),
-                _ => fill_combo(),
-            }
-        }
-        if let Some(m) = glass.as_mut().and_then(|g| g.take_switch()).filter(|_| !self.switching) {
-            pick = Some(m);
-        }
+        // A runtime picked to be the system's: switched (UAC prompt) off-thread.
+        let mut pick = glass.as_mut().and_then(|g| g.take_switch()).filter(|_| !self.switching);
         if !self.switching && self.test_switch.is_some() && shared.slot.lock().unwrap().frames > 0 {
             pick = pick.or_else(|| self.test_switch.take());
         }
@@ -1560,26 +1072,33 @@ impl Round {
             self.switching = true;
             xlog!("switching the system runtime to {manifest}");
             let result = self.switch_result.clone();
-            let frame = hwnd.0 as isize;
             std::thread::spawn(move || {
-                let r = runtimes::set_active(&manifest);
+                let r = crate::runtimes::set_active(&manifest);
                 *result.lock().unwrap() = Some(r);
-                let _ = PostMessageW(Some(HWND(frame as _)), WM_RUNTIME_SWITCHED, WPARAM(0), LPARAM(0));
             });
         }
-        if with_input(|i| std::mem::take(&mut i.refresh)) {
-            self.switching = false;
+        if self.switching {
             let result = self.switch_result.lock().unwrap().take();
-            match &result {
-                Some(Ok(())) => xlog!("runtime switch: ok"),
-                Some(Err(e)) => xlog!("runtime switch failed, unchanged: {e}"),
-                None => {}
-            }
-            fill_combo();
-            if let Some(g) = glass {
-                g.switched(result);
+            if let Some(r) = result {
+                self.switching = false;
+                match &r {
+                    Ok(()) => xlog!("runtime switch: ok"),
+                    Err(e) => xlog!("runtime switch failed, unchanged: {e}"),
+                }
+                if let Some(g) = glass {
+                    g.switched(Some(r));
+                }
             }
         }
+        // What the interface asked.
+        let asks = crate::glass::host::take_asks();
+        if asks.end_session {
+            end_session(hwnd);
+        }
+        with_input(|i| {
+            i.presence |= asks.presence;
+            i.toggle |= asks.switch_hand;
+        });
 
         // Take off / put on: the session follows at the app's next xrPollEvent.
         if with_input(|i| std::mem::take(&mut i.presence)) {
@@ -1588,19 +1107,6 @@ impl Round {
             xlog!("headset {} (window)", if s.user_present { "put on" } else { "taken off" });
         }
         let present = sim.lock().unwrap().user_present;
-        if let Some(c) = classic.filter(|_| present != self.presence_shown) {
-            self.presence_shown = present;
-            let _ = SetWindowTextW(c.presence, if present { w!("Take off") } else { w!("Put on") });
-        }
-        // Recording (the button, F9 or the control API).
-        let recording = crate::record::on();
-        if let Some(c) = classic.filter(|_| recording != self.record_shown) {
-            self.record_shown = recording;
-            let _ = SetWindowTextW(c.record, if recording { w!("Stop rec") } else { w!("Record") });
-        }
-        if classic.is_some() {
-            crate::inputtab::tick(sim);
-        }
         // Input -> simulated user.
         let focused = GetForegroundWindow() == hwnd;
         let (frame, toggle, resized) = with_input(|i| {
@@ -1619,25 +1125,30 @@ impl Round {
         Turn { focused, resized, active, present }
     }
 
-    /// How to show the eyes: the glass interface's choices, or the checkboxes.
-    unsafe fn shown(glass: &Option<crate::glass::Glass>, classic: Option<Hwnds>) -> crate::glass::Views {
-        match (glass, classic) {
-            (Some(g), _) => g.views(),
-            (None, Some(c)) => {
-                let on = |b: HWND| SendMessageW(b, BM_GETCHECK, None, None).0 == 1;
-                crate::glass::Views { depth: on(c.depth), centre: on(c.centre), reproject: on(c.reproject), mask: on(c.mask) }
-            }
-            _ => Default::default(),
-        }
+    /// How to show the eyes: the glass interface's choices, or the tests'.
+    fn shown(&self, glass: &Option<crate::glass::Glass>) -> crate::glass::Views {
+        glass.as_ref().map_or(self.views, |g| g.views())
     }
 
-    /// After the frame is shown: the control API's view switches and window
-    /// pictures (`image`: the window's picture as it is now), the tests'
-    /// snapshot, the logs, the title.
+    /// The interface's frame: the window as it is now, for it.
+    unsafe fn tell(&self) {
+        let mut r = RECT::default();
+        let _ = GetClientRect(self.hwnd, &mut r);
+        crate::glass::host::tell(crate::glass::host::Shown {
+            size: (r.right.max(1) as u32, r.bottom.max(1) as u32),
+            scale: (windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) as f32 / 96.0).max(0.5),
+            maximized: IsZoomed(self.hwnd).as_bool(),
+            minimized: IsIconic(self.hwnd).as_bool(),
+        });
+    }
+
+    /// After the frame is shown: the clipboard for the interface, the control
+    /// API's view switches and window pictures (`image`: the window's picture
+    /// as it is now), the tests' snapshot, the title.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn after(
         &mut self,
         glass: &mut Option<crate::glass::Glass>,
-        classic: Option<Hwnds>,
         shared: &Arc<Shared>,
         snapshot: &Option<std::path::PathBuf>,
         frames: u64,
@@ -1645,14 +1156,23 @@ impl Round {
         image: impl Fn() -> Result<crate::shared::Image, String>,
     ) {
         let hwnd = self.hwnd;
+        if let Some(text) = crate::glass::host::take_copy() {
+            xrmimic_ui::win::copy(hwnd, &text);
+        }
+        if glass.as_ref().is_some_and(|g| g.wants_paste()) {
+            crate::glass::host::paste_text(xrmimic_ui::win::paste(hwnd));
+        }
         // The control API: views to switch, pictures of the window to take.
         let views = std::mem::take(&mut *shared.view_request.lock().unwrap());
-        if let Some(g) = glass.as_mut() {
-            g.request(views);
-        }
-        for (b, want) in classic.map(|c| [c.depth, c.centre, c.reproject]).into_iter().flatten().zip(views) {
-            if let Some(on) = want {
-                SendMessageW(b, BM_SETCHECK, Some(WPARAM(on as usize)), None);
+        match glass.as_mut() {
+            Some(g) => g.request(views),
+            None => {
+                let v = &mut self.views;
+                for (at, want) in [&mut v.depth, &mut v.centre, &mut v.reproject].into_iter().zip(views) {
+                    if let Some(on) = want {
+                        *at = on;
+                    }
+                }
             }
         }
         let waiting = std::mem::take(&mut *shared.window_requests.lock().unwrap());
@@ -1677,11 +1197,6 @@ impl Round {
                 }
                 self.snapshot_at = Some(Instant::now() + std::time::Duration::from_secs(1 << 30));
             }
-        }
-
-        if panel_on() && crate::logview::current_tab() == 0 && self.logs_at.elapsed().as_millis() >= 150 {
-            self.logs_at = Instant::now();
-            crate::logview::refresh(false);
         }
 
         if self.title_at.elapsed().as_secs_f32() >= 0.5 {
@@ -1711,9 +1226,7 @@ impl Round {
         end_drag();
         drop(glass);
         let _ = DestroyWindow(self.hwnd);
-        for name in CLASSES {
-            let _ = UnregisterClassW(name, Some(hinst.into()));
-        }
+        let _ = UnregisterClassW(CLASS, Some(hinst.into()));
         xlog!("window closed");
     }
 }
@@ -1745,9 +1258,9 @@ fn run_d3d11(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> wind
         let context: ID3D11DeviceContext = context.unwrap();
         let context4: ID3D11DeviceContext4 = context.cast()?;
 
-        // The interface: glass, or the plain controls.
-        let (mut glass, classic, view) =
-            dress_frame(&f, || Ok(crate::glass::Paint::D3d11(xrmimic_ui::win::Renderer::new(&device)?)), &sim, &shared)?;
+        // The interface: glass, or the picture alone.
+        let mut glass = dress_frame(&f, || Ok(crate::glass::Paint::D3d11(xrmimic_ui::win::Renderer::new(&device)?)), &sim, &shared);
+        let view = hwnd;
         let mut round = Round::new(hwnd);
 
         let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -1988,7 +1501,7 @@ fn run_d3d11(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> wind
         xlog!("window up (hidden: {hidden})");
 
         while !shared.stop.load(Ordering::SeqCst) {
-            let Turn { focused, resized, active, present } = round.input(&mut glass, classic, &sim, &shared);
+            let Turn { focused, resized, active, present } = round.input(&mut glass, &sim, &shared);
 
             if let Some((w, h)) = resized {
                 if w > 0 && h > 0 && (w, h) != size {
@@ -2042,11 +1555,8 @@ fn run_d3d11(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> wind
                         (srvs.len() == f.handles.len()).then_some(OpenedQuad { generation: f.generation, srvs });
                 }
             }
-            if let (true, Some(c)) = (passthrough.tick(blend, frames), classic) {
-                let _ = SetWindowTextW(c.blend_label, &HSTRING::from(passthrough.label()));
-            }
+            passthrough.tick(blend, frames);
             passthrough.upload(&device);
-            crate::devicetab::sync();
             opened_depth.resize_with(depth.len(), || None);
             for (i, d) in depth.iter().enumerate() {
                 if opened_depth[i].as_ref().map(|o| o.generation) == Some(d.generation) {
@@ -2154,7 +1664,10 @@ fn run_d3d11(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> wind
                 }
             }
 
-            let shown = Round::shown(&glass, classic);
+            let shown = round.shown(&glass);
+            if glass.is_some() {
+                round.tell();
+            }
             // Where: the whole view, or the place the interface leaves.
             let stage = match &mut glass {
                 Some(g) => {
@@ -2660,7 +2173,7 @@ fn run_d3d11(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> wind
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
 
-            round.after(&mut glass, classic, &shared, &f.snapshot, frames, active, || window_image(hwnd, None));
+            round.after(&mut glass, &shared, &f.snapshot, frames, active, || window_image(hwnd));
             // Eye captures, from the frame as the window has it (an app's own
             // process may answer first when the headset runs there).
             if let (Some(o), true) = (&opened, latest_value > 0) {
@@ -2674,179 +2187,6 @@ fn run_d3d11(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> wind
             }
 
         }
-        round.close(f.hinst, glass);
-        Ok(())
-    }
-}
-
-/// A compushady error as the window thread reports it.
-fn cs_err(e: compushady::Error) -> windows::core::Error {
-    windows::core::Error::new(E_FAIL, e.to_string())
-}
-
-/// The headset window drawn with compushady (crate::canvas): its swapchain
-/// on the window the picture goes in, the hub's frames opened on the GPU.
-fn run(luid: LUID, sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> windows::core::Result<()> {
-    unsafe {
-        let f = make_frame(&shared)?;
-        let (hwnd, hidden) = (f.hwnd, f.hidden);
-        let started = Instant::now();
-        let device = match crate::canvas::device_on(luid) {
-            Ok(d) => d,
-            Err(e) => {
-                let _ = DestroyWindow(hwnd);
-                return Err(cs_err(e));
-            }
-        };
-        let device_ms = started.elapsed().as_secs_f32() * 1e3;
-        let paint = || xrmimic_ui::gpu::Renderer::new(&device).map(crate::glass::Paint::Gpu).map_err(cs_err);
-        let (mut glass, classic, view) = dress_frame(&f, paint, &sim, &shared)?;
-        let mut canvas = crate::canvas::Canvas::new(&device, view.0 as isize).map_err(cs_err)?;
-        let mut round = Round::new(hwnd);
-        let mut passthrough = Passthrough::new();
-        // A frame that fails says so, the first few times.
-        let mut failures = 0u32;
-        xlog!(
-            "window up (hidden: {hidden}, compushady on {}; device in {device_ms:.0} ms, all in {:.0} ms)",
-            device.info().name,
-            started.elapsed().as_secs_f32() * 1e3
-        );
-
-        while !shared.stop.load(Ordering::SeqCst) {
-            let Turn { focused, resized: _, active, present } = round.input(&mut glass, classic, &sim, &shared);
-            let size = {
-                let mut r = RECT::default();
-                let _ = GetClientRect(view, &mut r);
-                (r.right.max(1) as u32, r.bottom.max(1) as u32)
-            };
-            match canvas.ensure(size) {
-                Ok(true) => {
-                    if let Some(g) = &mut glass {
-                        g.release();
-                    }
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    xlog!("the window's canvas failed: {e}");
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                    continue;
-                }
-            }
-            let slot = shared.slot.lock().unwrap().clone();
-            canvas.open(&slot);
-            if let (true, Some(c)) = (passthrough.tick(slot.blend, slot.frames), classic) {
-                let _ = SetWindowTextW(c.blend_label, &HSTRING::from(passthrough.label()));
-            }
-            crate::devicetab::sync();
-            let shown = Round::shown(&glass, classic);
-            let views = &slot.views;
-            // Where: the whole view, or the place the interface leaves.
-            let stage = match &mut glass {
-                Some(g) => {
-                    let eyes = canvas.eyes_aspect().filter(|_| slot.latest_value > 0);
-                    let r = g.frame(crate::glass::Now {
-                        aspect: if shown.centre && views.len() == 2 { eyes.map(|_| crate::canvas::centre_aspect(views)) } else { eyes },
-                        blend: passthrough.label(),
-                        frames: slot.frames,
-                        active,
-                        present,
-                        focused,
-                        switching: round.switching,
-                    });
-                    crate::canvas::Stage { x: r.x, y: r.y, w: r.w, h: r.h }
-                }
-                None => crate::canvas::Stage { x: 0.0, y: 0.0, w: size.0 as f32, h: size.1 as f32 },
-            };
-
-            // Draw.
-            let drawn = (|| -> compushady::Result<bool> {
-                let mut list = canvas.begin()?;
-                let target = canvas.target().cloned().ok_or_else(|| compushady::Error::Value("no canvas".into()))?;
-                match &mut glass {
-                    Some(g) => g.under_gpu(&mut list, &target)?,
-                    None => canvas.clear(&mut list, [0.06, 0.07, 0.09, 1.0])?,
-                }
-                canvas.mark(&mut list, 1)?;
-                let (head, now) = {
-                    let s = sim.lock().unwrap();
-                    (s.head_pose().position, [s.eye_pose(0), s.eye_pose(1)])
-                };
-                let amps = {
-                    let now = crate::time::now_ns();
-                    let h = shared.haptics.lock().unwrap();
-                    [h[LEFT].shown(now), h[RIGHT].shown(now)]
-                };
-                let picture = passthrough.take_picture();
-                let scene = crate::canvas::Scene {
-                    stage,
-                    shown,
-                    slot: &slot,
-                    play_area: crate::devstore::current().play_area,
-                    head,
-                    now,
-                    amps,
-                    passthrough: &passthrough,
-                    picture,
-                    depth_check: shared.depth_flip_auto.load(Ordering::Relaxed),
-                };
-                canvas.compose(&mut list, scene)?;
-                canvas.mark(&mut list, 2)?;
-                if let Some(g) = &mut glass {
-                    g.over_gpu(&mut list)?;
-                }
-                canvas.mark(&mut list, 3)?;
-                let t0 = Instant::now();
-                let turn = canvas.submit(list)?;
-                let t1 = Instant::now();
-                canvas.present()?;
-                let (sub, pre) = ((t1 - t0).as_secs_f32() * 1e3, t1.elapsed().as_secs_f32() * 1e3);
-                if sub + pre > 100.0 {
-                    xlog!("slow window frame: submit {sub:.1} ms, present {pre:.1} ms");
-                }
-                Ok(turn)
-            })();
-            match drawn {
-                Ok(turn) => {
-                    // Is the app's depth upside down against its colour? Turn it
-                    // over (unless XRMIMIC_DEPTH_FLIP fixed it).
-                    if turn {
-                        shared.depth_flip.fetch_xor(true, Ordering::Relaxed);
-                    }
-                }
-                Err(e) => {
-                    failures += 1;
-                    if failures <= 5 {
-                        xlog!("window frame failed: {e}");
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            }
-            if hidden {
-                std::thread::sleep(std::time::Duration::from_millis(8));
-            }
-
-            let image = || {
-                let pic = canvas.read_canvas()?;
-                match classic {
-                    Some(_) => window_image(hwnd, Some((view, &pic))),
-                    None => Ok(pic),
-                }
-            };
-            round.after(&mut glass, classic, &shared, &f.snapshot, slot.frames, active, image);
-            // Eye captures, from the frame as the window has it (an app's own
-            // process may answer first when the headset runs there).
-            if slot.latest_value > 0 {
-                let waiting = std::mem::take(&mut *shared.eye_requests.lock().unwrap());
-                if !waiting.is_empty() {
-                    let image = canvas.read_eyes(slot.latest);
-                    for tx in waiting {
-                        let _ = tx.send(image.clone());
-                    }
-                }
-            }
-        }
-        // The swapchain goes before its window.
-        drop(canvas);
         round.close(f.hinst, glass);
         Ok(())
     }
@@ -2894,10 +2234,8 @@ unsafe fn read_frame(
     Ok(crate::shared::Image { width: w as u32, height: h as u32, bgra: px })
 }
 
-/// The window's client area (toolbar and eyes) as a picture, via PrintWindow;
-/// `view`: a child window's picture as drawn (its window and the picture),
-/// put in its place over what PrintWindow saw there.
-unsafe fn window_image(hwnd: HWND, view: Option<(HWND, &crate::shared::Image)>) -> Result<crate::shared::Image, String> {
+/// The window's client area as a picture, via PrintWindow.
+unsafe fn window_image(hwnd: HWND) -> Result<crate::shared::Image, String> {
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
     let mut r = RECT::default();
@@ -2932,25 +2270,6 @@ unsafe fn window_image(hwnd: HWND, view: Option<(HWND, &crate::shared::Image)>) 
     ReleaseDC(None, screen);
     if !ok {
         return Err("PrintWindow failed".into());
-    }
-    if let Some((child, pic)) = view {
-        // Where the child's client area is in the frame's.
-        let mut at = [POINT { x: 0, y: 0 }];
-        windows::Win32::Graphics::Gdi::MapWindowPoints(Some(child), Some(hwnd), &mut at);
-        let (x0, y0) = (at[0].x, at[0].y);
-        for y in 0..pic.height as i32 {
-            let ty = y0 + y;
-            if ty < 0 || ty >= h {
-                continue;
-            }
-            let (from, to) = ((x0.max(0) - x0) as usize, ((x0 + pic.width as i32).min(w) - x0).max(0) as usize);
-            if from >= to {
-                continue;
-            }
-            let src = (y as usize * pic.width as usize + from) * 4;
-            let dst = (ty as usize * w as usize + (x0 + from as i32) as usize) * 4;
-            px[dst..dst + (to - from) * 4].copy_from_slice(&pic.bgra[src..src + (to - from) * 4]);
-        }
     }
     Ok(crate::shared::Image { width: w as u32, height: h as u32, bgra: px })
 }
@@ -2993,58 +2312,5 @@ fn input_frame(i: &WinInput, focused: bool) -> InputFrame {
         menu: k(b'M'),
         ..Default::default()
     };
-    f
-}
-
-/// The first XInput gamepad's motors (left, right), 0..65535.
-pub(crate) fn rumble(speeds: [u16; 2]) {
-    let mut v = XINPUT_VIBRATION { wLeftMotorSpeed: speeds[0], wRightMotorSpeed: speeds[1] };
-    unsafe {
-        let _ = XInputSetState(0, &mut v);
-    }
-}
-
-/// First XInput gamepad, mapped like a pair of Touch controllers.
-pub(crate) fn gamepad() -> InputFrame {
-    let mut st = XINPUT_STATE::default();
-    if unsafe { XInputGetState(0, &mut st) } != ERROR_SUCCESS.0 {
-        return InputFrame::default();
-    }
-    let g = st.Gamepad;
-    let stick = |x: i16, y: i16| {
-        let v = [x as f32 / 32767.0, y as f32 / 32767.0];
-        let m = v[0].hypot(v[1]);
-        if m < 0.24 {
-            [0.0, 0.0]
-        } else {
-            let s = ((m - 0.24) / 0.76).min(1.0) / m;
-            [v[0] * s, v[1] * s]
-        }
-    };
-    let b = |f: XINPUT_GAMEPAD_BUTTON_FLAGS| g.wButtons.0 & f.0 != 0;
-    let trig = |t: u8| if t < 30 { 0.0 } else { t as f32 / 255.0 };
-    let mut f = InputFrame::default();
-    f.controllers[LEFT] = ControllerInput {
-        thumbstick: stick(g.sThumbLX, g.sThumbLY),
-        trigger: trig(g.bLeftTrigger),
-        squeeze: if b(XINPUT_GAMEPAD_LEFT_SHOULDER) { 1.0 } else { 0.0 },
-        button_lower: b(XINPUT_GAMEPAD_X),
-        button_upper: b(XINPUT_GAMEPAD_Y),
-        thumbstick_click: b(XINPUT_GAMEPAD_LEFT_THUMB),
-        menu: b(XINPUT_GAMEPAD_START),
-        ..Default::default()
-    };
-    f.controllers[RIGHT] = ControllerInput {
-        thumbstick: stick(g.sThumbRX, g.sThumbRY),
-        trigger: trig(g.bRightTrigger),
-        squeeze: if b(XINPUT_GAMEPAD_RIGHT_SHOULDER) { 1.0 } else { 0.0 },
-        button_lower: b(XINPUT_GAMEPAD_A),
-        button_upper: b(XINPUT_GAMEPAD_B),
-        thumbstick_click: b(XINPUT_GAMEPAD_RIGHT_THUMB),
-        ..Default::default()
-    };
-    // D-pad walks and turns the head itself (the sticks belong to the app).
-    f.move_forward = (b(XINPUT_GAMEPAD_DPAD_UP) as i32 - b(XINPUT_GAMEPAD_DPAD_DOWN) as i32) as f32;
-    f.turn_rate = (b(XINPUT_GAMEPAD_DPAD_LEFT) as i32 - b(XINPUT_GAMEPAD_DPAD_RIGHT) as i32) as f32 * 1.5;
     f
 }

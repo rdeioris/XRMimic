@@ -173,21 +173,7 @@ impl Canvas {
     /// A canvas shown in a swapchain that is not its own (a compushady
     /// utils-window Window's): `submit_to` and `present_to` take it.
     pub fn new(device: &Device) -> Result<Canvas> {
-        Canvas::make(device, Native, None)
-    }
-
-    /// The canvas of a window it makes its own swapchain on (Xlib, Xcb or
-    /// Wayland handles, as winit gives them).
-    ///
-    /// # Safety
-    /// The window of `display` and `window` must outlive the canvas.
-    pub unsafe fn on_window(device: &Device, display: raw_window_handle::RawDisplayHandle, window: raw_window_handle::RawWindowHandle) -> Result<Canvas> {
-        use raw_window_handle::{RawDisplayHandle as D, RawWindowHandle as W};
-        match (display, window) {
-            (D::Xlib(_), W::Xlib(_)) | (D::Xcb(_), W::Xcb(_)) | (D::Wayland(_), W::Wayland(_)) => {}
-            _ => return Err(Error::Unsupported("the window is not an X11 or Wayland one".into())),
-        }
-        Canvas::make(device, Native, Some((display, window)))
+        Canvas::make(device, Native)
     }
 }
 

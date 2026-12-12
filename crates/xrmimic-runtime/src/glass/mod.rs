@@ -1,32 +1,29 @@
 //! The headset window's interface: frosted glass around the app's picture
-//! (crate::window draws the picture; crates/xrmimic-ui is the kit).
+//! (crate::canvas draws the picture; crates/xrmimic-ui is the kit).
 //!
 //! The picture is never covered by what stays on screen: a bar on top (the
 //! session, how to look at it, what to do), the inspector on the right
 //! (Input, Device, Calls, Library) and the keys at the bottom stand around
 //! it. Only what passes (notices, the session's popover, a sheet) comes over.
 //!
-//! `XRMIMIC_UI=classic` brings the plain Windows controls back; so do tests
-//! that photograph the window (XRMIMIC_TEST_SNAPSHOT), whose pictures assume
-//! them, unless XRMIMIC_TEST_CHROME=1.
+//! It is the whole interface. Tests that photograph the window
+//! (XRMIMIC_TEST_SNAPSHOT) see the picture alone, filling the window, unless
+//! XRMIMIC_TEST_CHROME=1.
 
 mod calls;
 mod device;
 mod input;
 mod library;
 
-// The window the interface lives in: Win32 on Windows, a compushady (winit)
-// window on Linux.
+// The window the interface lives in: compushady's (winit) on every
+// platform, told by its thread (host); Windows' own parts, and the old
+// Direct3D 11 window's messages, in win.
+pub mod host;
+use host as platform;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-use win as platform;
-#[cfg(windows)]
-pub use win::{dpi_aware, is, message};
-#[cfg(target_os = "linux")]
-pub mod linux;
-#[cfg(target_os = "linux")]
-use linux as platform;
+pub use win::{adopt, message};
 
 use crate::notify::{self, Act, Note};
 use crate::runtimes::{self, RuntimeEntry};
@@ -64,13 +61,10 @@ const SMALLEST: (f32, f32) = (980.0, 620.0);
 const TABS: [&str; 4] = ["Input", "Device", "Calls", "Library"];
 const LIBRARY: usize = 3;
 
-/// The window has this interface (else the plain Windows controls).
+/// The window has this interface (else the picture alone fills it: tests
+/// photographing the picture).
 pub fn wanted(snapshot: bool) -> bool {
-    match std::env::var("XRMIMIC_UI").as_deref() {
-        Ok("classic") => false,
-        Ok("glass") => true,
-        _ => !snapshot || chrome(),
-    }
+    !snapshot || chrome()
 }
 
 /// Tests: photograph the interface too.
@@ -86,14 +80,15 @@ pub fn posed() -> bool {
 
 // --------------------------------------------------------------- messages
 
-/// What the window procedure needs to know, and gathers for the next frame.
+/// What the window's thread needs to know, and gathers for the next frame.
 struct Host {
-    #[cfg_attr(not(windows), allow(dead_code))]
-    handle: platform::Handle,
+    /// The Direct3D 11 window that took the interface (glass::win), or 0.
+    #[cfg(windows)]
+    win32: isize,
     scale: f32,
     /// Tests: XRMIMIC_TEST_SCALE.
     fixed_scale: bool,
-    events: platform::Events,
+    events: host::Events,
     /// Where the interface is: the mouse there is not the scene's.
     rects: Vec<Rect>,
     /// A text field has the keys.
@@ -104,7 +99,8 @@ struct Host {
     modal: bool,
     /// The popover is open.
     pop: bool,
-    /// A press on the interface holds the mouse.
+    /// A press on the interface holds the mouse (the Direct3D 11 window).
+    #[cfg_attr(not(windows), allow(dead_code))]
     grabbed: bool,
     cursor: Cursor,
     ask_close: bool,
@@ -165,7 +161,6 @@ struct Pop {
 
 /// What the interface shows and remembers.
 struct Model {
-    handle: platform::Handle,
     shared: Arc<Shared>,
     sim: Arc<Mutex<SimState>>,
     set: Settings,
@@ -217,7 +212,6 @@ impl Paint {
 }
 
 pub struct Glass {
-    handle: platform::Handle,
     renderer: Paint,
     st: State,
     model: Model,
@@ -234,11 +228,10 @@ pub struct Glass {
 }
 
 impl Glass {
-    /// Take the window over.
-    pub unsafe fn new(handle: platform::Handle, renderer: Paint, shared: Arc<Shared>, sim: Arc<Mutex<SimState>>) -> platform::Result<Glass> {
-        platform::dress(handle);
+    /// Take the window's thread's window over.
+    pub fn new(renderer: Paint, shared: Arc<Shared>, sim: Arc<Mutex<SimState>>) -> platform::Result<Glass> {
         let fixed: Option<f32> = std::env::var("XRMIMIC_TEST_SCALE").ok().and_then(|v| v.parse().ok());
-        let scale = fixed.unwrap_or_else(|| platform::scale(handle));
+        let scale = fixed.unwrap_or_else(platform::scale);
         let set = settings::load();
         let on = |name: &str| std::env::var_os(name).is_some_and(|v| v != "0");
         let mut views = Views { mask: set.mask, reproject: set.reproject, ..Default::default() };
@@ -250,10 +243,11 @@ impl Glass {
         }
         HOST.with(|h| {
             *h.borrow_mut() = Some(Host {
-                handle,
+                #[cfg(windows)]
+                win32: 0,
                 scale,
                 fixed_scale: fixed.is_some(),
-                events: platform::Events::default(),
+                events: host::Events::default(),
                 rects: Vec::new(),
                 typing: false,
                 keyboard: false,
@@ -266,9 +260,7 @@ impl Glass {
                 close: false,
             })
         });
-        platform::share(&shared);
         let mut model = Model {
-            handle,
             shared,
             sim,
             saved: set.clone(),
@@ -325,7 +317,6 @@ impl Glass {
         st.opaque = platform::opaque();
         xlog!("glass interface up (scale {scale})");
         Ok(Glass {
-            handle,
             renderer,
             st,
             model,
@@ -341,7 +332,6 @@ impl Glass {
     }
 
     /// The interface asked for the clipboard's text (it reads it next frame).
-    #[cfg_attr(windows, allow(dead_code))]
     pub fn wants_paste(&self) -> bool {
         self.want_paste
     }
@@ -395,15 +385,14 @@ impl Glass {
     pub fn frame(&mut self, now: Now) -> Rect {
         let time = self.started.elapsed().as_secs_f64();
         let Some((mut input, scale, help, close)) = host(|h| {
-            let i = h.events.input.clone();
-            h.events.input.next();
+            let i = h.events.take();
             (i, h.scale, std::mem::take(&mut h.help), std::mem::take(&mut h.close))
         }) else {
             return Rect::default();
         };
         self.scale = scale;
         if std::mem::take(&mut self.want_paste) {
-            input.paste = platform::paste(self.handle);
+            input.paste = platform::paste();
         }
         // Windows' own settings, now and then.
         if time - self.looks_at > 2.0 {
@@ -411,7 +400,7 @@ impl Glass {
             self.st.still = self.still || platform::still();
             self.st.opaque = platform::opaque();
         }
-        let (w, h) = platform::client_size(self.handle);
+        let (w, h) = platform::client_size();
         let size = (w.max(1) as f32 / scale, h.max(1) as f32 / scale);
         let model = &mut self.model;
         model.help ^= help;
@@ -421,7 +410,7 @@ impl Glass {
         let picture = model.build(&mut ui, &now);
         let frame = ui.finish(TIPS);
         if let Some(t) = &frame.copy {
-            platform::copy(self.handle, t);
+            platform::copy(t);
         }
         self.want_paste = frame.want_paste;
         self.layers = frame.layers;
@@ -558,8 +547,8 @@ impl Model {
 
     /// Keep what should be there next time.
     fn remember(&mut self, size: (f32, f32)) {
-        self.set.maximized = platform::zoomed(self.handle);
-        if !self.set.maximized && !platform::iconic(self.handle) {
+        self.set.maximized = platform::zoomed();
+        if !self.set.maximized && !platform::iconic() {
             self.set.size = Some((size.0.round(), size.1.round()));
         }
         self.set.mask = self.views.mask;
@@ -1135,7 +1124,7 @@ impl Model {
             if ui.button(id.with(3), go, None, "End session", Look::Danger, true).clicked || enter {
                 self.closing = false;
                 self.set.ask_close &= !self.never_ask;
-                platform::end_session(self.handle);
+                platform::end_session();
             }
         } else if self.help {
             if ui.shortcuts(Id::of("shortcuts"), &crate::shortcuts::KEYS) {

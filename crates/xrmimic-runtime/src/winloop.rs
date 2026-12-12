@@ -1,16 +1,21 @@
-//! The headset window in a compushady window (winit, `utils::window`): the
-//! glass interface around the app's picture (crate::canvas), the scene's
-//! keyboard and mouse (crate::sceneinput), the control API's pictures. One
-//! loop meant for every platform; Linux runs it today (Windows still has
-//! crate::window).
+//! The headset window in a compushady window (winit, `utils::window`), on
+//! Windows and Linux: the glass interface around the app's picture
+//! (crate::canvas), the scene's keyboard and mouse (crate::sceneinput), the
+//! control API's pictures. What compushady's window does not do (placing it
+//! on a monitor, its smallest size, maximizing, hiding it) is in `os`, from
+//! the window's native handle.
 //!
 //! winit allows one event loop per process, and it cannot move between
 //! threads: one thread ("xrmimic-window") keeps the App for the life of the
-//! process and opens a window for each session, closing it when the session
-//! stops.
+//! process and opens a window for each session. On Windows the loop is
+//! `App::run`, which keeps drawing while the window is dragged or resized
+//! (Windows holds the thread in its own move and size loop then); `run`
+//! ends once no window is left, so a session's window stays, hidden, until
+//! the next session's replaces it. On Linux nothing holds the loop: it polls,
+//! and closes each session's window when the session stops.
 
 use crate::canvas::{self, Canvas};
-use crate::glass::{self, linux as host};
+use crate::glass::{self, host};
 use crate::passthrough::Passthrough;
 use crate::sceneinput::{self, Action, Scene};
 use crate::shared::Shared;
@@ -23,6 +28,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{SimState, LEFT, RIGHT};
 
+// What compushady's window lacks, per platform.
+#[cfg(windows)]
+#[path = "winloop/win32.rs"]
+pub mod os;
+#[cfg(not(windows))]
+#[path = "winloop/unix.rs"]
+pub mod os;
+
 /// A session's window, as the headset starts and stops it.
 pub struct Window {
     shared: Arc<Shared>,
@@ -32,20 +45,30 @@ pub struct Window {
 
 /// A session for the window thread.
 struct Session {
+    /// The app's graphics adapter (Windows: its LUID, low and high part).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    luid: (u32, i32),
     sim: Arc<Mutex<SimState>>,
     shared: Arc<Shared>,
     /// Dropped when the window is closed.
     _closed: mpsc::Sender<()>,
 }
 
+impl Session {
+    fn stopped(&self) -> bool {
+        self.shared.stop.load(Ordering::SeqCst)
+    }
+}
+
 /// The window thread's inbox (it starts with the first session).
 static INBOX: Mutex<Option<mpsc::Sender<Session>>> = Mutex::new(None);
 
 impl Window {
-    /// Open the session's window on the window thread.
-    pub fn spawn(sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> Window {
+    /// Open the session's window on the window thread. `luid`: the app's
+    /// graphics adapter (Windows), where the window opens the frames.
+    pub fn spawn(luid: (u32, i32), sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> Window {
         let (tx, rx) = mpsc::channel();
-        let session = Session { sim, shared: shared.clone(), _closed: tx };
+        let session = Session { luid, sim, shared: shared.clone(), _closed: tx };
         let mut inbox = INBOX.lock().unwrap();
         if inbox.is_none() {
             let (itx, irx) = mpsc::channel();
@@ -71,53 +94,114 @@ impl Window {
 
 /// The window thread: the App, and a window for each session in turn.
 fn serve(inbox: mpsc::Receiver<Session>) {
-    pin();
-    let mut app = match App::new() {
-        Ok(a) => Some(a),
+    os::pin();
+    os::dpi_aware();
+    match App::new() {
+        Ok(app) => drive(app, inbox),
         Err(e) => {
             xlog!("no headset window (headless): {e}");
-            None
+            // Each session goes at once: its window will not come.
+            for s in inbox {
+                s.shared.window_up.store(false, Ordering::SeqCst);
+            }
         }
-    };
+    }
+}
+
+/// Linux: poll the loop while a session's window is open.
+#[cfg(not(windows))]
+fn drive(mut app: App, inbox: mpsc::Receiver<Session>) {
     for s in inbox {
-        if s.shared.stop.load(Ordering::SeqCst) {
+        if s.stopped() {
             continue;
         }
-        let Some(app) = app.as_mut() else { continue };
-        if let Err(e) = run(app, &s.sim, &s.shared) {
-            xlog!("window thread failed: {e}");
+        let mut open = match Open::new(&mut app, s) {
+            Ok(o) => o,
+            Err(e) => {
+                xlog!("window thread failed: {e}");
+                continue;
+            }
+        };
+        while !open.session.stopped() {
+            if let Err(e) = app.poll() {
+                xlog!("window thread failed: {e}");
+                break;
+            }
+            if !open.frame(&mut app) {
+                break;
+            }
         }
-        s.shared.window_up.store(false, Ordering::SeqCst);
+        let id = open.close();
+        if let Some(w) = app.window_mut(id) {
+            w.close();
+        }
+        // The window goes at the next poll.
+        let _ = app.poll();
+        xlog!("window closed");
     }
 }
 
-/// The thread runs this library's code until the process ends: the library
-/// must stay loaded (the OpenXR loader unloads runtimes it no longer uses).
-#[cfg(unix)]
-fn pin() {
-    unsafe {
-        let mut info: libc::Dl_info = std::mem::zeroed();
-        if libc::dladdr(pin as *const libc::c_void, &mut info) == 0 || info.dli_fname.is_null() {
-            return;
+/// Windows: `App::run`, frames even in Windows' move and size loop. A
+/// stopped session's window is hidden and kept (the loop ends with its last
+/// window) until the next session's window is made.
+#[cfg(windows)]
+fn drive(app: App, inbox: mpsc::Receiver<Session>) {
+    let mut open: Option<Open> = None;
+    let mut parked: Option<WindowId> = None;
+    let ran = app.run(move |app| {
+        if let Some(o) = &mut open {
+            if !o.session.stopped() && o.frame(app) {
+                return Ok(());
+            }
+            let id = open.take().map(|o| o.close());
+            if let Some(w) = id.and_then(|id| app.window(id)) {
+                os::hide(os::hwnd(w));
+            }
+            if let Some(old) = std::mem::replace(&mut parked, id) {
+                if let Some(w) = app.window_mut(old) {
+                    w.close();
+                }
+            }
+            xlog!("window closed");
+            return Ok(());
         }
-        // Built into a program (tests, examples): nothing unloads it.
-        let path = std::path::PathBuf::from(std::ffi::OsStr::from_encoded_bytes_unchecked(std::ffi::CStr::from_ptr(info.dli_fname).to_bytes()));
-        if std::env::current_exe().ok().and_then(|e| e.canonicalize().ok()) == path.canonicalize().ok() {
-            return;
+        match inbox.recv_timeout(Duration::from_millis(50)) {
+            Ok(s) if !s.stopped() => match Open::new(app, s) {
+                Ok(o) => {
+                    // The new window is there: the old one can go.
+                    if let Some(w) = parked.take().and_then(|id| app.window_mut(id)) {
+                        w.close();
+                    }
+                    open = Some(o);
+                }
+                Err(e) => xlog!("window thread failed: {e}"),
+            },
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => app.exit(),
         }
-        if libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_NODELETE).is_null() {
-            xlog!("the runtime could not keep itself loaded: its window thread may outlive it");
-        }
+        Ok(())
+    });
+    if let Err(e) = ran {
+        xlog!("the window loop ended: {e}");
     }
 }
-
-#[cfg(not(unix))]
-fn pin() {}
 
 /// The window's device: on the app's GPU, where the hub's frames open; any
 /// GPU when there is no hub (the interface only).
-fn device(shared: &Shared) -> Result<Device, String> {
-    let uuid = shared.slot.lock().unwrap().uuid;
+#[cfg(windows)]
+fn device(s: &Session) -> Result<Device, String> {
+    if s.luid != (0, 0) {
+        let luid = windows::Win32::Foundation::LUID { LowPart: s.luid.0, HighPart: s.luid.1 };
+        return canvas::device_on(luid).map_err(|e| format!("the window's device on the app's GPU: {e}"));
+    }
+    Device::best(compushady::BackendKind::D3D12).map_err(|e| format!("the window's device: {e}"))
+}
+
+/// The window's device: on the app's GPU, where the hub's frames open; any
+/// GPU when there is no hub (the interface only).
+#[cfg(not(windows))]
+fn device(s: &Session) -> Result<Device, String> {
+    let uuid = s.shared.slot.lock().unwrap().uuid;
     if uuid != [0; 16] {
         return canvas::device_on(uuid).map_err(|e| format!("the window's device on the app's GPU: {e}"));
     }
@@ -172,7 +256,7 @@ fn cursor_icon(c: xrmimic_ui::ui::Cursor) -> CursorIcon {
 
 /// The views without the interface, as the tests set them (the mask off
 /// for snapshots unless XRMIMIC_TEST_MASK=1, as their pictures assume).
-fn plain_views() -> glass::Views {
+pub(crate) fn plain_views() -> glass::Views {
     let on = |name: &str| std::env::var_os(name).is_some_and(|v| v != "0");
     glass::Views {
         depth: on("XRMIMIC_TEST_DEPTH_VIEW"),
@@ -184,6 +268,8 @@ fn plain_views() -> glass::Views {
 
 /// What the loop keeps from frame to frame besides the drawing.
 struct Round {
+    /// The window's native handle (Windows; 0 elsewhere).
+    hwnd: isize,
     scene: Scene,
     /// Take the headset off or put it back on.
     presence: bool,
@@ -202,8 +288,9 @@ struct Round {
 }
 
 impl Round {
-    fn new() -> Round {
+    fn new(hwnd: isize) -> Round {
         Round {
+            hwnd,
             scene: Scene::default(),
             presence: false,
             switch_result: Arc::default(),
@@ -218,16 +305,16 @@ impl Round {
         }
     }
 
-    /// Closing the headset ends the session; the runtime closes the window
-    /// once the app has ended it.
+    /// Closing the headset ends the session; the window hides (where it
+    /// can), and the runtime closes it once the app has ended the session.
     fn end_session(&mut self, shared: &Shared) {
         if !std::mem::replace(&mut self.ended, true) {
             xlog!("headset window closed: ending the session");
         }
         shared.close_requested.store(true, Ordering::SeqCst);
+        os::hide(self.hwnd);
         self.scene.lose();
     }
-
 
     /// The window's events of this frame: the scene's share (what is not on
     /// the interface), the keys that act at once, closing.
@@ -393,7 +480,11 @@ impl Round {
             let app_name = shared.app_name.lock().unwrap().clone();
             let hand = if active == LEFT { "LEFT" } else { "RIGHT" };
             let title = if self.switching {
-                "XRMimic - switching the system OpenXR runtime".to_string()
+                if cfg!(windows) {
+                    "XRMimic - switching the system OpenXR runtime (answer the Windows prompt)".to_string()
+                } else {
+                    "XRMimic - switching the system OpenXR runtime".to_string()
+                }
             } else if glass.is_some() {
                 // The interface shows the rest (fps included).
                 if app_name.is_empty() { "XRMimic".to_string() } else { format!("XRMimic - {app_name}") }
@@ -409,119 +500,153 @@ impl Round {
     }
 }
 
-/// One session's window: open it, draw it until the session stops, close it.
-fn run(app: &mut App, sim: &Arc<Mutex<SimState>>, shared: &Arc<Shared>) -> Result<(), String> {
-    let e = |e: compushady::Error| e.to_string();
-    let started = Instant::now();
-    let device = device(shared)?;
-    let device_ms = started.elapsed().as_secs_f32() * 1e3;
-    let snapshot = snapshot_path();
-    // Glass is the whole interface; without it (tests photographing the
-    // picture alone) the picture fills the window.
-    let mut glass = None;
-    if glass::wanted(snapshot.is_some()) {
-        let made = xrmimic_ui::gpu::Renderer::new(&device)
-            .map_err(e)
-            .and_then(|r| unsafe { glass::Glass::new(host::Handle(0), glass::Paint::Gpu(r), shared.clone(), sim.clone()) });
-        match made {
-            Ok(g) => glass = Some(g),
-            Err(err) => xlog!("glass interface failed, showing the picture alone: {err}"),
-        }
-    }
-    // What was asked of a window before this one is not this one's.
-    let _ = host::take_asks();
-    let _ = host::take_copy();
-    // The size it had, in logical pixels (the scale is the window's, known
-    // once it is made). Placement, the smallest size and maximizing are not
-    // compushady's to give: the window system places it.
-    let (lw, lh) = glass.as_ref().map(|g| g.wanted_size()).unwrap_or((1464.0, 768.0));
-    let desc = WindowDesc {
-        title: "XRMimic".into(),
-        width: lw.round() as u32,
-        height: lh.round() as u32,
-        format: canvas::FORMAT,
-        num_buffers: 3,
-        close_on_request: false,
-        theme: Some(Theme::Dark),
-        ..Default::default()
-    };
-    let id = app.create_window(&device, &desc).map_err(e)?;
-    let scale = app.window(id).map_or(1.0, |w| w.scale_factor() as f32);
-    if (scale - 1.0).abs() > 0.01 {
-        if let Some(w) = app.window(id) {
-            w.set_size((lw * scale).round() as u32, (lh * scale).round() as u32);
-        }
-    }
-    let r = draw(app, id, &device, glass, sim, shared, &snapshot, started, device_ms);
-    shared.window_up.store(false, Ordering::SeqCst);
-    if let Some(w) = app.window_mut(id) {
-        w.close();
-    }
-    // The window goes at the next poll.
-    let _ = app.poll();
-    xlog!("window closed");
-    r
+/// A session's window, open, and what draws it.
+struct Open {
+    session: Session,
+    id: WindowId,
+    canvas: Canvas,
+    glass: Option<glass::Glass>,
+    round: Round,
+    passthrough: Passthrough,
+    snapshot: Option<std::path::PathBuf>,
+    /// XRMIMIC_HIDDEN (Windows): never shown, frames still drawn.
+    hidden: bool,
+    /// A frame that fails says so, the first few times.
+    failures: u32,
 }
 
-/// The window's frames until the session stops.
-#[allow(clippy::too_many_arguments)]
-fn draw(
-    app: &mut App,
-    id: WindowId,
-    device: &Device,
-    mut glass: Option<glass::Glass>,
-    sim: &Arc<Mutex<SimState>>,
-    shared: &Arc<Shared>,
-    snapshot: &Option<std::path::PathBuf>,
-    started: Instant,
-    device_ms: f32,
-) -> Result<(), String> {
-    let mut canvas = Canvas::new(device).map_err(|e| e.to_string())?;
-    let mut round = Round::new();
-    let mut passthrough = Passthrough::new();
-    // A frame that fails says so, the first few times.
-    let mut failures = 0u32;
-    shared.window_up.store(true, Ordering::SeqCst);
-    xlog!(
-        "window up (compushady on {}, {}; device in {device_ms:.0} ms, all in {:.0} ms)",
-        device.info().name,
-        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) { "Wayland" } else { "X11" },
-        started.elapsed().as_secs_f32() * 1e3
-    );
-    while !shared.stop.load(Ordering::SeqCst) {
-        app.poll().map_err(|e| e.to_string())?;
-        let Some(w) = app.window(id) else { break };
+impl Open {
+    /// Open the session's window.
+    fn new(app: &mut App, session: Session) -> Result<Open, String> {
+        let e = |e: compushady::Error| e.to_string();
+        let started = Instant::now();
+        let device = device(&session)?;
+        let device_ms = started.elapsed().as_secs_f32() * 1e3;
+        let snapshot = snapshot_path();
+        let hidden = os::hidden();
+        let (sim, shared) = (&session.sim, &session.shared);
+        // Glass is the whole interface; without it (tests photographing the
+        // picture alone) the picture fills the window.
+        let mut glass = None;
+        if glass::wanted(snapshot.is_some()) {
+            let made = xrmimic_ui::gpu::Renderer::new(&device)
+                .map_err(e)
+                .and_then(|r| glass::Glass::new(glass::Paint::Gpu(r), shared.clone(), sim.clone()));
+            match made {
+                Ok(g) => glass = Some(g),
+                Err(err) => xlog!("glass interface failed, showing the picture alone: {err}"),
+            }
+        }
+        // What was asked of a window before this one is not this one's.
+        let _ = host::take_asks();
+        let _ = host::take_copy();
+        // The size it had, in logical pixels (the scale is the window's, known
+        // once it is made).
+        let logical = glass.as_ref().map(|g| g.wanted_size()).unwrap_or((1464.0, 768.0));
+        let desc = WindowDesc {
+            title: "XRMimic".into(),
+            width: logical.0.round() as u32,
+            height: logical.1.round() as u32,
+            format: canvas::FORMAT,
+            num_buffers: 3,
+            close_on_request: false,
+            theme: Some(Theme::Dark),
+            // Windows: shown once placed, without taking the focus.
+            visible: !cfg!(windows),
+            ..Default::default()
+        };
+        let id = app.create_window(&device, &desc).map_err(e)?;
+        let w = app.window(id).ok_or("the window went at once")?;
+        let hwnd = os::hwnd(w);
+        if let Some((px, iw, ih)) = crate::icon::rgba(64) {
+            if let Err(err) = w.set_icon(Some((&px, iw, ih))) {
+                xlog!("the window's icon: {err}");
+            }
+        }
+        let posed = glass::posed();
+        os::open(
+            w,
+            os::Opening {
+                logical,
+                smallest: glass.as_ref().map(|_| glass::Glass::smallest()),
+                seen: !posed && !hidden,
+                posed,
+                hidden,
+                maximized: glass.as_ref().is_some_and(|g| g.maximized()),
+                dark: glass.is_some(),
+            },
+        );
+        let canvas = Canvas::new(&device).map_err(e)?;
+        shared.window_up.store(true, Ordering::SeqCst);
+        xlog!(
+            "window up (hidden: {hidden}, compushady on {}, {}; device in {device_ms:.0} ms, all in {:.0} ms)",
+            device.info().name,
+            os::system(),
+            started.elapsed().as_secs_f32() * 1e3
+        );
+        Ok(Open {
+            session,
+            id,
+            canvas,
+            glass,
+            round: Round::new(hwnd),
+            passthrough: Passthrough::new(),
+            snapshot,
+            hidden,
+            failures: 0,
+        })
+    }
+
+    /// The session's window is done: what draws it goes (before the window,
+    /// which the caller closes or keeps), the session is let go.
+    fn close(self) -> WindowId {
+        let Open { session, id, canvas, glass, .. } = self;
+        drop(canvas);
+        drop(glass);
+        session.shared.window_up.store(false, Ordering::SeqCst);
+        drop(session);
+        id
+    }
+
+    /// One frame of the window, its events already gathered by the App.
+    /// False: the window is gone.
+    fn frame(&mut self, app: &mut App) -> bool {
+        let Open { session, id, canvas, glass, round, passthrough, snapshot, hidden, failures } = self;
+        let id = *id;
+        let (sim, shared) = (&session.sim, &session.shared);
+        let Some(w) = app.window(id) else { return false };
         let focused = w.input().focused();
         let scale = w.scale_factor() as f32;
         let mouse = w.input().mouse_position();
         round.events(app.events().iter().filter(|e| e.window == id), mouse, glass.is_some(), shared);
-        let (active, present) = round.input(&mut glass, focused, sim, shared);
-        let Some(w) = app.window(id) else { break };
+        let (active, present) = round.input(glass, focused, sim, shared);
+        let Some(w) = app.window(id) else { return false };
         let slot = shared.slot.lock().unwrap().clone();
         let (ww, wh) = w.size();
         let swapchain = w.swapchain().filter(|_| ww > 0 && wh > 0);
         let Some(sc) = swapchain else {
             // Minimized: nothing to draw.
             std::thread::sleep(Duration::from_millis(16));
-            round.after(app, id, &mut glass, shared, snapshot, slot.frames, active, || canvas.read_canvas());
-            continue;
+            round.after(app, id, glass, shared, snapshot, slot.frames, active, || canvas.read_canvas());
+            return true;
         };
-        // The swapchain follows the window's size at its next image: take it
-        // now, and draw at its size.
-        let size = match sc.acquire() {
-            Ok(_) => (sc.width(), sc.height()),
+        // The swapchain follows the window's size when an image is taken:
+        // take it now (it keeps its size while held), and draw at its size.
+        let image = match sc.acquire() {
+            Ok(i) => i,
             Err(err) => {
-                failures += 1;
-                if failures <= 5 {
+                *failures += 1;
+                if *failures <= 5 {
                     xlog!("the window's swapchain: {err}");
                 }
                 std::thread::sleep(Duration::from_millis(50));
-                continue;
+                return true;
             }
         };
+        let size = (sc.width(), sc.height());
         match canvas.ensure(size) {
             Ok(true) => {
-                if let Some(g) = &mut glass {
+                if let Some(g) = glass.as_mut() {
                     g.release();
                 }
             }
@@ -529,11 +654,12 @@ fn draw(
             Err(err) => {
                 xlog!("the window's canvas failed: {err}");
                 std::thread::sleep(Duration::from_millis(100));
-                continue;
+                return true;
             }
         }
         if glass.is_some() {
-            host::tell(host::Shown { size, scale, maximized: false, minimized: false });
+            let (maximized, minimized) = os::state(round.hwnd);
+            host::tell(host::Shown { size, scale, maximized, minimized });
             // A drag on the scene does not touch the interface it crosses.
             if !round.scene.dragging() {
                 host::feed(w.input());
@@ -544,7 +670,7 @@ fn draw(
         let shown = glass.as_ref().map_or(round.views, |g| g.views());
         let views = &slot.views;
         // Where: the place the interface leaves, or the whole window.
-        let stage = match &mut glass {
+        let stage = match glass.as_mut() {
             Some(g) => {
                 let eyes = canvas.eyes_aspect().filter(|_| slot.latest_value > 0);
                 let r = g.frame(glass::Now {
@@ -563,7 +689,7 @@ fn draw(
         let drawn = (|| -> compushady::Result<bool> {
             let mut list = canvas.begin()?;
             let target = canvas.target().cloned().ok_or_else(|| compushady::Error::Value("no canvas".into()))?;
-            match &mut glass {
+            match glass.as_mut() {
                 Some(g) => g.under_gpu(&mut list, &target)?,
                 None => canvas.clear(&mut list, [0.06, 0.07, 0.09, 1.0])?,
             }
@@ -586,13 +712,13 @@ fn draw(
                 head,
                 now,
                 amps,
-                passthrough: &passthrough,
+                passthrough: &*passthrough,
                 picture,
                 depth_check: shared.depth_flip_auto.load(Ordering::Relaxed),
             };
             canvas.compose(&mut list, scene)?;
             canvas.mark(&mut list, 2)?;
-            if let Some(g) = &mut glass {
+            if let Some(g) = glass.as_mut() {
                 g.over_gpu(&mut list)?;
             }
             canvas.mark(&mut list, 3)?;
@@ -606,6 +732,7 @@ fn draw(
             }
             Ok(turn)
         })();
+        drop(image);
         match drawn {
             // Is the app's depth upside down against its colour? Turn it
             // over (unless XRMIMIC_DEPTH_FLIP fixed it).
@@ -615,8 +742,8 @@ fn draw(
                 }
             }
             Err(err) => {
-                failures += 1;
-                if failures <= 5 {
+                *failures += 1;
+                if *failures <= 5 {
                     xlog!("window frame failed: {err}");
                 }
                 std::thread::sleep(Duration::from_millis(50));
@@ -630,7 +757,11 @@ fn draw(
                 w.set_cursor(cursor_icon(c));
             }
         }
-        round.after(app, id, &mut glass, shared, snapshot, slot.frames, active, || canvas.read_canvas());
+        // A hidden window's frames are not paced by the screen.
+        if *hidden {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        round.after(app, id, glass, shared, snapshot, slot.frames, active, || canvas.read_canvas());
         // Eye captures, from the frame as the window has it.
         if slot.latest_value > 0 {
             let waiting = std::mem::take(&mut *shared.eye_requests.lock().unwrap());
@@ -650,11 +781,8 @@ fn draw(
         if glass.as_ref().is_some_and(|g| g.wants_paste()) {
             host::paste_text(app.clipboard_text().ok().flatten());
         }
+        true
     }
-    // The canvas and the interface go before the window.
-    drop(canvas);
-    drop(glass);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -665,14 +793,14 @@ mod tests {
         Event { kind, flags, window: WindowId(1), code, extra: 0, x: at.0, y: at.1 }
     }
 
-    /// The window's events reach the simulated user as the Win32 window's
-    /// messages do: drags, the wheel, held keys, the keys that act at once,
-    /// closing (no interface here: all of it is the scene's).
+    /// The window's events reach the simulated user: drags, the wheel, held
+    /// keys, the keys that act at once, closing (no interface here: all of
+    /// it is the scene's).
     #[test]
     fn window_events_drive_the_user() {
         let shared = Arc::new(Shared::default());
         let sim = Arc::new(Mutex::new(SimState::new(&crate::headset::device())));
-        let mut round = Round::new();
+        let mut round = Round::new(0);
         let key = |k: K, down: bool| event(EventKind::KEY, down as u32, k.0, (0.0, 0.0));
         let events = [
             key(K::W, true),

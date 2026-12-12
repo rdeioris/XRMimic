@@ -77,14 +77,13 @@ pub fn srgb(format: i32) -> bool {
 }
 
 impl Canvas {
-    /// # Safety
-    /// `hwnd` must stay valid as long as the canvas.
-    pub unsafe fn new(device: &Device, hwnd: isize) -> Result<Canvas> {
-        use raw_window_handle::*;
+    /// The canvas on `device`, shown in a swapchain from outside (the
+    /// window's: `submit_to`, `present_to`).
+    pub fn new(device: &Device) -> Result<Canvas> {
         let native = device.export_native()?;
         let raw = native.handles[0] as *mut std::ffi::c_void;
-        let d12 = ID3D12Device::from_raw_borrowed(&raw).ok_or_else(|| Error::Value("no D3D12 device".into()))?.clone();
-        let h = std::num::NonZeroIsize::new(hwnd).ok_or_else(|| Error::Value("no window".into()))?;
-        Canvas::make(device, d12, Some((RawDisplayHandle::Windows(WindowsDisplayHandle::new()), RawWindowHandle::Win32(Win32WindowHandle::new(h)))))
+        // SAFETY: the handle is the live device's, borrowed for the clone.
+        let d12 = unsafe { ID3D12Device::from_raw_borrowed(&raw) }.ok_or_else(|| Error::Value("no D3D12 device".into()))?.clone();
+        Canvas::make(device, d12)
     }
 }

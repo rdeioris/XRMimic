@@ -1,16 +1,16 @@
-//! The interface's Linux side. The window is compushady's (winit), run by
-//! the window thread; it tells the interface what it needs here, each frame:
-//! the window's state (`tell`), its input (`feed`), and the clipboard's text
-//! when the interface asked for it (`Glass::wants_paste`, then `paste_text`).
-//! What the interface asks of the window waits for it the same way: text to
-//! copy (`take_copy`), and the headset and session buttons (`take_asks`).
+//! The window the interface lives in, as the window's thread tells it, on
+//! every platform. The headset window is compushady's (winit, crate::winloop);
+//! each frame it tells the interface what it needs: the window's state
+//! (`tell`), its input (`feed`), and the clipboard's text when the interface
+//! asked for it (`Glass::wants_paste`, then `paste_text`). What the interface
+//! asks of the window waits for it the same way: text to copy (`take_copy`),
+//! and the headset and session buttons (`take_asks`).
+//!
+//! The old Direct3D 11 window (XRMIMIC_WINDOW=d3d11) is a Win32 window: its
+//! messages reach the interface through glass::win, the rest as here.
 
 use super::*;
 use std::cell::{Cell, RefCell};
-
-/// The window, by an id of the window thread's choosing (one window).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Handle(pub u64);
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -47,6 +47,9 @@ pub struct Asks {
 pub struct Events {
     pub input: xrmimic_ui::ui::Input,
     app: xrmimic_ui::app::Events,
+    /// The Direct3D 11 window's messages (glass::win), when it is that one.
+    #[cfg(windows)]
+    pub(super) win: Option<xrmimic_ui::win::Events>,
 }
 
 impl Events {
@@ -63,6 +66,20 @@ impl Events {
         o.wheel += i.wheel;
         o.keys.extend(i.keys);
         o.typed.push_str(&i.typed);
+    }
+
+    /// What waits, for the interface's frame; the next one starts.
+    pub(super) fn take(&mut self) -> xrmimic_ui::ui::Input {
+        #[cfg(windows)]
+        let input = match &mut self.win {
+            Some(w) => &mut w.input,
+            None => &mut self.input,
+        };
+        #[cfg(not(windows))]
+        let input = &mut self.input;
+        let i = input.clone();
+        input.next();
+        i
     }
 }
 
@@ -149,42 +166,53 @@ impl Glass {
     }
 }
 
-pub unsafe fn dress(_handle: Handle) {}
-
-pub unsafe fn scale(_handle: Handle) -> f32 {
+/// Pixels in a logical one, as the window last said.
+pub fn scale() -> f32 {
     SHOWN.with(|s| s.get().scale).max(0.5)
 }
 
-pub fn share(_shared: &Arc<Shared>) {}
+/// No animations: Windows' "Animation effects" off.
+#[cfg(windows)]
+pub fn still() -> bool {
+    xrmimic_ui::win::still()
+}
+
+/// No translucency: Windows' "Transparency effects" off.
+#[cfg(windows)]
+pub fn opaque() -> bool {
+    xrmimic_ui::win::opaque()
+}
 
 /// No animations: XRMIMIC_STILL=1 (desktops have no common setting for it).
+#[cfg(not(windows))]
 pub fn still() -> bool {
     std::env::var_os("XRMIMIC_STILL").is_some_and(|v| v != "0")
 }
 
 /// No translucency: XRMIMIC_OPAQUE=1.
+#[cfg(not(windows))]
 pub fn opaque() -> bool {
     std::env::var_os("XRMIMIC_OPAQUE").is_some_and(|v| v != "0")
 }
 
-pub fn paste(_handle: Handle) -> Option<String> {
+pub fn paste() -> Option<String> {
     PASTE.with(|p| p.borrow_mut().take())
 }
 
-pub fn copy(_handle: Handle, text: &str) {
+pub fn copy(text: &str) {
     COPY.with(|c| *c.borrow_mut() = Some(text.to_string()));
 }
 
-pub fn client_size(_handle: Handle) -> (i32, i32) {
+pub fn client_size() -> (i32, i32) {
     let s = SHOWN.with(|s| s.get());
     (s.size.0 as i32, s.size.1 as i32)
 }
 
-pub fn zoomed(_handle: Handle) -> bool {
+pub fn zoomed() -> bool {
     SHOWN.with(|s| s.get().maximized)
 }
 
-pub fn iconic(_handle: Handle) -> bool {
+pub fn iconic() -> bool {
     SHOWN.with(|s| s.get().minimized)
 }
 
@@ -204,11 +232,15 @@ pub fn switch_hand() {
     ask(|a| a.switch_hand = true);
 }
 
-pub fn end_session(_handle: Handle) {
+pub fn end_session() {
     ask(|a| a.end_session = true);
 }
 
+#[cfg(windows)]
+pub use super::win::{open, recycle};
+
 /// Open a file, or show it in its folder, with the desktop's own programs.
+#[cfg(not(windows))]
 pub fn open(what: std::path::PathBuf, show: bool) {
     let target = if show { what.parent().map(|p| p.to_path_buf()).unwrap_or(what) } else { what };
     std::thread::spawn(move || {
@@ -219,6 +251,7 @@ pub fn open(what: std::path::PathBuf, show: bool) {
 }
 
 /// Move a file to the desktop's trash.
+#[cfg(not(windows))]
 pub fn recycle(path: std::path::PathBuf) {
     std::thread::spawn(move || {
         let done = std::process::Command::new("gio").arg("trash").arg(&path).status();

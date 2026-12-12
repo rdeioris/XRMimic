@@ -735,18 +735,18 @@ def qrot(q, v):
 
 
 class Window:
-    """Where things land in the headset window's snapshot: the view sits under
-    the 34 px toolbar, letterboxed to both eyes side by side."""
+    """Where things land in the headset window's snapshot: the picture fills
+    the window (no interface around it), letterboxed to both eyes side by side."""
 
     def __init__(self, path, eye_w, eye_h):
         self.w, self.h, self.px = read_bmp(path)
-        vw0, vh0 = self.w, self.h - 34
+        vw0, vh0 = self.w, self.h
         aspect = eye_w * 2 / eye_h
         vw, vh = vw0, vw0 / aspect
         if vh > vh0:
             vh, vw = vh0, vh0 * aspect
-        self.vx0, self.vy0, self.vw0, self.vh0 = 0, 34, vw0, vh0
-        self.x0, self.y0, self.vw, self.vh = (vw0 - vw) / 2, 34 + (vh0 - vh) / 2, vw, vh
+        self.vx0, self.vy0, self.vw0, self.vh0 = 0, 0, vw0, vh0
+        self.x0, self.y0, self.vw, self.vh = (vw0 - vw) / 2, (vh0 - vh) / 2, vw, vh
 
     def eye_point(self, e, view, p):
         """Pixel of world point p (LOCAL space) in eye e drawn from view (pose, fov)."""
@@ -1521,7 +1521,7 @@ def s_centre():
     w, h = win.vw0, win.vw0 / aspect
     if h > win.vh0:
         h, w = win.vh0, win.vh0 * aspect
-    x0, y0 = (win.vw0 - w) / 2, 34 + (win.vh0 - h) / 2
+    x0, y0 = (win.vw0 - w) / 2, win.vy0 + (win.vh0 - h) / 2
     at = lambda tx: (x0 + (tx - ct[0]) / (ct[1] - ct[0]) * w, y0 + h / 2)
     c.colour('centre view: left of centre from the left eye', win.px(*at(-0.4)), rgb(RED))
     c.colour('centre view: right of centre from the right eye', win.px(*at(0.4)), rgb(GREEN))
@@ -2540,6 +2540,9 @@ def child(test):
     # the caller's shell), but the same runtime as this process.
     env = {k: v for k, v in os.environ.items() if not k.startswith('XRMIMIC_')}
     env['XRMIMIC_TEST_DLL'] = DLL
+    # XRMIMIC_WINDOW=d3d11: the same tests against the old Direct3D 11 window.
+    if os.environ.get('XRMIMIC_WINDOW'):
+        env['XRMIMIC_WINDOW'] = os.environ['XRMIMIC_WINDOW']
     env.update(extra)
     env['XRMIMIC_LOG'] = os.path.join(work, 'xrmimic.log')
     env['XRMIMIC_CAPTURE'] = os.path.join(work, 'capture.bmp')

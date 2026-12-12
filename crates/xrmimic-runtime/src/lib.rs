@@ -8,7 +8,6 @@
 pub mod log;
 pub mod runtimes;
 pub mod shortcuts;
-#[cfg(windows)]
 pub mod icon;
 pub mod time;
 pub mod trace;
@@ -55,42 +54,25 @@ mod opengl;
 #[cfg(target_os = "linux")]
 use vk as gfx;
 
-// The "headset": a desktop window (Linux: when there is a display, else none).
-// The window's interface (glass), its picture (canvas, drawn with
-// compushady) and what they use are built on Linux too.
+// The "headset": a desktop window (Linux: when there is a display, else none),
+// on compushady's App (winit): its interface (glass), its picture (canvas,
+// drawn with compushady), the keyboard and mouse on the scene.
+mod ui;
+mod winloop;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod settings;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod glass;
-#[cfg(windows)]
-mod devicetab;
-#[cfg(windows)]
-mod inputtab;
 mod handtrack;
-#[cfg(windows)]
-mod logview;
-#[cfg(windows)]
-mod window;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod canvas;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod depthwatch;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod camera;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod passthrough;
-#[cfg(windows)]
-use window as ui;
-// The keyboard and mouse on the scene, for any window.
-#[cfg_attr(windows, allow(dead_code))]
 mod sceneinput;
-// The headset window on compushady's App (winit): Linux for now.
-#[cfg(target_os = "linux")]
-mod winloop;
-#[cfg(target_os = "linux")]
-mod headless;
-#[cfg(target_os = "linux")]
-use headless as ui;
+// The old Direct3D 11 window (XRMIMIC_WINDOW=d3d11).
+#[cfg(windows)]
+mod window;
 
 pub use exports::*;
 

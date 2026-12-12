@@ -1,28 +1,36 @@
-//! The interface's Win32 side: the window procedure's messages turned into
-//! the interface's input, the window's size, place and look, the clipboard,
-//! Explorer, and the Direct3D 11 renderer of the old window.
+//! The interface's Windows side: Explorer and the Recycle Bin, and the old
+//! Direct3D 11 window (XRMIMIC_WINDOW=d3d11): its window procedure's
+//! messages turned into the interface's input, and its renderer.
 
 use super::*;
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
-use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use xrmimic_ui::win;
 
-pub type Handle = HWND;
-pub type Events = win::Events;
-pub type Result<T> = windows::core::Result<T>;
+/// The Direct3D 11 window takes the interface: its messages are the input.
+pub fn adopt(hwnd: HWND) {
+    host(|h| {
+        h.win32 = hwnd.0 as isize;
+        h.events.win = Some(win::Events::default());
+    });
+}
 
 /// This window has the glass interface.
 pub fn is(hwnd: HWND) -> bool {
-    host(|h| h.handle == hwnd).unwrap_or(false)
+    host(|h| h.win32 != 0 && h.win32 == hwnd.0 as isize).unwrap_or(false)
 }
 
 /// WM_MOUSELEAVE.
 const MOUSE_LEAVE: u32 = 0x02A3;
+
+/// The Direct3D 11 window's messages.
+fn events(h: &mut Host) -> &mut win::Events {
+    h.events.win.get_or_insert_with(Default::default)
+}
 
 /// The window procedure's first look at a message; None: the scene's.
 pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -34,12 +42,18 @@ pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LR
         WM_MOUSEMOVE => {
             // A drag on the scene does not touch the interface it crosses.
             if !crate::window::dragging() {
-                host(|h| h.events.mouse(hwnd, msg, wp, lp, h.scale));
+                host(|h| {
+                    let scale = h.scale;
+                    events(h).mouse(hwnd, msg, wp, lp, scale)
+                });
             }
             None
         }
         MOUSE_LEAVE => {
-            host(|h| h.events.mouse(hwnd, msg, wp, lp, h.scale));
+            host(|h| {
+                let scale = h.scale;
+                events(h).mouse(hwnd, msg, wp, lp, scale)
+            });
             done
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
@@ -56,14 +70,16 @@ pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LR
                 }
             }
             host(|h| {
-                h.events.mouse(hwnd, msg, wp, lp, h.scale);
+                let scale = h.scale;
+                events(h).mouse(hwnd, msg, wp, lp, scale);
                 h.grabbed = over && msg == WM_LBUTTONDOWN;
             });
             if over { done } else { None }
         }
         WM_LBUTTONUP => {
             let grabbed = host(|h| {
-                h.events.mouse(hwnd, msg, wp, lp, h.scale);
+                let scale = h.scale;
+                events(h).mouse(hwnd, msg, wp, lp, scale);
                 std::mem::take(&mut h.grabbed)
             })?;
             if !grabbed {
@@ -76,7 +92,7 @@ pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LR
         WM_CAPTURECHANGED => {
             host(|h| {
                 h.grabbed = false;
-                h.events.lose();
+                events(h).lose();
             });
             None
         }
@@ -88,8 +104,10 @@ pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LR
                 let p = (p.x as f32 / h.scale, p.y as f32 / h.scale);
                 let over = h.modal || h.rects.iter().any(|r| r.contains(p));
                 if over {
-                    h.events.input.mouse = Some(p);
-                    h.events.mouse(hwnd, msg, wp, lp, h.scale);
+                    let scale = h.scale;
+                    let e = events(h);
+                    e.input.mouse = Some(p);
+                    e.mouse(hwnd, msg, wp, lp, scale);
                 }
                 over
             })?;
@@ -103,21 +121,21 @@ pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LR
                     true
                 }
                 VK_F6 => {
-                    h.events.key(vk.0 as u32);
+                    events(h).key(vk.0 as u32);
                     true
                 }
                 // Recording works whatever has the keys.
                 VK_F9 => false,
                 _ if h.typing || h.modal => {
-                    h.events.key(vk.0 as u32);
+                    events(h).key(vk.0 as u32);
                     true
                 }
                 VK_ESCAPE if h.pop || h.keyboard => {
-                    h.events.key(vk.0 as u32);
+                    events(h).key(vk.0 as u32);
                     true
                 }
                 VK_TAB | VK_RETURN | VK_SPACE | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN if h.keyboard => {
-                    h.events.key(vk.0 as u32);
+                    events(h).key(vk.0 as u32);
                     true
                 }
                 _ => false,
@@ -127,7 +145,7 @@ pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LR
         WM_CHAR => {
             host(|h| {
                 if h.typing {
-                    h.events.char(wp.0 as u32);
+                    events(h).char(wp.0 as u32);
                 }
             });
             done
@@ -155,10 +173,7 @@ pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LR
         }
         WM_GETMINMAXINFO => {
             let scale = host(|h| h.scale)?;
-            let m = &mut *(lp.0 as *mut MINMAXINFO);
-            m.ptMinTrackSize = POINT { x: (SMALLEST.0 * scale) as i32, y: (SMALLEST.1 * scale) as i32 };
-            // Photographs may be larger than the screen.
-            m.ptMaxTrackSize = POINT { x: 16384, y: 16384 };
+            crate::winloop::os::min_max(&mut *(lp.0 as *mut MINMAXINFO), SMALLEST, scale);
             done
         }
         WM_CLOSE => {
@@ -172,75 +187,9 @@ pub unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LR
     }
 }
 
-/// Before the window is made: its own pixels, sharp on any screen.
-pub unsafe fn dpi_aware() {
-    let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-}
-
-/// The window's look: a dark title bar.
-pub unsafe fn dress(hwnd: HWND) {
-    win::dark_title(hwnd);
-}
-
-/// Pixels in a logical one, as Windows says for the window's screen.
-pub unsafe fn scale(hwnd: HWND) -> f32 {
-    (GetDpiForWindow(hwnd) as f32 / 96.0).max(0.5)
-}
-
-/// The Input tab of the plain controls shares the session too.
-pub fn share(shared: &Arc<Shared>) {
-    crate::inputtab::share(shared.clone());
-}
-
-pub fn still() -> bool {
-    win::still()
-}
-
-pub fn opaque() -> bool {
-    win::opaque()
-}
-
-pub fn paste(hwnd: HWND) -> Option<String> {
-    win::paste(hwnd)
-}
-
-pub fn copy(hwnd: HWND, text: &str) {
-    win::copy(hwnd, text)
-}
-
-/// The window's client area, in pixels.
-pub fn client_size(hwnd: HWND) -> (i32, i32) {
-    let mut r = RECT::default();
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut r);
-    }
-    (r.right, r.bottom)
-}
-
-pub fn zoomed(hwnd: HWND) -> bool {
-    unsafe { IsZoomed(hwnd).as_bool() }
-}
-
-pub fn iconic(hwnd: HWND) -> bool {
-    unsafe { IsIconic(hwnd).as_bool() }
-}
-
-pub fn toggle_presence() {
-    crate::window::toggle_presence();
-}
-
-pub fn switch_hand() {
-    crate::window::switch_hand();
-}
-
-pub fn end_session(hwnd: HWND) {
-    unsafe { crate::window::end_session(hwnd) };
-}
-
 /// Open a file or folder as Explorer would.
 pub fn open(what: std::path::PathBuf, show: bool) {
     use windows::core::HSTRING;
-    use windows::Win32::UI::Shell::ShellExecuteW;
     // Not on the window's thread: Windows may take its time.
     std::thread::spawn(move || unsafe {
         let path = HSTRING::from(what.as_os_str());
@@ -275,36 +224,6 @@ pub fn recycle(path: std::path::PathBuf) {
 }
 
 impl Glass {
-    /// Give the window its size: the one it had, or one that fits the screen.
-    /// `seen`: it goes on the screen (else it stays where it is).
-    pub unsafe fn place(&self, seen: bool) {
-        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
-        let mut m = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let monitor = MonitorFromWindow(self.handle, MONITOR_DEFAULTTOPRIMARY);
-        let fits = seen && GetMonitorInfoW(monitor, &mut m).as_bool();
-        let work = m.rcWork;
-        let (mut w, mut h) = self.model.set.size.filter(|_| !posed()).unwrap_or((1440.0, 868.0));
-        if fits {
-            w = w.min((work.right - work.left) as f32 / self.scale * 0.96);
-            h = h.min((work.bottom - work.top) as f32 / self.scale * 0.92);
-        }
-        let (w, h) = (w.max(SMALLEST.0), h.max(SMALLEST.1));
-        let mut r = RECT { left: 0, top: 0, right: (w * self.scale) as i32, bottom: (h * self.scale) as i32 };
-        let style = WINDOW_STYLE(GetWindowLongW(self.handle, GWL_STYLE) as u32);
-        let _ = AdjustWindowRectExForDpi(&mut r, style, false, WINDOW_EX_STYLE(0), GetDpiForWindow(self.handle));
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let _ = SetWindowPos(self.handle, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        // All of it on the screen.
-        let mut at = RECT::default();
-        if fits && GetWindowRect(self.handle, &mut at).is_ok() {
-            let x = at.left.min(work.right - w).max(work.left);
-            let y = at.top.min(work.bottom - h).max(work.top);
-            if (x, y) != (at.left, at.top) {
-                let _ = SetWindowPos(self.handle, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-        }
-    }
-
     /// Draw what is behind the picture.
     pub fn under(&mut self, back: &ID3D11Texture2D, rtv: &ID3D11RenderTargetView) {
         let Paint::D3d11(r) = &mut self.renderer else { return };

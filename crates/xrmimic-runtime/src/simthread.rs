@@ -101,7 +101,7 @@ impl Driver {
         f.controllers[s.active_controller] = kb;
         #[cfg(windows)]
         {
-            let pad = crate::window::gamepad();
+            let pad = gamepad::state();
             for h in [LEFT, RIGHT] {
                 f.controllers[h] = f.controllers[h].merge(pad.controllers[h]);
             }
@@ -157,16 +157,77 @@ pub fn spawn(sim: Arc<Mutex<SimState>>, shared: Arc<Shared>, driver: Arc<Driver>
                     let want = [LEFT, RIGHT].map(|i| (h[i].amplitude(now) * 65535.0) as u16);
                     if want != rumble {
                         rumble = want;
-                        crate::window::rumble(want);
+                        gamepad::rumble(want);
                     }
                 }
             }
             #[cfg(windows)]
             if rumble != [0, 0] {
-                crate::window::rumble([0, 0]);
+                gamepad::rumble([0, 0]);
             }
         })
         .ok()
+}
+
+/// The first XInput gamepad (Windows).
+#[cfg(windows)]
+mod gamepad {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::UI::Input::XboxController::*;
+    use xrmimic_core::sim::{ControllerInput, InputFrame, LEFT, RIGHT};
+
+    /// The first XInput gamepad's motors (left, right), 0..65535.
+    pub fn rumble(speeds: [u16; 2]) {
+        let mut v = XINPUT_VIBRATION { wLeftMotorSpeed: speeds[0], wRightMotorSpeed: speeds[1] };
+        unsafe {
+            let _ = XInputSetState(0, &mut v);
+        }
+    }
+
+    /// First XInput gamepad, mapped like a pair of Touch controllers.
+    pub fn state() -> InputFrame {
+        let mut st = XINPUT_STATE::default();
+        if unsafe { XInputGetState(0, &mut st) } != ERROR_SUCCESS.0 {
+            return InputFrame::default();
+        }
+        let g = st.Gamepad;
+        let stick = |x: i16, y: i16| {
+            let v = [x as f32 / 32767.0, y as f32 / 32767.0];
+            let m = v[0].hypot(v[1]);
+            if m < 0.24 {
+                [0.0, 0.0]
+            } else {
+                let s = ((m - 0.24) / 0.76).min(1.0) / m;
+                [v[0] * s, v[1] * s]
+            }
+        };
+        let b = |f: XINPUT_GAMEPAD_BUTTON_FLAGS| g.wButtons.0 & f.0 != 0;
+        let trig = |t: u8| if t < 30 { 0.0 } else { t as f32 / 255.0 };
+        let mut f = InputFrame::default();
+        f.controllers[LEFT] = ControllerInput {
+            thumbstick: stick(g.sThumbLX, g.sThumbLY),
+            trigger: trig(g.bLeftTrigger),
+            squeeze: if b(XINPUT_GAMEPAD_LEFT_SHOULDER) { 1.0 } else { 0.0 },
+            button_lower: b(XINPUT_GAMEPAD_X),
+            button_upper: b(XINPUT_GAMEPAD_Y),
+            thumbstick_click: b(XINPUT_GAMEPAD_LEFT_THUMB),
+            menu: b(XINPUT_GAMEPAD_START),
+            ..Default::default()
+        };
+        f.controllers[RIGHT] = ControllerInput {
+            thumbstick: stick(g.sThumbRX, g.sThumbRY),
+            trigger: trig(g.bRightTrigger),
+            squeeze: if b(XINPUT_GAMEPAD_RIGHT_SHOULDER) { 1.0 } else { 0.0 },
+            button_lower: b(XINPUT_GAMEPAD_A),
+            button_upper: b(XINPUT_GAMEPAD_B),
+            thumbstick_click: b(XINPUT_GAMEPAD_RIGHT_THUMB),
+            ..Default::default()
+        };
+        // D-pad walks and turns the head itself (the sticks belong to the app).
+        f.move_forward = (b(XINPUT_GAMEPAD_DPAD_UP) as i32 - b(XINPUT_GAMEPAD_DPAD_DOWN) as i32) as f32;
+        f.turn_rate = (b(XINPUT_GAMEPAD_DPAD_LEFT) as i32 - b(XINPUT_GAMEPAD_DPAD_RIGHT) as i32) as f32 * 1.5;
+        f
+    }
 }
 
 #[cfg(test)]
