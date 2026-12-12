@@ -346,7 +346,7 @@ dependencies = [
 [[package]]
 name = "compushady"
 version = "1.0.0-alpha.3"
-source = "git+https://github.com/rdeioris/compushady?branch=main#f31a9119244444478c6ba8f21acdfb251a6cbc5d"
+source = "git+https://github.com/rdeioris/compushady?branch=main#3beafec16205e4703700a9c7a6ef8eff34fc3c5c"
 dependencies = [
  "arboard",
  "ash",
