@@ -33,7 +33,6 @@ use xrmimic_core::timing::FrameClock;
 /// The device the runtime pretends to be (the Device tab's settings; the
 /// server's, when the headset runs in xrmimic-server).
 pub fn device() -> DeviceProfile {
-    #[cfg(windows)]
     if let Some(d) = crate::remote::connection().and_then(|c| c.device()) {
         return d;
     }

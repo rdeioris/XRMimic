@@ -33,12 +33,16 @@ const SEMAPHORE: vk::ExternalSemaphoreHandleTypeFlags = vk::ExternalSemaphoreHan
 const LINGER: u64 = 30;
 
 /// A window could show the frames: there is a display and the headset is not
-/// hidden. XRMIMIC_HUB=1 turns the hub on anyway, =0 off.
+/// hidden, or the headset is xrmimic-server's (XRMIMIC_SERVER: its window or
+/// its control API reads them). XRMIMIC_HUB=1 turns the hub on anyway, =0 off.
 pub fn wanted() -> bool {
     match std::env::var("XRMIMIC_HUB").as_deref() {
         Ok("1") => return true,
         Ok("0") => return false,
         _ => {}
+    }
+    if crate::remote::wanted() {
+        return true;
     }
     let set = |v: &str| std::env::var_os(v).is_some_and(|d| !d.is_empty() && d != "0");
     (set("WAYLAND_DISPLAY") || set("DISPLAY")) && !set("XRMIMIC_HIDDEN")

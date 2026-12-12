@@ -1,5 +1,5 @@
 //! The runtime's headset in another process: `xrmimic-server` on this
-//! machine (XRMIMIC_SERVER=local; its pipe: XRMIMIC_SERVER_PIPE).
+//! machine (XRMIMIC_SERVER=local; its pipe or socket: XRMIMIC_SERVER_PIPE).
 //!
 //! Two connections per app process: one for requests and their replies (one
 //! at a time), one for the server's pushes (the user, many times a second;
@@ -7,10 +7,11 @@
 //! from the mirror, so the many space and view calls never wait for the
 //! server; the frame clock does (`next_wake` asks the server, which may hold
 //! frames back). After each frame the shared textures' handle values go to
-//! the server, which opens them itself.
+//! the server, which opens them itself (Windows), or their file descriptors
+//! when the server does not have them yet (Linux, crate::pipe::unix).
 
 use crate::headset::{FrameGate, FrameTarget, Headset, HeadsetControl, HeadsetOptions};
-use crate::pipe::{connect, recv, send, Hello, Push, Reply, Request, Role, UserState, PROTOCOL};
+use crate::pipe::{connect, recv, send, Hello, Push, Reply, Request, Role, Stream, UserState, PROTOCOL};
 use crate::shared::Image;
 use crate::xlog;
 use std::collections::HashMap;
@@ -41,7 +42,7 @@ impl Mirror {
 }
 
 pub struct Connection {
-    requests: Mutex<std::fs::File>,
+    requests: Mutex<Stream>,
     mirror: Arc<(Mutex<Mirror>, Condvar)>,
 }
 
@@ -115,7 +116,19 @@ impl Connection {
     fn call(&self, req: &Request) -> std::io::Result<Reply> {
         let mut conn = self.requests.lock().unwrap();
         send(&mut *conn, req)?;
-        match recv(&mut *conn)? {
+        Self::reply(&mut conn)
+    }
+
+    /// A request with file descriptors (Linux).
+    #[cfg(unix)]
+    fn call_fds(&self, req: &Request, fds: &[std::os::fd::RawFd]) -> std::io::Result<Reply> {
+        let mut conn = self.requests.lock().unwrap();
+        crate::pipe::unix::send_fds(&mut conn, req, fds)?;
+        Self::reply(&mut conn)
+    }
+
+    fn reply(conn: &mut Stream) -> std::io::Result<Reply> {
+        match recv(conn)? {
             Reply::Error { message } => Err(std::io::Error::other(message)),
             r => Ok(r),
         }
@@ -144,6 +157,9 @@ pub struct RemoteHeadset {
     stepped: bool,
     gate: Arc<FrameGate>,
     ended: bool,
+    /// Linux: which of the frames' descriptors the server holds.
+    #[cfg(unix)]
+    fds: Mutex<crate::pipe::unix::FdSender>,
 }
 
 impl RemoteHeadset {
@@ -155,6 +171,9 @@ impl RemoteHeadset {
             depth_flip: options.depth_flip,
             depth_flip_auto: options.depth_flip_auto,
             luid,
+            // The hub knows its GPU before the first frame.
+            #[cfg(unix)]
+            uuid: target.slot.lock().unwrap().uuid,
             test_env: std::env::vars().filter(|(k, _)| k.starts_with("XRMIMIC_TEST_")).collect(),
         };
         match conn.call(&req)? {
@@ -166,6 +185,8 @@ impl RemoteHeadset {
                 stepped,
                 gate: Arc::new(FrameGate::default()),
                 ended: false,
+                #[cfg(unix)]
+                fds: Mutex::default(),
             }),
             other => Err(std::io::Error::other(format!("unexpected reply {other:?}"))),
         }
@@ -251,7 +272,20 @@ impl Headset for RemoteHeadset {
             self.target.depth_flip.store(m.depth_flip, Ordering::Relaxed);
         }
         let slot = self.target.slot.lock().unwrap().clone();
+        #[cfg(windows)]
         self.tell(Request::Frame { session: self.session, slot, frame, shown });
+        #[cfg(unix)]
+        {
+            let mut sender = self.fds.lock().unwrap();
+            let (fds, held) = sender.outgoing(&slot);
+            match self.conn.call_fds(&Request::Frame { session: self.session, slot, frame, shown }, &fds) {
+                Ok(_) => sender.done(Some(held)),
+                Err(e) => {
+                    xlog!("xrmimic-server: {e}");
+                    sender.done(None);
+                }
+            }
+        }
     }
 
     fn report_state(&self, state: &str, running: bool) {

@@ -1051,6 +1051,21 @@ impl Canvas {
         read(&self.gpu.device, &t.tex).map_err(|e| e.to_string())
     }
 
+    /// Wait until the hub has signalled `value` (its copy of that frame
+    /// into the eyes' ring is done); at once when it has no fence.
+    #[cfg(target_os = "linux")]
+    pub fn wait_eyes(&self, value: u64, timeout: std::time::Duration) -> std::result::Result<(), String> {
+        let e = self.eyes.as_ref().ok_or("the frame's images did not open")?;
+        match &e.fence {
+            Some(f) if value > 0 => match f.wait(value, Some(timeout)) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(format!("frame {value} not signalled within {} ms", timeout.as_millis())),
+                Err(e) => Err(e.to_string()),
+            },
+            _ => Ok(()),
+        }
+    }
+
     /// The newest frame of the eyes, read back (8-bit RGBA or BGRA formats).
     pub fn read_eyes(&self, latest: usize) -> std::result::Result<crate::shared::Image, String> {
         let e = self.eyes.as_ref().ok_or("no frame")?;

@@ -1,13 +1,16 @@
-//! Named pipes between the runtime in an app and `xrmimic-server` on the same
-//! machine (Windows), and the messages they carry.
+//! The channel between the runtime in an app and `xrmimic-server` on the same
+//! machine, and the messages it carries: a named pipe on Windows, a Unix
+//! domain socket on Linux (crate::pipe::unix).
 //!
-//! A pipe is the one channel that leaves Chrome's sandbox (its XR process
-//! runs in an AppContainer, which cannot reach localhost over TCP): the
-//! server's pipe admits app containers and low-integrity processes. The
+//! Windows: a pipe is the one channel that leaves Chrome's sandbox (its XR
+//! process runs in an AppContainer, which cannot reach localhost over TCP):
+//! the server's pipe admits app containers and low-integrity processes. The
 //! server also takes the app's shared texture and fence handles out of the
-//! app's process (`DuplicateHandle`), so frames are never copied.
+//! app's process (`DuplicateHandle`), so frames are never copied. Linux: the
+//! file descriptors of the shared images and semaphore go along with the
+//! frames that first name them (SCM_RIGHTS).
 //!
-//! Messages are JSON, each preceded by its length (u32, little-endian).
+//! Messages are bincode, each preceded by its length (u32, little-endian).
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{Read, Write};
@@ -15,11 +18,36 @@ use xrmimic_core::device::DeviceProfile;
 use xrmimic_core::haptics::Vibration;
 use xrmimic_core::sim::SimState;
 
-/// The server's pipe: `XRMIMIC_SERVER_PIPE`, or `xrmimic`.
-pub fn pipe_path() -> String {
-    let name = std::env::var("XRMIMIC_SERVER_PIPE").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "xrmimic".into());
-    format!(r"\\.\pipe\{name}")
+/// The server's name: `XRMIMIC_SERVER_PIPE`, or `xrmimic`.
+fn server_name() -> String {
+    std::env::var("XRMIMIC_SERVER_PIPE").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| "xrmimic".into())
 }
+
+/// The server's pipe: `\\.\pipe\<name>`.
+#[cfg(windows)]
+pub fn pipe_path() -> String {
+    format!(r"\\.\pipe\{}", server_name())
+}
+
+/// The server's socket: `$XDG_RUNTIME_DIR/xrmimic-<name>.sock`, else
+/// `/tmp/xrmimic-<uid>-<name>.sock`.
+#[cfg(unix)]
+pub fn pipe_path() -> String {
+    let name = server_name();
+    match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(dir) if !dir.is_empty() => format!("{}/xrmimic-{name}.sock", dir.trim_end_matches('/')),
+        _ => format!("/tmp/xrmimic-{}-{name}.sock", unsafe { libc::getuid() }),
+    }
+}
+
+/// One end of a connection to the server.
+#[cfg(windows)]
+pub type Stream = std::fs::File;
+#[cfg(unix)]
+pub use unix::{connect, Stream};
+
+#[cfg(unix)]
+pub mod unix;
 
 /// Bumped when a message changes shape.
 pub const PROTOCOL: u32 = 1;
@@ -65,12 +93,16 @@ pub enum Request {
         depth_flip_auto: bool,
         /// The app's graphics adapter (LUID low, high), for the window.
         luid: (u32, i32),
+        /// Linux: the app's GPU (its Vulkan device UUID), for the window.
+        #[cfg(unix)]
+        uuid: [u8; 16],
         /// The app's XRMIMIC_TEST_* variables: the window's test hooks.
         test_env: Vec<(String, String)>,
     },
     /// The next frame's start: waits while the server holds frames back.
     WaitFrame { session: u64, last_wake: i64, now: i64, on_grid: bool },
-    /// A frame was copied into the shared textures (handle values in the app's process).
+    /// A frame was copied into the shared textures (handle values in the
+    /// app's process; Linux: the descriptors not sent before come with it).
     Frame { session: u64, slot: crate::gfx::Slot, frame: u64, shown: u64 },
     /// The session's state (for the control API).
     State { session: u64, state: String, running: bool },
@@ -101,12 +133,17 @@ pub enum Push {
     Device { device: DeviceProfile },
 }
 
-pub fn send<T: Serialize>(w: &mut impl Write, msg: &T) -> std::io::Result<()> {
+/// A message as it goes on the wire: its length, then it.
+pub fn frame<T: Serialize>(msg: &T) -> std::io::Result<Vec<u8>> {
     let body = bincode::serialize(msg).map_err(std::io::Error::other)?;
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
-    w.write_all(&out)?;
+    Ok(out)
+}
+
+pub fn send<T: Serialize>(w: &mut impl Write, msg: &T) -> std::io::Result<()> {
+    w.write_all(&frame(msg)?)?;
     w.flush()
 }
 
@@ -123,6 +160,7 @@ pub fn recv<T: DeserializeOwned>(r: &mut impl Read) -> std::io::Result<T> {
 }
 
 /// Connect to the server's pipe (waits up to `timeout` for a free instance).
+#[cfg(windows)]
 pub fn connect(timeout: std::time::Duration) -> std::io::Result<std::fs::File> {
     let path = pipe_path();
     let deadline = std::time::Instant::now() + timeout;
@@ -155,6 +193,20 @@ pub mod server {
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
+
+    /// The server's pipe: each client gets an instance of its own.
+    pub struct Listener(String);
+
+    impl Listener {
+        pub fn bind(path: &str) -> std::io::Result<Listener> {
+            Ok(Listener(path.to_string()))
+        }
+
+        /// The next client, and its process id.
+        pub fn accept(&self) -> std::io::Result<(std::fs::File, u32)> {
+            accept(&self.0)
+        }
+    }
 
     /// Everyone and every app container may connect; low integrity may write.
     const SDDL: &str = "D:(A;;GA;;;WD)(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)";

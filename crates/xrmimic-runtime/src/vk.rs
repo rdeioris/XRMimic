@@ -114,7 +114,7 @@ unsafe fn format_list(next: *const c_void) -> Vec<vk::Format> {
 /// of its memory (the runtime's; an import takes a dup() of it) and what an
 /// importer needs to make the image again.
 #[cfg(not(windows))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Handle {
     pub fd: i32,
     pub width: u32,
@@ -130,7 +130,7 @@ pub struct Handle {
 /// of crate::d3d's): file descriptors instead of NT handles, Vulkan formats
 /// instead of DXGI ones.
 #[cfg(not(windows))]
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[allow(dead_code)] // what the window reads (crate::canvas)
 pub struct Slot {
     /// The ring of side-by-side images, and the timeline semaphore signalled
@@ -169,7 +169,7 @@ pub struct Slot {
 /// and semaphore as the eyes), left then right side by side, each `eye_w` x
 /// `eye_h`, with their poses (STAGE) and fields of view.
 #[cfg(not(windows))]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[allow(dead_code)] // what the window reads (crate::canvas)
 pub struct FocusSlot {
     pub handles: Vec<Handle>,
@@ -183,7 +183,7 @@ pub struct FocusSlot {
 /// whole depth image, the VkFormat to read them as, the eye's rectangle in
 /// them (x, y, w, h) and how to read the values.
 #[cfg(not(windows))]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DepthSlot {
     pub eye: usize,
     pub handles: Vec<Handle>,
@@ -196,11 +196,41 @@ pub struct DepthSlot {
 /// One quad layer: its own ring (same ring index and semaphore as the eyes)
 /// and where to draw it.
 #[cfg(not(windows))]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct QuadSlot {
     pub handles: Vec<Handle>,
     pub generation: u64,
     pub meta: crate::shared::QuadMeta,
+}
+
+#[cfg(not(windows))]
+impl Slot {
+    /// Each file descriptor the slot names, with the generation of the ring
+    /// it belongs to (the semaphore's goes with the eyes'), always in the
+    /// same order: what xrmimic-server is sent (crate::pipe::unix).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn each_fd(&mut self, mut f: impl FnMut(u64, &mut i32)) {
+        let ring = |generation: u64, handles: &mut [Handle], f: &mut dyn FnMut(u64, &mut i32)| {
+            if generation != 0 {
+                for h in handles.iter_mut().filter(|h| h.fd >= 0) {
+                    f(generation, &mut h.fd);
+                }
+            }
+        };
+        ring(self.generation, &mut self.handles, &mut f);
+        if self.generation != 0 && self.fence >= 0 {
+            f(self.generation, &mut self.fence);
+        }
+        for q in self.quads.iter_mut() {
+            ring(q.generation, &mut q.handles, &mut f);
+        }
+        for d in self.depth.iter_mut() {
+            ring(d.generation, &mut d.handles, &mut f);
+        }
+        if let Some(fs) = self.focus.as_mut() {
+            ring(fs.generation, &mut fs.handles, &mut f);
+        }
+    }
 }
 
 /// The app's vkGetInstanceProcAddr and the instance created for it, and the

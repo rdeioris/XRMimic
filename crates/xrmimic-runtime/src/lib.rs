@@ -24,13 +24,13 @@ mod shared;
 mod simthread;
 mod state;
 
-// The headset in xrmimic-server instead of the app (Windows): the pipe and
-// its messages, the app's side, the server's side.
-#[cfg(windows)]
+// The headset in xrmimic-server instead of the app: the pipe (Windows) or
+// socket (Linux) and its messages, the app's side, the server's side.
+#[cfg(any(windows, target_os = "linux"))]
 mod pipe;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod remote;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod server;
 
 // The graphics backend: session binding, swapchain images, frame copies.

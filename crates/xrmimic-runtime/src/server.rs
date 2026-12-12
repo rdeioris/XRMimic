@@ -7,12 +7,18 @@
 //! they do in-process. The app's runtime keeps its swapchains and copies each
 //! frame into shared textures as before; it sends their handle values, and
 //! the server takes the handles out of the app's process (`DuplicateHandle`)
-//! and gives them to the window. Frames are never copied.
+//! and gives them to the window. Frames are never copied. On Linux the app
+//! sends the file descriptors of the hub's images instead (crate::pipe::unix);
+//! with no display there is no window, and the control API's pictures are
+//! read from those images here.
 
 use crate::control::{ControlledSession, SessionInfo};
 use crate::headset::{FrameGate, FrameTarget, Headset, HeadsetControl, HeadsetOptions, LocalHeadset};
-use crate::pipe::server::{accept, close, ClientProcess};
-use crate::pipe::{recv, send, Hello, Push, Reply, Request, Role, UserState, PROTOCOL};
+#[cfg(windows)]
+use crate::pipe::server::{close, ClientProcess, Listener};
+#[cfg(unix)]
+use crate::pipe::unix::{FdStore, Listener};
+use crate::pipe::{recv, send, Hello, Push, Reply, Request, Role, Stream, UserState, PROTOCOL};
 use crate::xlog;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -33,7 +39,14 @@ struct ServerSession {
     /// while the session lives. The generation is part of the key because the
     /// app closes a ring's handles when it remakes the ring, and Windows hands
     /// the same values out again.
+    #[cfg(windows)]
     handles: Mutex<HashMap<(u64, usize), usize>>,
+    /// Linux: the descriptors the app sent.
+    #[cfg(unix)]
+    fds: Mutex<FdStore>,
+    /// Linux, no window: the frames opened for the control API's pictures.
+    #[cfg(target_os = "linux")]
+    reader: Mutex<Option<Reader>>,
 }
 
 impl ControlledSession for ServerSession {
@@ -69,6 +82,7 @@ impl ControlledSession for ServerSession {
 
 /// An app process: its two connections share these sessions.
 struct Client {
+    #[cfg(windows)]
     process: ClientProcess,
     sessions: Mutex<HashMap<u64, Arc<ServerSession>>>,
     gone: AtomicBool,
@@ -95,9 +109,18 @@ pub fn run() -> i32 {
     let path = crate::pipe::pipe_path();
     xlog!("xrmimic-server on {path}");
     crate::control::start_once();
+    let listener = match Listener::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            xlog!("server: cannot open {path}: {e}");
+            #[cfg(unix)]
+            eprintln!("xrmimic-server: cannot open {path}: {e}");
+            return 1;
+        }
+    };
     let clients: Arc<Mutex<HashMap<u64, Arc<Client>>>> = Arc::new(Mutex::new(HashMap::new()));
     loop {
-        let (conn, pid) = match accept(&path) {
+        let (conn, pid) = match listener.accept() {
             Ok(c) => c,
             Err(e) => {
                 xlog!("server: cannot open {path}: {e}");
@@ -113,7 +136,7 @@ pub fn run() -> i32 {
     }
 }
 
-fn serve(mut conn: std::fs::File, pid: u32, clients: &Mutex<HashMap<u64, Arc<Client>>>) -> std::io::Result<()> {
+fn serve(mut conn: Stream, pid: u32, clients: &Mutex<HashMap<u64, Arc<Client>>>) -> std::io::Result<()> {
     let hello: Hello = recv(&mut conn)?;
     if hello.protocol != PROTOCOL {
         return Err(std::io::Error::other(format!("protocol {} (this server speaks {PROTOCOL})", hello.protocol)));
@@ -124,6 +147,7 @@ fn serve(mut conn: std::fs::File, pid: u32, clients: &Mutex<HashMap<u64, Arc<Cli
             Some(c) => c.clone(),
             None => {
                 let new = Arc::new(Client {
+                    #[cfg(windows)]
                     process: ClientProcess::open(pid)?,
                     sessions: Mutex::new(HashMap::new()),
                     gone: AtomicBool::new(false),
@@ -151,14 +175,21 @@ fn serve(mut conn: std::fs::File, pid: u32, clients: &Mutex<HashMap<u64, Arc<Cli
     }
 }
 
-fn requests(conn: &mut std::fs::File, client: &Client) -> std::io::Result<()> {
+fn requests(conn: &mut Stream, client: &Client) -> std::io::Result<()> {
     loop {
         let req: Request = match recv(conn) {
             Ok(r) => r,
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof || e.raw_os_error() == Some(109) => return Ok(()),
+            #[cfg(unix)]
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return Ok(()),
             Err(e) => return Err(e),
         };
-        let reply = handle(req, client);
+        // Linux: the descriptors that came with it (a frame's).
+        #[cfg(unix)]
+        let fds = conn.take_fds();
+        #[cfg(windows)]
+        let fds = ();
+        let reply = handle(req, client, fds);
         send(conn, &reply)?;
     }
 }
@@ -167,10 +198,21 @@ fn session(client: &Client, id: u64) -> Option<Arc<ServerSession>> {
     client.sessions.lock().unwrap().get(&id).cloned()
 }
 
-fn handle(req: Request, client: &Client) -> Reply {
+/// Retired rings' descriptors stay this many frames (the window may be
+/// opening them), as the app's hub keeps the rings.
+#[cfg(unix)]
+const FD_LINGER: u64 = 30;
+
+#[cfg(windows)]
+type Received = ();
+#[cfg(unix)]
+type Received = Vec<std::os::fd::OwnedFd>;
+
+#[cfg_attr(windows, allow(unused_variables))]
+fn handle(req: Request, client: &Client, fds: Received) -> Reply {
     match req {
         Request::Device => Reply::Device { device: crate::headset::device() },
-        Request::StartSession { app_name, hands, depth_flip, depth_flip_auto, luid, test_env } => {
+        Request::StartSession { app_name, hands, depth_flip, depth_flip_auto, luid, test_env, #[cfg(unix)] uuid } => {
             // The window reads its test hooks from this process's environment.
             for (k, v) in test_env {
                 xlog!("server: test hook {k}={v}");
@@ -178,6 +220,11 @@ fn handle(req: Request, client: &Client) -> Reply {
             }
             let id = NEXT_SESSION.fetch_add(1, Ordering::SeqCst);
             let target = LocalHeadset::frame_target();
+            // Linux: the window opens its device on the app's GPU.
+            #[cfg(unix)]
+            {
+                target.slot.lock().unwrap().uuid = uuid;
+            }
             let options = HeadsetOptions { app_name: app_name.clone(), hands, depth_flip, depth_flip_auto };
             let headset = LocalHeadset::start(target.clone(), luid, options, crate::time::now_ns());
             let clock = (headset.stepped(), headset.period_ns());
@@ -199,7 +246,12 @@ fn handle(req: Request, client: &Client) -> Reply {
                     bound: Vec::new(),
                 }),
                 ended: AtomicBool::new(false),
+                #[cfg(windows)]
                 handles: Mutex::new(HashMap::new()),
+                #[cfg(unix)]
+                fds: Mutex::new(FdStore::new(FD_LINGER)),
+                #[cfg(target_os = "linux")]
+                reader: Mutex::new(None),
             });
             client.sessions.lock().unwrap().insert(id, s.clone());
             crate::control::register(id, s);
@@ -214,10 +266,17 @@ fn handle(req: Request, client: &Client) -> Reply {
         }
         Request::Frame { session: id, mut slot, frame, shown } => {
             let Some(s) = session(client, id) else { return no_session(id) };
+            #[cfg(windows)]
             if let Err(e) = take_handles(&s, client, &mut slot) {
                 return Reply::Error { message: format!("frame handles: {e}") };
             }
+            #[cfg(unix)]
+            if let Err(e) = s.fds.lock().unwrap().take(&mut slot, fds) {
+                return Reply::Error { message: e };
+            }
             *s.target.slot.lock().unwrap() = slot;
+            #[cfg(target_os = "linux")]
+            answer_pictures(&s);
             // Recordings (crate::record) take the user as each frame ends.
             s.headset.lock().unwrap().frame_submitted(frame, shown);
             let mut i = s.info.lock().unwrap();
@@ -272,14 +331,23 @@ fn end_session(s: &ServerSession) {
     if let Some(stop) = stop {
         stop();
     }
+    #[cfg(windows)]
     for (_, ours) in s.handles.lock().unwrap().drain() {
         close(ours);
+    }
+    // The pictures' device lets the images go, then the descriptors close.
+    #[cfg(target_os = "linux")]
+    s.reader.lock().unwrap().take();
+    #[cfg(unix)]
+    {
+        *s.fds.lock().unwrap() = FdStore::new(FD_LINGER);
     }
     xlog!("server: session {} ended", s.id);
 }
 
 /// Replace the app's handle values in a frame's slot with handles of this
 /// process (taken once per handle and kept while the session lives).
+#[cfg(windows)]
 fn take_handles(s: &ServerSession, client: &Client, slot: &mut crate::gfx::Slot) -> std::io::Result<()> {
     let mut map = s.handles.lock().unwrap();
     let mut take = |generation: u64, h: &mut usize| -> std::io::Result<()> {
@@ -321,7 +389,7 @@ fn take_handles(s: &ServerSession, client: &Client, slot: &mut crate::gfx::Slot)
 
 /// The user and the headset's state for each of the app's sessions, every
 /// few milliseconds, and the device when it changes.
-fn pushes(conn: &mut std::fs::File, client: &Client) -> std::io::Result<()> {
+fn pushes(conn: &mut Stream, client: &Client) -> std::io::Result<()> {
     let mut device = crate::headset::device();
     while !client.gone.load(Ordering::SeqCst) {
         let now = crate::headset::device();
@@ -336,4 +404,46 @@ fn pushes(conn: &mut std::fs::File, client: &Client) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(4));
     }
     Ok(())
+}
+
+/// Linux: the session's frames opened on a device of this process, for the
+/// control API's pictures when there is no window to answer them.
+#[cfg(target_os = "linux")]
+struct Reader {
+    canvas: crate::canvas::Canvas,
+    _device: compushady::Device,
+}
+
+/// No window (no display): answer the control API's eye and window
+/// pictures from the frame just sent (the window picture is the eyes).
+#[cfg(target_os = "linux")]
+fn answer_pictures(s: &ServerSession) {
+    let shared = &s.target;
+    if shared.window_up.load(Ordering::SeqCst) {
+        return;
+    }
+    let eyes = std::mem::take(&mut *shared.eye_requests.lock().unwrap());
+    let window = std::mem::take(&mut *shared.window_requests.lock().unwrap());
+    if eyes.is_empty() && window.is_empty() {
+        return;
+    }
+    let slot = shared.slot.lock().unwrap().clone();
+    let picture = (|| -> Result<crate::shared::Image, String> {
+        if slot.generation == 0 {
+            return Err("the app sends no frames to the server (no frame hub)".into());
+        }
+        let mut reader = s.reader.lock().unwrap();
+        if reader.is_none() {
+            let device = crate::canvas::vulkan::device_on(slot.uuid).map_err(|e| format!("a device on the app's GPU: {e}"))?;
+            let canvas = crate::canvas::Canvas::new(&device).map_err(|e| e.to_string())?;
+            *reader = Some(Reader { canvas, _device: device });
+        }
+        let r = reader.as_mut().unwrap();
+        unsafe { r.canvas.open(&slot) };
+        r.canvas.wait_eyes(slot.latest_value, Duration::from_secs(2))?;
+        r.canvas.read_eyes(slot.latest)
+    })();
+    for tx in eyes.into_iter().chain(window) {
+        let _ = tx.send(picture.clone());
+    }
 }

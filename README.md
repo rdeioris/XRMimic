@@ -900,7 +900,8 @@ times draws the same frames on every replay (the demo's spinning cube does).
 
 By default the simulated headset (the user, the window and its tabs, the
 control API) lives inside the app's process. `xrmimic-server` runs it in a
-process of its own instead, and apps reach it over a named pipe:
+process of its own instead, and apps reach it over a named pipe (Windows)
+or a Unix socket (Linux):
 
 ```powershell
 cargo build --release -p xrmimic-server
@@ -925,6 +926,26 @@ $env:XRMIMIC_SERVER = "local"
   fails rather than quietly falling back to an in-process headset.
 - The app's `XRMIMIC_TEST_*` variables travel with the session to the
   server's window.
+
+On Linux the same steps apply (`target/release/xrmimic-server`, then
+`XRMIMIC_SERVER=local` for the app):
+
+- The socket is `$XDG_RUNTIME_DIR/xrmimic-<name>.sock` (`<name>`:
+  `XRMIMIC_SERVER_PIPE`, default `xrmimic`), or
+  `/tmp/xrmimic-<uid>-<name>.sock` when `XDG_RUNTIME_DIR` is unset. Only the
+  same user may connect (mode 0600). A socket file left by a server that is
+  gone is replaced; a second server on a live one refuses to start.
+- The app's runtime runs the frame hub whether or not it has a display,
+  and sends the file descriptors of its shared images and timeline
+  semaphore with the frame that first names them (when the hub remakes a
+  ring), so frames are never copied twice here either. The server opens
+  them on the app's GPU.
+- With a display the server opens the usual headset window. Without one it
+  runs headless, and the control API's `/v1/capture/eyes` and
+  `/v1/capture/window` both answer with the eyes, read from the shared
+  images (no layers, no Depth view).
+- Camera passthrough and gamepads stay Windows-only, as in-process. Whether
+  Chrome's sandboxed XR process may reach the socket has not been tried.
 
 ## Vulkan apps on Windows
 
@@ -1202,7 +1223,8 @@ action refused), STAGE's bounds, and that a controller put down by itself
   operations are plain functions over JSON), `script.rs` the test scripts
   that call them, `record.rs` the recordings.
 - `crates/xrmimic-server`: the headset in a process of its own. The pipe
-  and its messages are in `pipe.rs`, the app's side in `remote.rs`, and the
+  and its messages are in `pipe.rs` (the Linux socket and its file
+  descriptors in `pipe/unix.rs`), the app's side in `remote.rs`, and the
   server's side in `server.rs`.
 - `crates/xrmimic-ui`: the kit the headset window's interface and the selector
   are drawn with: theme, controls and text editing, which build anywhere, the

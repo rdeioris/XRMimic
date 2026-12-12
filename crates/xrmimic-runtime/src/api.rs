@@ -150,11 +150,7 @@ pub unsafe extern "system" fn create_instance(
 ) -> xr::Result {
     crate::traced!("xrCreateInstance", [info, out], || {
         // The control API runs where the headset does (xrmimic-server's, with XRMIMIC_SERVER).
-        #[cfg(windows)]
-        let remote = crate::remote::wanted();
-        #[cfg(not(windows))]
-        let remote = false;
-        if !remote {
+        if !crate::remote::wanted() {
             crate::control::start_once();
         }
         let info = &*info;
@@ -665,19 +661,14 @@ pub unsafe extern "system" fn create_session(
         };
         let now = time::now_ns();
         // The headset: in this process, or in xrmimic-server (XRMIMIC_SERVER).
-        #[cfg(windows)]
         let remote = crate::remote::connection();
         // Asked for the server but cannot reach it: fail rather than quietly
         // run the headset here.
-        #[cfg(windows)]
         if remote.is_none() && crate::remote::wanted() {
             return xr::Result::ERROR_RUNTIME_FAILURE;
         }
-        #[cfg(not(windows))]
-        let remote: Option<()> = None;
         let in_process = remote.is_none();
         let headset: Box<dyn headset::Headset> = match remote {
-            #[cfg(windows)]
             Some(conn) => match crate::remote::RemoteHeadset::start(conn, target, gfx.adapter(), options) {
                 Ok(h) => Box::new(h),
                 Err(e) => {
@@ -685,8 +676,6 @@ pub unsafe extern "system" fn create_session(
                     return xr::Result::ERROR_RUNTIME_FAILURE;
                 }
             },
-            #[cfg(not(windows))]
-            Some(()) => unreachable!(),
             None => Box::new(LocalHeadset::start(target, gfx.adapter(), options, now)),
         };
         let hz = 1e9 / headset.period_ns() as f64;
