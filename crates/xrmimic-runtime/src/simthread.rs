@@ -99,7 +99,6 @@ impl Driver {
         let kb = f.controllers[0];
         f.controllers = [ControllerInput::default(); 2];
         f.controllers[s.active_controller] = kb;
-        #[cfg(windows)]
         {
             let pad = gamepad::state();
             for h in [LEFT, RIGHT] {
@@ -139,9 +138,10 @@ pub fn spawn(sim: Arc<Mutex<SimState>>, shared: Arc<Shared>, driver: Arc<Driver>
         .name("xrmimic-user".into())
         .spawn(move || {
             let mut last = Instant::now();
-            // The gamepad's motors follow the hands' haptics: left motor, left hand.
-            #[cfg(windows)]
-            let mut rumble = [0u16; 2];
+            // The gamepad: read here (gilrs wants one thread), its motors
+            // following the hands' haptics: strong motor, left hand.
+            let mut pads = gamepad::Pads::new();
+            let mut rumble = [0.0f32; 2];
             while !shared.stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(4));
                 let now = Instant::now();
@@ -150,82 +150,102 @@ pub fn spawn(sim: Arc<Mutex<SimState>>, shared: Arc<Shared>, driver: Arc<Driver>
                 if !shared.stepped.load(Ordering::Relaxed) {
                     driver.step(&sim, &shared, dt);
                 }
-                #[cfg(windows)]
-                {
-                    let now = crate::time::now_ns();
-                    let h = *shared.haptics.lock().unwrap();
-                    let want = [LEFT, RIGHT].map(|i| (h[i].amplitude(now) * 65535.0) as u16);
-                    if want != rumble {
-                        rumble = want;
-                        gamepad::rumble(want);
-                    }
+                pads.update();
+                let now = crate::time::now_ns();
+                let h = *shared.haptics.lock().unwrap();
+                let want = [LEFT, RIGHT].map(|i| h[i].amplitude(now));
+                if want != rumble {
+                    rumble = want;
+                    pads.rumble(want);
                 }
             }
-            #[cfg(windows)]
-            if rumble != [0, 0] {
-                gamepad::rumble([0, 0]);
+            if rumble != [0.0, 0.0] {
+                pads.rumble([0.0, 0.0]);
             }
         })
         .ok()
 }
 
-/// The first XInput gamepad (Windows).
-#[cfg(windows)]
+/// The first connected gamepad, through compushady (gilrs): mapped like a
+/// pair of Touch controllers. On Windows a pad's input arrives only while a
+/// window of this process has focus (the headset window counts).
 mod gamepad {
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::UI::Input::XboxController::*;
+    use compushady::utils::gamepad::{GamepadAxis as A, GamepadButton as B, GamepadState, Gamepads};
+    use std::sync::Mutex;
+    use std::time::Duration;
     use xrmimic_core::sim::{ControllerInput, InputFrame, LEFT, RIGHT};
 
-    /// The first XInput gamepad's motors (left, right), 0..65535.
-    pub fn rumble(speeds: [u16; 2]) {
-        let mut v = XINPUT_VIBRATION { wLeftMotorSpeed: speeds[0], wRightMotorSpeed: speeds[1] };
-        unsafe {
-            let _ = XInputSetState(0, &mut v);
+    /// The pad's latest frame, for whichever thread steps the user.
+    static LATEST: Mutex<Option<InputFrame>> = Mutex::new(None);
+
+    /// The pads, owned by the user's thread.
+    pub struct Pads(Option<Gamepads>);
+
+    impl Pads {
+        pub fn new() -> Pads {
+            Pads(Gamepads::new().map_err(|e| crate::xlog!("no gamepads: {e}")).ok())
+        }
+
+        /// Read the pads; the first connected one becomes the latest frame.
+        pub fn update(&mut self) {
+            let Some(g) = &mut self.0 else { return };
+            g.update();
+            let f = g.iter().find(|p| p.connected()).map(|p| frame(&p.state())).unwrap_or_default();
+            *LATEST.lock().unwrap() = Some(f);
+        }
+
+        /// The first connected pad's motors (strong, weak), 0..1; zeros stop them.
+        pub fn rumble(&mut self, motors: [f32; 2]) {
+            let Some(g) = &mut self.0 else { return };
+            let Some(id) = g.iter().find(|p| p.connected() && p.rumble_supported()).map(|p| p.id()) else { return };
+            // Renewed while the haptics change; a long hold renews it too.
+            let _ = g.rumble(id, motors[0], motors[1], Duration::from_secs(10));
         }
     }
 
-    /// First XInput gamepad, mapped like a pair of Touch controllers.
+    /// The pad's latest frame.
     pub fn state() -> InputFrame {
-        let mut st = XINPUT_STATE::default();
-        if unsafe { XInputGetState(0, &mut st) } != ERROR_SUCCESS.0 {
-            return InputFrame::default();
-        }
-        let g = st.Gamepad;
-        let stick = |x: i16, y: i16| {
-            let v = [x as f32 / 32767.0, y as f32 / 32767.0];
-            let m = v[0].hypot(v[1]);
+        LATEST.lock().unwrap().unwrap_or_default()
+    }
+
+    /// A pad's state as the simulated user's input.
+    pub fn frame(p: &GamepadState) -> InputFrame {
+        let down = |b: B| p.down >> b.0 & 1 != 0;
+        let axis = |a: A| p.axes[a.0 as usize];
+        let stick = |x: f32, y: f32| {
+            let m = x.hypot(y);
             if m < 0.24 {
                 [0.0, 0.0]
             } else {
                 let s = ((m - 0.24) / 0.76).min(1.0) / m;
-                [v[0] * s, v[1] * s]
+                [x * s, y * s]
             }
         };
-        let b = |f: XINPUT_GAMEPAD_BUTTON_FLAGS| g.wButtons.0 & f.0 != 0;
-        let trig = |t: u8| if t < 30 { 0.0 } else { t as f32 / 255.0 };
+        let trig = |t: f32| if t < 0.12 { 0.0 } else { t.min(1.0) };
+        let squeeze = |b: B| if down(b) { 1.0 } else { 0.0 };
         let mut f = InputFrame::default();
         f.controllers[LEFT] = ControllerInput {
-            thumbstick: stick(g.sThumbLX, g.sThumbLY),
-            trigger: trig(g.bLeftTrigger),
-            squeeze: if b(XINPUT_GAMEPAD_LEFT_SHOULDER) { 1.0 } else { 0.0 },
-            button_lower: b(XINPUT_GAMEPAD_X),
-            button_upper: b(XINPUT_GAMEPAD_Y),
-            thumbstick_click: b(XINPUT_GAMEPAD_LEFT_THUMB),
-            menu: b(XINPUT_GAMEPAD_START),
+            thumbstick: stick(axis(A::LEFT_X), axis(A::LEFT_Y)),
+            trigger: trig(axis(A::LEFT_TRIGGER)),
+            squeeze: squeeze(B::LEFT_BUMPER),
+            button_lower: down(B::WEST),
+            button_upper: down(B::NORTH),
+            thumbstick_click: down(B::LEFT_STICK),
+            menu: down(B::START),
             ..Default::default()
         };
         f.controllers[RIGHT] = ControllerInput {
-            thumbstick: stick(g.sThumbRX, g.sThumbRY),
-            trigger: trig(g.bRightTrigger),
-            squeeze: if b(XINPUT_GAMEPAD_RIGHT_SHOULDER) { 1.0 } else { 0.0 },
-            button_lower: b(XINPUT_GAMEPAD_A),
-            button_upper: b(XINPUT_GAMEPAD_B),
-            thumbstick_click: b(XINPUT_GAMEPAD_RIGHT_THUMB),
+            thumbstick: stick(axis(A::RIGHT_X), axis(A::RIGHT_Y)),
+            trigger: trig(axis(A::RIGHT_TRIGGER)),
+            squeeze: squeeze(B::RIGHT_BUMPER),
+            button_lower: down(B::SOUTH),
+            button_upper: down(B::EAST),
+            thumbstick_click: down(B::RIGHT_STICK),
             ..Default::default()
         };
         // D-pad walks and turns the head itself (the sticks belong to the app).
-        f.move_forward = (b(XINPUT_GAMEPAD_DPAD_UP) as i32 - b(XINPUT_GAMEPAD_DPAD_DOWN) as i32) as f32;
-        f.turn_rate = (b(XINPUT_GAMEPAD_DPAD_LEFT) as i32 - b(XINPUT_GAMEPAD_DPAD_RIGHT) as i32) as f32 * 1.5;
+        f.move_forward = (down(B::DPAD_UP) as i32 - down(B::DPAD_DOWN) as i32) as f32;
+        f.turn_rate = (down(B::DPAD_LEFT) as i32 - down(B::DPAD_RIGHT) as i32) as f32 * 1.5;
         f
     }
 }
@@ -233,6 +253,29 @@ mod gamepad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pad_maps_like_touch_controllers() {
+        use compushady::utils::gamepad::{GamepadAxis as A, GamepadButton as B, GamepadState};
+        let mut p = GamepadState { connected: 1, ..Default::default() };
+        for b in [B::SOUTH, B::WEST, B::LEFT_BUMPER, B::START, B::DPAD_UP, B::DPAD_RIGHT] {
+            p.down |= 1 << b.0;
+        }
+        p.axes[A::LEFT_X.0 as usize] = 0.1; // inside the dead zone
+        p.axes[A::RIGHT_Y.0 as usize] = 1.0;
+        p.axes[A::LEFT_TRIGGER.0 as usize] = 0.05; // below the threshold
+        p.axes[A::RIGHT_TRIGGER.0 as usize] = 0.8;
+        let f = gamepad::frame(&p);
+        let (l, r) = (f.controllers[LEFT], f.controllers[RIGHT]);
+        assert_eq!(l.thumbstick, [0.0, 0.0]);
+        assert_eq!(r.thumbstick, [0.0, 1.0]);
+        assert_eq!((l.trigger, r.trigger), (0.0, 0.8));
+        assert_eq!((l.squeeze, r.squeeze), (1.0, 0.0));
+        assert!(l.button_lower && !l.button_upper && l.menu);
+        assert!(r.button_lower && !r.button_upper);
+        assert_eq!((f.move_forward, f.turn_rate), (1.0, -1.5));
+        assert_eq!(gamepad::frame(&GamepadState::default()).controllers[LEFT].squeeze, 0.0);
+    }
 
     #[test]
     fn drags_accumulate_and_held_state_is_replaced() {
