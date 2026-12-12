@@ -20,7 +20,7 @@ use crate::passthrough::Passthrough;
 use crate::sceneinput::{self, Action, Scene};
 use crate::shared::Shared;
 use crate::xlog;
-use compushady::utils::window::{App, CursorIcon, Event, EventKind, Key as K, MouseButton, Theme, WindowDesc, WindowId};
+use compushady::utils::window::{App, Event, EventKind, Key as K, MouseButton, Theme, WindowDesc, WindowId};
 use compushady::Device;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -244,14 +244,6 @@ fn scene_key(k: K) -> Option<sceneinput::Key> {
         K::F9 => S::F9,
         _ => return None,
     })
-}
-
-fn cursor_icon(c: xrmimic_ui::ui::Cursor) -> CursorIcon {
-    match c {
-        xrmimic_ui::ui::Cursor::Arrow => CursorIcon::Default,
-        xrmimic_ui::ui::Cursor::Hand => CursorIcon::Pointer,
-        xrmimic_ui::ui::Cursor::Text => CursorIcon::Text,
-    }
 }
 
 /// The views without the interface, as the tests set them (the mask off
@@ -754,7 +746,7 @@ impl Open {
             let c = host::cursor();
             if round.cursor != Some(c) {
                 round.cursor = Some(c);
-                w.set_cursor(cursor_icon(c));
+                w.set_cursor(xrmimic_ui::app::cursor(c));
             }
         }
         // A hidden window's frames are not paced by the screen.

@@ -2767,10 +2767,8 @@ dependencies = [
  "compushady",
  "fontdb",
  "png",
- "raw-window-handle",
  "swash",
  "windows",
- "windows-numerics",
  "zeno",
 ]
 

@@ -1,5 +1,5 @@
 //! A page of the interface kit's pieces over a stand-in for an app's picture:
-//! what the demo shows and what the renderers are compared on.
+//! what the demo shows.
 
 use xrmimic_ui::draw::{rgb, rgba};
 use xrmimic_ui::theme::*;

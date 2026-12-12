@@ -48,7 +48,7 @@ pub fn open(w: &Window, o: Opening) {
     let h = HWND(hwnd as _);
     unsafe {
         if o.dark {
-            xrmimic_ui::win::dark_title(h);
+            xrmimic_ui::sys::dark_title(h);
         }
         if let Some(s) = o.smallest {
             let packed = (s.0.round() as u32 as usize) | ((s.1.round() as u32 as usize) << 32);

@@ -1,9 +1,9 @@
 //! The interface in a window of compushady's (winit): its input as the
-//! interface reads it. For Linux (and demos anywhere); on Windows the headset
-//! window and the selector keep their own Win32 windows (crate::win).
+//! interface reads it, and the pointer it asks for. The headset window and
+//! the selector are such windows, on Windows and Linux.
 
-use crate::ui::{Input, Key, Mods};
-use compushady::utils::window::{Input as WinInput, Key as K, MouseButton};
+use crate::ui::{Cursor, Input, Key, Mods};
+use compushady::utils::window::{CursorIcon, Event, EventKind, Input as WinInput, Key as K, MouseButton};
 use std::time::{Duration, Instant};
 
 /// Folds a window's input, frame by frame, into the interface's.
@@ -51,7 +51,8 @@ impl Events {
         i.down = w.button_down(MouseButton::LEFT);
         i.released |= w.button_released(MouseButton::LEFT);
         i.right |= w.button_pressed(MouseButton::RIGHT);
-        i.wheel += w.wheel().1;
+        // Notches: a line is 20 pixels.
+        i.wheel += w.wheel().1 / 20.0;
         let mods = Mods {
             shift: w.key_down(K::SHIFT_LEFT) || w.key_down(K::SHIFT_RIGHT),
             ctrl: w.key_down(K::CONTROL_LEFT) || w.key_down(K::CONTROL_RIGHT),
@@ -68,5 +69,40 @@ impl Events {
         let out = i.clone();
         i.next();
         out
+    }
+
+    /// As `frame`, with the keys held down repeating (the window's events of
+    /// this frame, `events`; those of the window `w` count).
+    pub fn frame_repeating<'a>(&mut self, w: &WinInput, events: impl IntoIterator<Item = &'a Event>, scale: f32) -> Input {
+        let mut out = self.frame(w, scale);
+        let mods = Mods {
+            shift: w.key_down(K::SHIFT_LEFT) || w.key_down(K::SHIFT_RIGHT),
+            ctrl: w.key_down(K::CONTROL_LEFT) || w.key_down(K::CONTROL_RIGHT),
+        };
+        for e in events {
+            if e.kind == EventKind::KEY && e.pressed() && e.repeat() {
+                if let Some(k) = e.key().and_then(key) {
+                    out.keys.push((k, mods));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The interface's key for a window's.
+pub fn key(k: K) -> Option<Key> {
+    if k == K::F6 {
+        return Some(Key::F6);
+    }
+    KEYS.iter().find(|(w, _)| *w == k).map(|(_, key)| *key)
+}
+
+/// The window's pointer for the interface's.
+pub fn cursor(c: Cursor) -> CursorIcon {
+    match c {
+        Cursor::Arrow => CursorIcon::Default,
+        Cursor::Hand => CursorIcon::Pointer,
+        Cursor::Text => CursorIcon::Text,
     }
 }

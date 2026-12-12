@@ -1206,11 +1206,12 @@ action refused), STAGE's bounds, and that a controller put down by itself
   server's side in `server.rs`.
 - `crates/xrmimic-ui`: the kit the headset window's interface and the selector
   are drawn with: theme, controls and text editing, which build anywhere, the
-  renderer (`gpu.rs`, with compushady), and the Win32 glue (`win.rs`: the
-  selector's messages, and a Direct3D 11 renderer the `compare` example
-  measures against).
+  renderer (`gpu.rs`, with compushady), the input of a compushady window
+  (`app.rs`), and the Windows settings it follows (`sys.rs`: animations,
+  transparency, the dark title bar).
 - `crates/xrmimic-launch`: the out-of-sandbox helper.
-- `crates/xrmimic-select`: the runtime selector (window and command line);
+- `crates/xrmimic-select`: the runtime selector (window and command line; the
+  window is compushady's on Windows and Linux, as the headset window is);
   the runtime list and registry code it shares with the headset window are in
   `crates/xrmimic-runtime/src/runtimes.rs`.
 - `crates/xrmimic-minimal`: the smallest runtime that only advertises itself.

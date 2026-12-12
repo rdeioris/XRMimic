@@ -8,7 +8,7 @@ license.workspace = true
 # The core (theme, layout, animation, widgets) depends on nothing. The text
 # (crate::text) is platform-free too: faces from the system, shaped and
 # rasterised by swash. The renderer (crate::gpu) draws with compushady;
-# crate::win is the Win32 glue (and, for now, the Direct3D 11 renderer).
+# crate::sys reads Windows' settings.
 [features]
 # crate::app: the interface in a compushady (winit) window.
 app = ["compushady/utils-window"]
@@ -16,11 +16,9 @@ app = ["compushady/utils-window"]
 [dependencies]
 swash = "0.2"
 zeno = "0.3"
-raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["d3d12"] }
-windows-numerics = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["vulkan"] }
@@ -30,19 +28,8 @@ fontdb = "0.23"
 version = "0.62"
 features = [
     "Win32_Foundation",
-    "Win32_Graphics_Direct2D",
-    "Win32_Graphics_Direct2D_Common",
-    "Win32_Graphics_Direct3D",
-    "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D_Fxc",
-    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_Dxgi_Common",
-    "Win32_Graphics_Gdi",
     "Win32_System_Registry",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
 

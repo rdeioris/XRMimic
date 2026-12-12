@@ -6,8 +6,8 @@
 //! controls, which answer whether they were clicked and leave behind a list
 //! of [`Layer`]s to draw. [`gpu`] draws the layers with compushady (D3D12 on
 //! Windows, Vulkan on Linux): shapes and glass in one shader, text and icons
-//! from an atlas that [`text`] fills. [`win`] is the Win32 glue (messages,
-//! clipboard, settings) and the Direct3D 11 renderer it had before.
+//! from an atlas that [`text`] fills. [`app`] reads a compushady window's
+//! input for it; [`sys`] has the Windows settings it follows.
 
 #[cfg(feature = "app")]
 pub mod app;
@@ -20,7 +20,7 @@ pub mod text;
 pub mod theme;
 pub mod ui;
 #[cfg(windows)]
-pub mod win;
+pub mod sys;
 
 pub use draw::{Align, Color, Font, Icon, Ink, Layer, Rect, Shape};
 pub use ui::{Id, Input, Key, Measure, Resp, State, Ui};

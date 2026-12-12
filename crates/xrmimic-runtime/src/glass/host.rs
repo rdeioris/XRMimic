@@ -161,13 +161,13 @@ pub fn scale() -> f32 {
 /// No animations: Windows' "Animation effects" off.
 #[cfg(windows)]
 pub fn still() -> bool {
-    xrmimic_ui::win::still()
+    xrmimic_ui::sys::still()
 }
 
 /// No translucency: Windows' "Transparency effects" off.
 #[cfg(windows)]
 pub fn opaque() -> bool {
-    xrmimic_ui::win::opaque()
+    xrmimic_ui::sys::opaque()
 }
 
 /// No animations: XRMIMIC_STILL=1 (desktops have no common setting for it).
