@@ -22,8 +22,6 @@ pub struct UserInput {
 
 impl UserInput {
     /// Fold a new window input frame in: held state replaced, motion added.
-    /// (The Windows headset window; Linux has no window to feed it.)
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn update(&mut self, f: &InputFrame, toggle: bool) {
         let acc = &mut self.frame;
         let old = *acc;

@@ -1095,12 +1095,19 @@ impl SessionGfx {
             hub.submit(eyes, _views, _quads, depths, _blend, flipped);
         }
         self.shared.slot.lock().unwrap().frames += 1;
-        let views = std::mem::take(&mut *self.shared.view_request.lock().unwrap());
+        // The headset window, when it is up, answers the control API (the
+        // eyes only if it has them, through the hub).
+        let window = self.shared.window_up.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        let eyes_shown = window && self.hub.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let eyes_shown = false;
+        let views = if window { Default::default() } else { std::mem::take(&mut *self.shared.view_request.lock().unwrap()) };
         if let Some(on) = views[0] {
             self.depth_view = on;
         }
-        let eye_waiting = std::mem::take(&mut *self.shared.eye_requests.lock().unwrap());
-        let window_waiting = std::mem::take(&mut *self.shared.window_requests.lock().unwrap());
+        let eye_waiting = if eyes_shown { Vec::new() } else { std::mem::take(&mut *self.shared.eye_requests.lock().unwrap()) };
+        let window_waiting = if window { Vec::new() } else { std::mem::take(&mut *self.shared.window_requests.lock().unwrap()) };
         if !eye_waiting.is_empty() || !window_waiting.is_empty() {
             let colour = unsafe { self.read_eyes(eyes) };
             for tx in eye_waiting {

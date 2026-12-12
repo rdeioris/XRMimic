@@ -357,6 +357,12 @@ impl Hub {
             hub.families,
             if hub.timeline() { "a shared timeline semaphore" } else { "no timeline semaphores: CPU waits" }
         );
+        // The window opens its device on the app's GPU now, before any frame.
+        {
+            let mut slot = hub.shared.slot.lock().unwrap();
+            slot.uuid = hub.uuid;
+            slot.families = hub.families.clone();
+        }
         Ok(hub)
     }
 

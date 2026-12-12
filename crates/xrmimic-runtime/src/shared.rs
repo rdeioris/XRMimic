@@ -167,6 +167,10 @@ pub struct Shared {
     pub eye_requests: Mutex<Vec<std::sync::mpsc::Sender<Result<Image, String>>>>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub window_requests: Mutex<Vec<std::sync::mpsc::Sender<Result<Image, String>>>>,
+    /// Linux: the headset window is up and answers the requests above (else
+    /// the graphics backend reads them back itself).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub window_up: AtomicBool,
 }
 
 /// A picture: rows top down, 4 bytes a pixel (B, G, R, A).

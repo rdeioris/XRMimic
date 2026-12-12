@@ -26,10 +26,11 @@
 //! mixes up rows shows), the left eye with ordinary Z (0.1..100 m) and the
 //! right with reversed infinite Z.
 //!
-//! On Linux (no window) the picture comes from the control API instead
+//! On Linux the picture comes from the control API instead
 //! (`/v1/capture/window`, with the Depth view on in depth modes), saved at
-//! XRMIMIC_TEST_SNAPSHOT; quads are not composited there, so they are not
-//! checked, and `-- depth24` adds D24_UNORM_S8_UINT (as Godot uses there).
+//! XRMIMIC_TEST_SNAPSHOT: the window's picture when a display is there (the
+//! quad checked too), else the eyes alone (headless: quads are not
+//! composited); `-- depth24` adds D24_UNORM_S8_UINT (as Godot uses there).
 
 fn main() {
     let code = unsafe { run() };
@@ -70,8 +71,11 @@ unsafe fn run() -> i32 {
     let d24 = args.iter().any(|a| a == "depth24");
     let format_list = args.iter().any(|a| a == "formatlist");
     let depth_mode = depth16 || d32s8 || d24 || args.iter().any(|a| a == "depth");
-    // Linux: no window to photograph; the picture comes from the control API.
+    // Linux: the picture comes from the control API; it is the window's (with
+    // its layers) when the runtime opens one (a display, not hidden).
     let via_api = cfg!(not(windows));
+    let set = |v: &str| std::env::var_os(v).is_some_and(|d| !d.is_empty() && d != "0");
+    let windowed = !via_api || ((set("WAYLAND_DISPLAY") || set("DISPLAY")) && !set("XRMIMIC_HIDDEN") && std::env::var("XRMIMIC_HUB").as_deref() != Ok("0"));
     if depth_mode {
         std::env::set_var("XRMIMIC_TEST_DEPTH_VIEW", "1");
     }
@@ -811,7 +815,7 @@ unsafe fn run() -> i32 {
         [b[o + 2], b[o + 1], b[o]]
     };
     // The view sits under the 34 px toolbar, letterboxed to the frame's aspect
-    // (the control API's Linux picture is the eyes alone).
+    // (the control API's Linux picture has no toolbar).
     let top = if via_api { 0 } else { 34 };
     let (vw0, vh0) = (w as f32, (h - top) as f32);
     let aspect = 2.0f32;
@@ -853,7 +857,7 @@ unsafe fn run() -> i32 {
             expect(format!("{} eye, top half", side[e]), at(e, 0.15, 0.15), patterns[e].0);
             expect(format!("{} eye, bottom half", side[e]), at(e, 0.15, 0.85), patterns[e].1);
         }
-        if !depth_mode && !via_api {
+        if !depth_mode && windowed {
             // The quad straight ahead covers the middle of each eye.
             expect(format!("{} eye, blue quad ahead", side[e]), at(e, 0.5 + if e == 0 { 0.02 } else { -0.02 }, 0.5), [0, 0, 255]);
         }
