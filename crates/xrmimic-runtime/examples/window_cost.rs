@@ -78,32 +78,6 @@ unsafe fn pump() -> bool {
 }
 
 #[cfg(windows)]
-struct QueueLock {
-    held: std::sync::Mutex<bool>,
-    free: std::sync::Condvar,
-}
-
-#[cfg(windows)]
-static QUEUE_LOCK: QueueLock = QueueLock { held: std::sync::Mutex::new(false), free: std::sync::Condvar::new() };
-
-#[cfg(windows)]
-unsafe extern "C" fn queue_lock(ctx: *const std::ffi::c_void) {
-    let l = &*(ctx as *const QueueLock);
-    let mut held = l.held.lock().unwrap();
-    while *held {
-        held = l.free.wait(held).unwrap();
-    }
-    *held = true;
-}
-
-#[cfg(windows)]
-unsafe extern "C" fn queue_unlock(ctx: *const std::ffi::c_void) {
-    let l = &*(ctx as *const QueueLock);
-    *l.held.lock().unwrap() = false;
-    l.free.notify_one();
-}
-
-#[cfg(windows)]
 unsafe fn run(mode: &str) -> Result<(), String> {
     use compushady::*;
     use windows::core::Interface;
@@ -149,26 +123,13 @@ unsafe fn run(mode: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    // The window's device, as canvas::device_on makes it.
-    let mut d12: Option<ID3D12Device> = None;
-    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d12).map_err(e)?;
-    let d12 = d12.unwrap();
-    let q = |t| d12.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC { Type: t, ..Default::default() }).map_err(e);
-    let queues = [q(D3D12_COMMAND_LIST_TYPE_DIRECT)?, q(D3D12_COMMAND_LIST_TYPE_COMPUTE)?, q(D3D12_COMMAND_LIST_TYPE_COPY)?];
-    let mut handles = [0u64; 8];
-    handles[0] = d12.as_raw() as u64;
-    for (i, q) in queues.iter().enumerate() {
-        handles[i + 1] = q.as_raw() as u64;
-    }
-    let native = NativeDevice {
-        version: NATIVE_VERSION,
-        backend: NATIVE_BACKEND_D3D12,
-        handles,
-        features: 0,
-        queue_lock: NativeLock { ctx: &QUEUE_LOCK as *const QueueLock as *const std::ffi::c_void, lock: Some(queue_lock), unlock: Some(queue_unlock) },
+    // The window's device, as canvas::device_on opens it.
+    let device = open_device(luid).map_err(ce)?;
+    let d12 = {
+        let native = device.export_native().map_err(ce)?;
+        let raw = native.handles[0] as *mut std::ffi::c_void;
+        ID3D12Device::from_raw_borrowed(&raw).ok_or("no D3D12 device")?.clone()
     };
-    let device = Device::adopt_native(&native).map_err(ce)?;
-    let _ = luid;
     if mode == "a" {
         while pump() {
             std::thread::sleep(std::time::Duration::from_millis(16));
@@ -198,9 +159,7 @@ unsafe fn run(mode: &str) -> Result<(), String> {
     dev5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence11).map_err(e)?;
     let fence11 = fence11.unwrap();
     let fh = fence11.CreateSharedHandle(None, 0x1000_0000, None).map_err(e)?;
-    let mut fence12: Option<ID3D12Fence> = None;
-    d12.OpenSharedHandle(fh, &mut fence12).map_err(e)?;
-    let fence12 = fence12.unwrap();
+    let fence12 = device.import_fence(&SharedFence { version: SHARED_FENCE_VERSION, handle_type: SHARED_FENCE_D3D12_FENCE, handle: fh.0 as u64 }).map_err(ce)?;
     let hub = if mode == "e" {
         let (w, h) = (3664u32, 1920u32);
         let desc = D3D11_TEXTURE2D_DESC {
@@ -257,10 +216,7 @@ unsafe fn run(mode: &str) -> Result<(), String> {
                 value += 1;
                 ctx4.Signal(&fence11, value).map_err(e)?;
                 ctx.Flush();
-                queue_lock(native.queue_lock.ctx);
-                let waited = queues[0].Wait(&fence12, value);
-                queue_unlock(native.queue_lock.ctx);
-                waited.map_err(e)?;
+                device.queue(QueueKind::Main).wait_shared(&fence12, value).map_err(ce)?;
             }
             device.submit(list).map_err(ce)?.wait().map_err(ce)?;
             // WINDOW_COST_SUBMITS=n: n - 1 more empty submissions, each waited for.
@@ -275,4 +231,13 @@ unsafe fn run(mode: &str) -> Result<(), String> {
     }
     let _ = CloseHandle(fh);
     Ok(())
+}
+
+/// The device of the adapter of `luid`, opened as the window opens it.
+#[cfg(windows)]
+fn open_device(luid: windows::Win32::Foundation::LUID) -> compushady::Result<compushady::Device> {
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+    bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+    compushady::Device::open(compushady::BackendKind::D3D12, bytes)
 }

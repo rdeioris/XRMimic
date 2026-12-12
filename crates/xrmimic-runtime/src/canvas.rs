@@ -286,7 +286,7 @@ struct Mipped {
 struct Eyes {
     generation: u64,
     texs: Vec<Texture>,
-    fence: ID3D12Fence,
+    fence: SharedTimeline,
     aspect: f32,
     /// The eyes are sRGB (or linear half floats): what is drawn from them
     /// goes through sRGB views.
@@ -350,16 +350,13 @@ pub struct Scene<'a> {
 pub struct Canvas {
     pub gpu: Gpu,
     d12: ID3D12Device,
-    queue: ID3D12CommandQueue,
-    queue_lock: NativeLock,
     display: raw_window_handle::RawDisplayHandle,
     window: raw_window_handle::RawWindowHandle,
-    swapchain: Option<(Swapchain, (u32, u32))>,
-    /// The window's own DXGI swapchain on the queue, its buffers adopted: the
-    /// copy into one goes in the frame's own submission (compushady's present
-    /// makes a submission of its own). XRMIMIC_CS_PRESENT=compushady: theirs.
-    own: Option<Own>,
-    hwnd: windows::Win32::Foundation::HWND,
+    /// The canvas is copied into the acquired image in the frame's own
+    /// submission, and presented after it.
+    swapchain: Option<Swapchain>,
+    /// An image is acquired (and drawn) for `present`.
+    acquired: bool,
     target: Option<Target>,
     comp: Option<Comp>,
     eyes: Option<Eyes>,
@@ -390,102 +387,13 @@ struct Timing {
 /// The marks: start, interface under, picture, interface over (the end).
 pub const MARKS: usize = 4;
 
-/// The compushady D3D12 device on the adapter of `luid`.
+/// The compushady D3D12 device on the adapter of `luid` (nothing is created
+/// on the other adapters: a probe each costs the app's frames a stall).
 pub fn device_on(luid: LUID) -> Result<Device> {
-    // compushady's discover makes a device on every adapter (most of a second,
-    // and the app's frames stall meanwhile): make the one wanted here and
-    // hand it over.
-    let fail = |what: &'static str| move |e: windows::core::Error| Error::Backend(format!("{what}: {e}"));
-    unsafe {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-        use windows::Win32::Graphics::Dxgi::*;
-        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(fail("DXGI factory"))?;
-        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid).map_err(fail("the app's adapter"))?;
-        let mut d12: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut d12).map_err(fail("D3D12 device"))?;
-        let d12 = d12.ok_or_else(|| Error::Backend("no D3D12 device".into()))?;
-        let queue = |t: D3D12_COMMAND_LIST_TYPE| -> Result<ID3D12CommandQueue> {
-            d12.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: t, ..Default::default() }).map_err(fail("D3D12 queue"))
-        };
-        let queues = [queue(D3D12_COMMAND_LIST_TYPE_DIRECT)?, queue(D3D12_COMMAND_LIST_TYPE_COMPUTE)?, queue(D3D12_COMMAND_LIST_TYPE_COPY)?];
-        let mut handles = [0u64; 8];
-        handles[0] = d12.as_raw() as u64;
-        for (i, q) in queues.iter().enumerate() {
-            handles[i + 1] = q.as_raw() as u64;
-        }
-        let native = NativeDevice {
-            version: NATIVE_VERSION,
-            backend: NATIVE_BACKEND_D3D12,
-            handles,
-            features: 0,
-            queue_lock: NativeLock { ctx: &QUEUE_LOCK as *const QueueLock as *const std::ffi::c_void, lock: Some(queue_lock), unlock: Some(queue_unlock) },
-        };
-        // The adopted device holds references of its own to the device and queues.
-        Device::adopt_native(&native)
-    }
-}
-
-/// A DXGI flip swapchain on the window's queue, its buffers adopted.
-struct Own {
-    /// The adopted buffers go first: they borrow the resources.
-    buffers: Vec<(Texture, ID3D12Resource)>,
-    chain: windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
-}
-
-impl Own {
-    unsafe fn new(device: &Device, queue: &ID3D12CommandQueue, hwnd: windows::Win32::Foundation::HWND, size: (u32, u32)) -> Result<Own> {
-        use windows::Win32::Graphics::Dxgi::Common::*;
-        use windows::Win32::Graphics::Dxgi::*;
-        let fail = |what: &'static str| move |e: windows::core::Error| Error::Backend(format!("{what}: {e}"));
-        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(fail("DXGI factory"))?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: size.0,
-            Height: size.1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: 0,
-            Stereo: false.into(),
-        };
-        let chain: IDXGISwapChain1 = factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(fail("the window's swapchain"))?;
-        let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-        let chain: IDXGISwapChain3 = chain.cast().map_err(fail("IDXGISwapChain3"))?;
-        let mut buffers = Vec::new();
-        for i in 0..2 {
-            let r: ID3D12Resource = chain.GetBuffer(i).map_err(fail("a swapchain buffer"))?;
-            let native = NativeResource { version: NATIVE_VERSION, handles: [r.as_raw() as u64, 0], state: NATIVE_STATE_COMMON, ..Default::default() };
-            let t = device.adopt_texture(&native, TextureDesc::d2(size.0, size.1, FORMAT))?;
-            buffers.push((t, r));
-        }
-        Ok(Own { buffers, chain })
-    }
-}
-
-/// The window's queues' lock (compushady's adopted devices take one).
-struct QueueLock {
-    held: std::sync::Mutex<bool>,
-    free: std::sync::Condvar,
-}
-
-static QUEUE_LOCK: QueueLock = QueueLock { held: std::sync::Mutex::new(false), free: std::sync::Condvar::new() };
-
-unsafe extern "C" fn queue_lock(ctx: *const std::ffi::c_void) {
-    let l = &*(ctx as *const QueueLock);
-    let mut held = l.held.lock().unwrap_or_else(|e| e.into_inner());
-    while *held {
-        held = l.free.wait(held).unwrap_or_else(|e| e.into_inner());
-    }
-    *held = true;
-}
-
-unsafe extern "C" fn queue_unlock(ctx: *const std::ffi::c_void) {
-    let l = &*(ctx as *const QueueLock);
-    *l.held.lock().unwrap_or_else(|e| e.into_inner()) = false;
-    l.free.notify_one();
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&luid.LowPart.to_le_bytes());
+    bytes[4..].copy_from_slice(&luid.HighPart.to_le_bytes());
+    Device::open(BackendKind::D3D12, bytes)
 }
 
 /// The compushady format of a DXGI one (compushady's are DXGI's numbers).
@@ -548,19 +456,14 @@ impl Canvas {
         let native = device.export_native()?;
         let raw = native.handles[0] as *mut std::ffi::c_void;
         let d12 = ID3D12Device::from_raw_borrowed(&raw).ok_or_else(|| Error::Value("no D3D12 device".into()))?.clone();
-        let rawq = native.handles[1] as *mut std::ffi::c_void;
-        let queue = ID3D12CommandQueue::from_raw_borrowed(&rawq).ok_or_else(|| Error::Value("no D3D12 queue".into()))?.clone();
         let h = std::num::NonZeroIsize::new(hwnd).ok_or_else(|| Error::Value("no window".into()))?;
         Ok(Canvas {
             gpu: Gpu::new(device)?,
             d12,
-            queue,
-            queue_lock: native.queue_lock,
             display: RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
             window: RawWindowHandle::Win32(Win32WindowHandle::new(h)),
             swapchain: None,
-            own: None,
-            hwnd: windows::Win32::Foundation::HWND(hwnd as _),
+            acquired: false,
             target: None,
             comp: None,
             eyes: None,
@@ -601,17 +504,12 @@ impl Canvas {
             return Ok(false);
         }
         self.swapchain = None;
-        self.own = None;
+        self.acquired = false;
         let tex = self.gpu.device.create_texture(TextureDesc::d2(size.0, size.1, FORMAT).with_mutable_format(true))?;
         let srgb = tex.view(&ViewDesc::new().with_format(FORMAT_SRGB))?;
         self.target = Some(Target { size, tex, srgb });
-        if std::env::var("XRMIMIC_CS_PRESENT").is_ok_and(|v| v == "compushady") {
-            let desc = SwapchainDesc { format: FORMAT, num_buffers: 2, width: size.0, height: size.1, ..Default::default() };
-            let s = unsafe { self.gpu.device.create_swapchain(self.display, self.window, desc)? };
-            self.swapchain = Some((s, size));
-        } else {
-            self.own = Some(unsafe { Own::new(&self.gpu.device, &self.queue, self.hwnd, size)? });
-        }
+        let desc = SwapchainDesc { format: FORMAT, num_buffers: 2, width: size.0, height: size.1, ..Default::default() };
+        self.swapchain = Some(unsafe { self.gpu.device.create_swapchain(self.display, self.window, desc)? });
         Ok(true)
     }
 
@@ -625,13 +523,14 @@ impl Canvas {
                 for h in &slot.handles {
                     texs.push(import(&device, &self.d12, *h, Some(format_of(slot.format)), false)?);
                 }
-                let mut fence: Option<ID3D12Fence> = None;
-                self.d12.OpenSharedHandle(HANDLE(slot.fence as _), &mut fence).map_err(|e| Error::Value(format!("opening the fence: {e}")))?;
+                // The handle stays the hub's: the import does not take it over.
+                let shared = SharedFence { version: SHARED_FENCE_VERSION, handle_type: SHARED_FENCE_D3D12_FENCE, handle: slot.fence as u64 };
+                let fence = device.import_fence(&shared).map_err(|e| Error::Value(format!("opening the fence: {e}")))?;
                 let srgb_out = matches!(slot.format, 29 | 91 | 10);
                 Ok(Eyes {
                     generation: slot.generation,
                     texs,
-                    fence: fence.ok_or_else(|| Error::Value("no fence".into()))?,
+                    fence,
                     aspect: (slot.eye_w * 2) as f32 / slot.eye_h.max(1) as f32,
                     srgb_out,
                 })
@@ -1123,9 +1022,10 @@ impl Canvas {
     /// Submit the frame (its queue waiting for the app's frame on the GPU)
     /// and wait for it; then whether the depth should be turned over.
     pub fn submit(&mut self, mut list: CommandList) -> Result<bool> {
-        if let (Some(o), Some(t)) = (&self.own, &self.target) {
-            let i = unsafe { o.chain.GetCurrentBackBufferIndex() } as usize;
-            list.copy(&t.tex, &o.buffers[i].0, &CopyRegion::default())?;
+        if let (Some(s), Some(t)) = (&self.swapchain, &self.target) {
+            let image = s.acquire()?;
+            list.copy(&t.tex, &image, &CopyRegion::default())?;
+            self.acquired = true;
         }
         self.gpu.finish()?;
         if let Some(t) = &self.timing {
@@ -1133,17 +1033,8 @@ impl Canvas {
         }
         // The GPU waits for the hub's frame only if it is not done yet (a wait
         // is one more thing on the queue, and the GPU counters charge for it).
-        if let (Some(value), Some(eyes)) = (self.wait.take().filter(|v| self.eyes.as_ref().is_some_and(|e| unsafe { e.fence.GetCompletedValue() } < *v)), &self.eyes) {
-            let lock = |on: bool| {
-                let f = if on { self.queue_lock.lock } else { self.queue_lock.unlock };
-                if let Some(f) = f {
-                    unsafe { f(self.queue_lock.ctx) }
-                }
-            };
-            lock(true);
-            let waited = unsafe { self.queue.Wait(&eyes.fence, value) };
-            lock(false);
-            if let Err(e) = waited {
+        if let (Some(value), Some(eyes)) = (self.wait.take().filter(|v| self.eyes.as_ref().is_some_and(|e| e.fence.value().is_ok_and(|done| done < *v))), &self.eyes) {
+            if let Err(e) = self.gpu.device.queue(QueueKind::Main).wait_shared(&eyes.fence, value) {
                 xlog!("the window's queue could not wait for the frame: {e}");
             }
         }
@@ -1186,20 +1077,9 @@ impl Canvas {
     }
 
     /// Show the canvas.
-    pub fn present(&self) -> Result<()> {
-        if let Some(o) = &self.own {
-            let lock = |on: bool| {
-                if let Some(f) = if on { self.queue_lock.lock } else { self.queue_lock.unlock } {
-                    unsafe { f(self.queue_lock.ctx) }
-                }
-            };
-            lock(true);
-            let r = unsafe { o.chain.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)) };
-            lock(false);
-            return r.ok().map_err(|e| Error::Backend(format!("Present: {e}")));
-        }
-        match (&self.swapchain, &self.target) {
-            (Some((s, _)), Some(t)) => s.present(&t.tex, 0, 0),
+    pub fn present(&mut self) -> Result<()> {
+        match &self.swapchain {
+            Some(s) if std::mem::take(&mut self.acquired) => s.present_acquired(),
             _ => Ok(()),
         }
     }
