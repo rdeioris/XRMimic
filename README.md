@@ -18,7 +18,7 @@ gamepad move the head and drive the controllers.
 
 **What it does**
 - **Graphics:** D3D11, D3D12, Vulkan (`XR_KHR_vulkan_enable` and `enable2`)
-  and OpenGL apps on Windows; Vulkan on Linux, headless.
+  and OpenGL apps on Windows; Vulkan on Linux (Wayland or X11, or headless).
 - **Headsets:** Quest 2 (the default), Quest 3, Quest Pro, Valve Index, Vive
   Pro 2, Reverb G2 and Varjo XR-4 presets. Each sets the resolution, field of
   view, IPD, refresh rate and controllers, and every value can be edited in the
@@ -343,10 +343,16 @@ ends the app's session, and remembers its size, tab and toggles in
 `XRMIMIC_CONTROL`, `XRMIMIC_SCRIPT` or a stepped clock).
 
 It follows the Windows settings for transparency effects and animations, and
-draws at the monitor's scale. `XRMIMIC_UI=classic` brings back the plain
-Windows controls, which are also what the window falls back to if it cannot
-draw its own, and what the tests that photograph it (`XRMIMIC_TEST_SNAPSHOT`)
-use unless `XRMIMIC_TEST_CHROME=1`.
+draws at the monitor's scale. The bar and the inspector are the whole
+interface: there are no plain Windows controls any more (`XRMIMIC_UI=classic`
+is gone). The tests that photograph the window (`XRMIMIC_TEST_SNAPSHOT`) get
+the picture alone, filling the window, unless `XRMIMIC_TEST_CHROME=1`.
+
+The window is drawn with compushady on the app's GPU, on the same window loop
+on Windows and Linux, and keeps showing the app's frames while it is moved or
+resized. `XRMIMIC_HIDDEN=1` never shows it (Windows: it still draws, for the
+captures; Linux: the headset runs headless). `XRMIMIC_WINDOW=d3d11` opens the
+older Direct3D 11 window instead (Windows only), with the same interface.
 
 ### Passthrough
 
@@ -400,7 +406,7 @@ calls (Chrome makes about 5,000 a second while a session runs).
 - **Clear** empties the record. **Copy**, under a call, copies its full text.
 
 `XRMIMIC_TRACE_FILE=<path>` also writes every call to a file (the only way on
-Linux, which has no window); `XRMIMIC_TRACE=0` turns the record off.
+a headless Linux headset); `XRMIMIC_TRACE=0` turns the record off.
 
 ### Input tab
 
@@ -697,14 +703,27 @@ Chrome 157 and newer can do WebXR through OpenXR on Linux, behind
 XRMimic builds there as `libxrmimic_runtime.so`: it creates Chrome's Vulkan instance
 and device, hands out swapchain images on that device, and simulates the user
 exactly as on Windows. It also offers `XR_KHR_convert_timespec_time` (XrTime
-is `CLOCK_MONOTONIC` in nanoseconds), which LÖVR requires. There is no headset
-window on Linux yet: the user is driven by the `XRMIMIC_TEST_*` hooks and the
-control API, and frames can be checked with `XRMIMIC_CAPTURE` (projection
-colour only) or the control API. On Linux, `/v1/capture/eyes` reads the
-projection layer's eyes back (not MSAA ones). `/v1/capture/window` gives the
-same picture, or, while the Depth view is on (`POST /v1/views {"depth": true}`
-or `XRMIMIC_TEST_DEPTH_VIEW=1`), each eye's depth as the Windows Depth view
-draws it. Other layers are not composited on Linux.
+is `CLOCK_MONOTONIC` in nanoseconds), which LÖVR requires.
+
+With a display (`WAYLAND_DISPLAY` or `DISPLAY` set) the headset window opens
+as on Windows, under Wayland or X11: the same bar and inspector, mouse and
+keyboard controls, every layer composited, the Stereo, Centre, Depth and
+Reproject views, and `/v1/capture/window` reading it back. The app's frames
+reach it through images exported from the app's Vulkan device and opened by
+the window's on the same GPU. Not there on Linux: the camera and video
+passthrough picture (the backdrop is a plain colour), gamepads, rumble and the
+headset window in `xrmimic-server`. Opening a file uses `xdg-open`, deleting a
+recording `gio trash`, and the window's settings live in
+`$XDG_CONFIG_HOME/XRMimic` (else `~/.config/XRMimic`).
+
+Without a display, or with `XRMIMIC_HIDDEN=1`, the headset runs headless: the
+user is driven by the `XRMIMIC_TEST_*` hooks and the control API, and frames
+can be checked with `XRMIMIC_CAPTURE` (projection colour only) or the control
+API. `/v1/capture/eyes` then reads the projection layer's eyes back (not MSAA
+ones). `/v1/capture/window` gives the same picture, or, while the Depth view is
+on (`POST /v1/views {"depth": true}` or `XRMIMIC_TEST_DEPTH_VIEW=1`), each
+eye's depth as the Windows Depth view draws it. Other layers are not
+composited headless.
 
 ```sh
 cargo build --release -p xrmimic-runtime
@@ -1141,7 +1160,8 @@ action refused), STAGE's bounds, and that a controller put down by itself
 
 ## Limits
 
-- Windows (D3D11, D3D12, Vulkan and OpenGL apps, headset window) and Linux (Vulkan, headless only).
+- Windows (D3D11, D3D12, Vulkan and OpenGL apps) and Linux (Vulkan; the
+  headset window under Wayland or X11, headless without a display).
 - The headset runs at 90 Hz (`XRMIMIC_REFRESH=72` for 72) independently of the
   desktop monitor; the window shows the newest frame at the monitor's rate.
 - Passthrough: one camera for both eyes, without depth (no parallax against
@@ -1156,8 +1176,8 @@ action refused), STAGE's bounds, and that a controller put down by itself
   equirect layers are sampled from a mip chain the window generates from the
   layer's top mip each frame (trilinear, 8x anisotropic), so small or slanted
   layers do not alias; an app's own lower mips are not used, and cube layers
-  are sampled from their top mip only. Linux has no window,
-  so no layers are drawn there (cube swapchains are accepted).
+  are sampled from their top mip only. A headless Linux headset draws no
+  layers (cube swapchains are accepted).
 - Depth buffers (`XR_KHR_composition_layer_depth`) are validated, traced and
   used by the Depth, Centre and Reproject views and depth-tested layers (D16,
   D24S8, D32, D32S8 formats; MSAA ones through their first sample).
