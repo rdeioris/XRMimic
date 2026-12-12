@@ -292,6 +292,12 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
             i.running = running;
             Reply::Ok
         }
+        Request::Dpad { session: id, dpads } => {
+            let Some(s) = session(client, id) else { return no_session(id) };
+            let named = dpads.into_iter().map(|(hand, pad, active)| (hand, if pad { "trackpad" } else { "thumbstick" }, active)).collect();
+            s.headset.lock().unwrap().report_dpad(named);
+            Reply::Ok
+        }
         Request::Profile { session: id, profile, bound } => {
             let Some(s) = session(client, id) else { return no_session(id) };
             s.headset.lock().unwrap().report_profile(&profile, bound.clone());

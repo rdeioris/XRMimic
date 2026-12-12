@@ -50,7 +50,7 @@ pub use unix::{connect, Stream};
 pub mod unix;
 
 /// Bumped when a message changes shape.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// What a connection is for: requests and their replies, or the server's pushes.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +107,9 @@ pub enum Request {
     /// The session's state (for the control API).
     State { session: u64, state: String, running: bool },
     Profile { session: u64, profile: String, bound: Vec<(String, String)> },
+    /// XR_EXT_dpad_binding: the dpads the app reads (hand, on a trackpad,
+    /// active directions), sent when they change.
+    Dpad { session: u64, dpads: Vec<(usize, bool, [bool; 5])> },
     Haptic { session: u64, hand: usize, vibration: Option<Vibration>, now: i64 },
     RequestClose { session: u64 },
     EndSession { session: u64 },

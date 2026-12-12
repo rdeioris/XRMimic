@@ -157,6 +157,8 @@ pub struct RemoteHeadset {
     stepped: bool,
     gate: Arc<FrameGate>,
     ended: bool,
+    /// The dpads last told to the server (the app reports them every sync).
+    dpad: Mutex<Vec<(usize, bool, [bool; 5])>>,
     /// Linux: which of the frames' descriptors the server holds.
     #[cfg(unix)]
     fds: Mutex<crate::pipe::unix::FdSender>,
@@ -185,6 +187,7 @@ impl RemoteHeadset {
                 stepped,
                 gate: Arc::new(FrameGate::default()),
                 ended: false,
+                dpad: Mutex::default(),
                 #[cfg(unix)]
                 fds: Mutex::default(),
             }),
@@ -285,6 +288,15 @@ impl Headset for RemoteHeadset {
                     sender.done(None);
                 }
             }
+        }
+    }
+
+    fn report_dpad(&self, dpad: Vec<(usize, &'static str, [bool; 5])>) {
+        let dpads: Vec<_> = dpad.into_iter().map(|(hand, on, active)| (hand, on == "trackpad", active)).collect();
+        let mut last = self.dpad.lock().unwrap();
+        if *last != dpads {
+            *last = dpads.clone();
+            self.tell(Request::Dpad { session: self.session, dpads });
         }
     }
 
