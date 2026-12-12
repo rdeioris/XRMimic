@@ -901,7 +901,6 @@ mod tests {
         _entry: ash::Entry,
         instance: ash::Instance,
         physical: vk::PhysicalDevice,
-        index: u32,
         device: ash::Device,
         family: u32,
         queue: vk::Queue,
@@ -915,10 +914,7 @@ mod tests {
         let ai = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_2);
         let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&ai), None).ok()?;
         let all = instance.enumerate_physical_devices().ok()?;
-        let (index, physical) = all
-            .iter()
-            .enumerate()
-            .find(|(_, &p)| instance.get_physical_device_properties(p).device_type != vk::PhysicalDeviceType::CPU)?;
+        let physical = all.iter().find(|&&p| instance.get_physical_device_properties(p).device_type != vk::PhysicalDeviceType::CPU)?;
         let family = instance
             .get_physical_device_queue_family_properties(*physical)
             .iter()
@@ -938,7 +934,7 @@ mod tests {
         let pool = device
             .create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None)
             .ok()?;
-        Some(App { _entry: entry, instance, physical: *physical, index: index as u32, device, family, queue, pool })
+        Some(App { _entry: entry, instance, physical: *physical, device, family, queue, pool })
     }
 
     impl App {
@@ -1041,27 +1037,9 @@ mod tests {
         }
     }
 
-    /// One of the hub's images opened on the compushady device (the window's way).
+    /// One of the hub's images opened on the window's device, as the window does.
     unsafe fn open(device: &compushady::Device, h: &Handle, format: compushady::Format) -> compushady::Texture {
-        use compushady::*;
-        let shared = SharedMemory {
-            version: SHARED_VERSION,
-            handle_type: SHARED_HANDLE_OPAQUE_FD,
-            handle: libc::dup(h.fd) as u64,
-            size: h.size,
-            offset: 0,
-            dedicated: 1,
-            memory_type: h.memory_type,
-            dimension: 2,
-            format: format.0,
-            width: h.width,
-            height: h.height,
-            depth: 1,
-            slices: 1,
-            mips: 1,
-            ..Default::default()
-        };
-        device.import_texture(&shared, TextureDesc::d2(h.width, h.height, format)).unwrap()
+        crate::canvas::vulkan::import(device, &crate::canvas::vulkan::Native, h, Some(format), false).unwrap()
     }
 
     fn pixels(device: &compushady::Device, t: &compushady::Texture, texel: u32) -> Vec<u8> {
@@ -1085,12 +1063,8 @@ mod tests {
             let depth = app.image(w, h, 1, vk::Format::D32_SFLOAT, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT);
             let ad = AppDevice { instance: &app.instance, device: &app.device, physical: app.physical, queue: app.queue, family: app.family, timeline: true };
             let mut hub = Hub::new(&ad, shared.clone()).unwrap();
-            let window = compushady::Device::open_with(
-                compushady::BackendKind::Vulkan,
-                compushady::AdapterSelector::Index(app.index),
-                compushady::BackendOptions::default(),
-            )
-            .unwrap();
+            // The window's device, on the app's GPU.
+            let window = crate::canvas::vulkan::device_on(hub.uuid).unwrap();
             let eyes = [eye(colour, 0, w, h, rgba), eye(colour, 1, w, h, rgba)];
             let depths = [(0usize, eye(depth, 0, w, h, vk::Format::D32_SFLOAT), DepthInfo { min: 0.0, max: 1.0, near: 0.1, far: 100.0 })];
             let frames: [([[f32; 4]; 2], f32); 4] = [
@@ -1099,6 +1073,8 @@ mod tests {
                 ([[1.0, 1.0, 0.0, 1.0], [0.0, 1.0, 1.0, 1.0]], 0.75),
                 ([[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 1.0, 1.0]], 1.0),
             ];
+            // The window's canvas (its swapchain someone else's) on the same device.
+            let mut canvas = crate::canvas::Canvas::new(&window).unwrap();
             let mut opened: Option<(u64, Vec<compushady::Texture>, Vec<compushady::Texture>, compushady::SharedTimeline)> = None;
             for (n, (cs, z)) in frames.iter().enumerate() {
                 app.clear(colour, cs, None);
@@ -1124,12 +1100,7 @@ mod tests {
                 if opened.as_ref().is_none_or(|o| o.0 != slot.generation) {
                     let eyes: Vec<_> = slot.handles.iter().map(|h| open(&window, h, compushady::Format::R8G8B8A8_UNORM)).collect();
                     let depth: Vec<_> = slot.depth[0].handles.iter().map(|h| open(&window, h, compushady::Format::R32_FLOAT)).collect();
-                    let fence = compushady::SharedFence {
-                        version: compushady::SHARED_FENCE_VERSION,
-                        handle_type: compushady::SHARED_FENCE_OPAQUE_FD,
-                        handle: libc::dup(slot.fence) as u64,
-                    };
-                    let fence = window.import_fence(&fence).unwrap();
+                    let fence = crate::canvas::vulkan::import_fence(&window, &slot).unwrap().expect("a timeline semaphore");
                     opened = Some((slot.generation, eyes, depth, fence));
                 }
                 let (_, ring, depth_ring, fence) = opened.as_ref().unwrap();
@@ -1142,11 +1113,26 @@ mod tests {
                     assert_eq!(at(x, y), byte(cs[0]), "frame {n}: left eye at {x},{y}");
                     assert_eq!(at(w + x, y), byte(cs[1]), "frame {n}: right eye at {x},{y}");
                 }
+                // The canvas opens the same frame.
+                canvas.open(&slot);
+                let seen = canvas.read_eyes(slot.latest).unwrap();
+                assert_eq!((seen.width, seen.height), (w * 2, h));
+                let b = byte(cs[1]);
+                assert_eq!(&seen.bgra[((w + 1) * 4) as usize..((w + 1) * 4 + 4) as usize], [b[2], b[1], b[0], 255], "frame {n}: the canvas's right eye");
                 let d = pixels(&window, &depth_ring[slot.latest], 4);
                 let v = f32::from_le_bytes(d[0..4].try_into().unwrap());
                 let last = f32::from_le_bytes(d[d.len() - 4..].try_into().unwrap());
                 assert_eq!((v, last), (*z, *z), "frame {n}: depth");
             }
+            // The canvas draws (no swapchain: nothing to show it in).
+            assert!(canvas.ensure((40, 30)).unwrap());
+            let mut list = canvas.begin().unwrap();
+            canvas.clear(&mut list, [0.0, 0.0, 1.0, 1.0]).unwrap();
+            canvas.submit_to(list, None).unwrap();
+            canvas.present_to(None).unwrap();
+            let drawn = canvas.read_canvas().unwrap();
+            assert_eq!((drawn.width, drawn.height, &drawn.bgra[0..4]), (40, 30, &[255u8, 0, 0, 255][..]), "the canvas drew");
+            drop(canvas);
             drop(opened);
             drop(hub);
             app.device.device_wait_idle().unwrap();

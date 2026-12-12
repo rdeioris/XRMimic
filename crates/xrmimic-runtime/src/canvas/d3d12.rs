@@ -85,6 +85,6 @@ impl Canvas {
         let raw = native.handles[0] as *mut std::ffi::c_void;
         let d12 = ID3D12Device::from_raw_borrowed(&raw).ok_or_else(|| Error::Value("no D3D12 device".into()))?.clone();
         let h = std::num::NonZeroIsize::new(hwnd).ok_or_else(|| Error::Value("no window".into()))?;
-        Canvas::make(device, d12, RawDisplayHandle::Windows(WindowsDisplayHandle::new()), RawWindowHandle::Win32(Win32WindowHandle::new(h)))
+        Canvas::make(device, d12, Some((RawDisplayHandle::Windows(WindowsDisplayHandle::new()), RawWindowHandle::Win32(Win32WindowHandle::new(h)))))
     }
 }

@@ -24,7 +24,7 @@ mod d3d12;
 #[cfg(windows)]
 use d3d12 as platform;
 #[cfg(target_os = "linux")]
-mod vulkan;
+pub(crate) mod vulkan;
 #[cfg(target_os = "linux")]
 use vulkan as platform;
 #[cfg_attr(not(windows), allow(unused_imports))]
@@ -35,7 +35,9 @@ mod blobs {
 }
 
 /// What the window shows: an 8-bit BGRA canvas, read and written as sRGB too.
-const FORMAT: Format = Format::B8G8R8A8_UNORM;
+/// A swapchain the canvas is shown in from outside (`submit_to`) has this
+/// format.
+pub const FORMAT: Format = Format::B8G8R8A8_UNORM;
 const FORMAT_SRGB: Format = Format::B8G8R8A8_UNORM_SRGB;
 /// The visibility mask's triangles' corners at most, as the shader takes them.
 const MASK_VERTICES: usize = xrmimic_core::mask::SEGMENTS * 6;
@@ -363,8 +365,9 @@ pub struct Canvas {
     pub gpu: Gpu,
     /// What opens the hub's textures here (crate::canvas::d3d12, ::vulkan).
     native: platform::Native,
-    display: raw_window_handle::RawDisplayHandle,
-    window: raw_window_handle::RawWindowHandle,
+    /// The window the canvas makes its own swapchain on (None: the
+    /// swapchain is someone else's, given to `submit_to` and `present_to`).
+    surface: Option<(raw_window_handle::RawDisplayHandle, raw_window_handle::RawWindowHandle)>,
     /// The canvas is copied into the acquired image in the frame's own
     /// submission, and presented after it.
     swapchain: Option<Swapchain>,
@@ -411,17 +414,16 @@ fn tans(f: Fov) -> [f32; 4] {
 
 impl Canvas {
     /// The canvas for the window of `display` and `window`, on `device`.
+    /// None: no window of its own (the swapchain comes from outside).
     fn make(
         device: &Device,
         native: platform::Native,
-        display: raw_window_handle::RawDisplayHandle,
-        window: raw_window_handle::RawWindowHandle,
+        surface: Option<(raw_window_handle::RawDisplayHandle, raw_window_handle::RawWindowHandle)>,
     ) -> Result<Canvas> {
         Ok(Canvas {
             gpu: Gpu::new(device)?,
             native,
-            display,
-            window,
+            surface,
             swapchain: None,
             acquired: false,
             target: None,
@@ -456,7 +458,8 @@ impl Canvas {
         self.eyes.as_ref().map(|e| e.aspect)
     }
 
-    /// Before a frame: the canvas `size` pixels big (the swapchain follows).
+    /// Before a frame: the canvas `size` pixels big (its own swapchain, if
+    /// it has one, follows; one from outside must be this size).
     /// True: it was made again (the interface lets go of the old one).
     pub fn ensure(&mut self, size: (u32, u32)) -> Result<bool> {
         let size = (size.0.max(1), size.1.max(1));
@@ -468,8 +471,10 @@ impl Canvas {
         let tex = self.gpu.device.create_texture(TextureDesc::d2(size.0, size.1, FORMAT).with_mutable_format(true))?;
         let srgb = tex.view(&ViewDesc::new().with_format(FORMAT_SRGB))?;
         self.target = Some(Target { size, tex, srgb });
-        let desc = SwapchainDesc { format: FORMAT, num_buffers: 2, width: size.0, height: size.1, ..Default::default() };
-        self.swapchain = Some(unsafe { self.gpu.device.create_swapchain(self.display, self.window, desc)? });
+        if let Some((display, window)) = self.surface {
+            let desc = SwapchainDesc { format: FORMAT, num_buffers: 2, width: size.0, height: size.1, ..Default::default() };
+            self.swapchain = Some(unsafe { self.gpu.device.create_swapchain(display, window, desc)? });
+        }
         Ok(true)
     }
 
@@ -979,8 +984,25 @@ impl Canvas {
 
     /// Submit the frame (its queue waiting for the app's frame on the GPU)
     /// and wait for it; then whether the depth should be turned over.
-    pub fn submit(&mut self, mut list: CommandList) -> Result<bool> {
-        if let (Some(s), Some(t)) = (&self.swapchain, &self.target) {
+    pub fn submit(&mut self, list: CommandList) -> Result<bool> {
+        self.submit_to(list, None)
+    }
+
+    /// `submit`, the canvas copied into an image acquired from `swapchain`
+    /// (someone else's, the canvas's size and FORMAT; None: the canvas's own,
+    /// if it has one). `present_to` shows it.
+    pub fn submit_to(&mut self, mut list: CommandList, swapchain: Option<&Swapchain>) -> Result<bool> {
+        if let (Some(s), Some(t)) = (swapchain.or(self.swapchain.as_ref()), &self.target) {
+            if swapchain.is_some() && ((s.width(), s.height()) != t.size || s.format() != FORMAT) {
+                return Err(Error::Value(format!(
+                    "the swapchain is {}x{} {:?}, the canvas {}x{} {FORMAT:?}",
+                    s.width(),
+                    s.height(),
+                    s.format(),
+                    t.size.0,
+                    t.size.1
+                )));
+            }
             let image = s.acquire()?;
             list.copy(&t.tex, &image, &CopyRegion::default())?;
             self.acquired = true;
@@ -1037,7 +1059,15 @@ impl Canvas {
 
     /// Show the canvas.
     pub fn present(&mut self) -> Result<()> {
-        match &self.swapchain {
+        let own = self.swapchain.take();
+        let r = self.present_to(own.as_ref());
+        self.swapchain = own;
+        r
+    }
+
+    /// Show the canvas in the swapchain `submit_to` copied it into.
+    pub fn present_to(&mut self, swapchain: Option<&Swapchain>) -> Result<()> {
+        match swapchain {
             Some(s) if std::mem::take(&mut self.acquired) => s.present_acquired(),
             _ => Ok(()),
         }
