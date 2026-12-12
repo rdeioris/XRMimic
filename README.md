@@ -760,14 +760,18 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 
 | Request | Does |
 | --- | --- |
-| `GET /v1/state` | the device; the newest session's state, frame number, app, interaction profile and bindings, `presence` (the headset is worn), the user (`present`, head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim, grip and palm poses, inputs, whether it is put down), haptics, the clock |
+| `GET /v1/state` | the device (preset, name, eye size, refresh rates, eye height, field of view per eye, vendor id, the extensions offered); the newest session's state and the `states` it went through, frame number, app, interaction profile and bindings, `dpad` (each dpad binding's directions), `presence` (the headset is worn), the user (`present`, head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim, grip and palm poses, inputs, whether it is put down, the keyboard's `active_hand`), haptics (with the last 64 vibrations and stops), the clock, the `window` (its views, panel, tab, help, where the app's picture is) |
 | `POST /v1/head` `{"position": [x, y, z], "yaw": r, "pitch": r}` | move and turn the head (STAGE, metres, radians; any subset) |
 | `POST /v1/eyes` `{"yaw": r, "pitch": r}` | where the eyes look, relative to the head (radians, either or both; 0/0 is straight ahead; `XR_EXT_eye_gaze_interaction`) |
 | `POST /v1/presence` `{"present": false}` | take the headset off (`true`: put it back on); the session goes VISIBLE while it is off (`XR_EXT_user_presence`) |
 | `POST /v1/controller/left` or `/right` `{"input": {...}, "replace": false, "put": {...}}` | hold inputs (`trigger`, `squeeze`, `thumbstick: [x, y]`, `button_lower` (A/X), `button_upper` (B/Y), `menu`, touches, `trackpad`, `curls: [5]`, `hand_hidden`), added to what is held unless `replace`; `put`: an aim pose `{"position": [...], "orientation": [x, y, z, w]}` to put the controller down at, `null` to give it back to the head |
 | `POST /v1/hands` `{"on": true}` | put the controllers down (tracked hands) or pick them up |
 | `POST /v1/device` `{"preset": "index"}` or `{"settings": "play_area_m=3x3"}` | change the device as the Device tab does |
-| `POST /v1/views` `{"depth": true, "centre": false, "reproject": false}` | the window's views |
+| `POST /v1/views` (or `/v1/window`) `{"depth": true, "centre": false, "reproject": false, "mask": true, "panel": true, "tab": "calls", "help": false}` | the window's views, the lens mask, the side panel, its tab (Input, Device, Calls, Library; opens the panel) and the help, any subset; without a window (Linux headless) only `depth` applies, to window captures, and the rest is an error |
+| `POST /v1/keys` `{"down": "w", "up": ["w"], "press": "h", "release_all": true, "drag": {"kind": "look", "dx": 40, "dy": 0}, "wheel": 1}` | the window's keyboard and mouse, as if typed on it: hold and let go of keys (W A S D Q E, Shift, Ctrl, arrows, I J K L, F G M 1 2 3, ...), press a toggle (H hands, P presence, R reset, Tab hands over, F9 record), a drag (`look`, `pan`, `hand`, `hand_turn`, in pixels) or wheel notches; answers with the keys held |
+| `POST /v1/active_hand` `{"hand": "left"}` | the hand the keyboard's controller keys drive |
+| `GET /v1/calls?name=xrEndFrame&since=0&limit=200` (or `POST`) | the app's OpenXR calls as the Calls tab lists them (sequence, time, arguments, result, per-frame or not); `last` is the newest sequence number |
+| `POST /v1/close` | close the headset window (the session goes STOPPING, then EXITING) |
 | `POST /v1/clock` `{"paused": true}`, `{"step": 10, "wait": true}`, `{"paused": false}` | hold frames back, let a number through (and wait until the app has ended them), resume |
 | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=5000` | until the app has ended frame N and/or the session is in that state (408 on timeout) |
 | `GET /v1/capture/eyes?format=png` (or `bmp`) | the next frame's eyes side by side, as the app drew them |
@@ -775,6 +779,7 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 | `POST /v1/user` `{"head": [x, y, z], "yaw": r, "pitch": r, "eyes": [yaw, pitch], "present": true, "hands": false, "right": {"put": {...} or null, "input": {...}}}` | set the user exactly (any subset; what a recording's `set_user` lines do) |
 | `POST /v1/script` `{"source": "..."}` or `{"path": "test.rhai"}`, `"async": true` | run a test script; answers with its report when it ends (or at once with `async`) |
 | `GET /v1/script` | whether a script runs, and the last report |
+| `POST /v1/script/stop` | stop the running script |
 | `POST /v1/record` `{"on": true, "path": "rec.rhai"}`, `{"on": false}` | start recording the user; stop and write the recording (answers with its path, frames and text) |
 
 `XRMIMIC_CONTROL_TOKEN=<token>` makes every request carry
@@ -842,6 +847,11 @@ so the same script on the same app sees the same frames every time.
 | `controller("right", #{trigger: 0.7, a: true})`, `release("right")` | hold inputs on a controller (added to what is held), let go of all |
 | `put("left", #{position: [x, y, z], orientation: [x, y, z, w]})`, `put("left", ())` | put a controller down at an aim pose, give it back to the head |
 | `hands(bool)`, `device("index")` | tracked hands on / off; a device preset (nothing if it is already that one) |
+| `device("ipd_mm=70")`, `device(#{ipd_mm: 70, eye_width: 1600})` | device settings, as the Device tab writes them (an error names a bad key or value) |
+| `key("w", true)`, `press("h")`, `release_keys()` | hold or let go of a window key, press a toggle key, let go of all (as `/v1/keys`) |
+| `drag("look", dx, dy)`, `wheel(n)`, `active_hand("left")` | a mouse drag (`look`, `pan`, `hand`, `hand_turn`), wheel notches; the hand the keys drive |
+| `views(#{depth, centre, reproject, mask})`, `window(#{panel, tab, help})`, `close()` | the window, as `/v1/views`; close it (the app is asked to quit) |
+| `record("rec.rhai")`, `record()`, `record_stop()` | record the user (next to the script, or the recordings folder); stop and write it (its `path`, `frames`, `script`) |
 | `set_user(#{...})` | set the user exactly, as `POST /v1/user` (what recordings write) |
 | `turn(#{yaw: r, pitch: r}, frames)`, `walk([dx, dy, dz], frames)` | turn the head by, or move it by (STAGE metres), evenly over that many frames |
 | `frames(n)`, `frame()` | let `n` frames through and wait until the app ended them; the frames ended so far |
@@ -849,8 +859,12 @@ so the same script on the same app sees the same frames every time.
 | `realtime()`, `stepped()`, `sleep(ms)` | hand the clock back, take it again; wait in wall-clock time |
 | `state()` | everything `GET /v1/state` returns, as a map (`state().session.user.yaw`) |
 | `pixel(eye, x, y)` | `[r, g, b, a]` of the app's last frame (`eye`: 0 / 1 or `"left"` / `"right"`, pixels of that eye) |
+| `eye_size()` | `[width, height]` of one eye as the app drew it |
 | `capture("eyes.png")` | the eyes side by side as PNG (`.bmp`: BMP); relative paths are next to the script |
-| `haptics("right")` | that hand's haptics: `amplitude` now, `last` vibration, `count` |
+| `window_pixel(x, y)`, `window_size()`, `capture_window("w.png")` | the headset window's picture (where the app's picture is in it: `state().session.window.picture`); without a window, the eyes side by side (grey depth with the Depth view) |
+| `haptics("right")` | that hand's haptics: `amplitude` now, `last` vibration, `count`, `stops`, `history` (the last 64) |
+| `states()`, `profile()`, `dpad("right")` | the session states so far; the current interaction profile; that hand's dpad bindings (`dpad("right").thumbstick.up`) |
+| `calls("xrEndFrame")`, `calls("xrEndFrame", n)` | the app's calls to that function (the last 200, or `n`), with `args`, `result`, `per_frame` (in the app's process only, as `called`) |
 | `called("xrLocateHandJointsEXT")` | how many times the app called that function (counted where the script runs: with `xrmimic-server`, the app's calls are in its own process and this reads 0) |
 | `fps()` | frames per wall-clock second since the last `fps()` (or the start) |
 | `expect(cond, "msg")` | a check: recorded, and the script goes on |
@@ -859,7 +873,50 @@ so the same script on the same app sees the same frames every time.
 | `log(msg)`, `print(msg)` | a line in the report and the log |
 | `on("state", \|s\| ...)`, `on("haptic", \|h\| ...)`, `on("frame", \|f\| ...)` | called as the script sees the session's state change, a vibration, each frame (`f.frame`) |
 
-Numbers in scripts are 32-bit floats, like the runtime's own.
+Numbers in scripts are 32-bit floats, like the runtime's own. A script can
+`import "lib/helpers" as h;` other scripts by a path relative to its own.
+
+Headless, every function works except where there is no window to show:
+on Windows the window exists while hidden (`XRMIMIC_HIDDEN=1`), so its
+views, panel and captures all work; on Linux without a display there is no
+window, so `views(#{depth})` is the only view (window captures are then the
+eyes, or their depth), and `centre`, `reproject`, `mask`, `panel`, `tab` and
+`help` fail with a message saying so. While a script holds the clock,
+captures and pixels are of the last frame the app ended.
+
+### The script suite
+
+`tests/scripts/*.rhai` checks that everything a user can do can be scripted,
+one feature per script, on a small test app:
+`examples/probe_client` (Vulkan, Windows and Linux) draws what it reads as a
+4 x 4 grid of coloured cells per eye (each controller input, the session
+state, the device, hand tracking, the profile, eye gaze, the palm, presence,
+its menu action set and the pulses it sent) and a marker where each grip
+projects, so a script checks the app's side with `pixel()`; the table is at
+the top of `probe_client.rs`. A few scripts run on the D3D11 demo (`scene`,
+Windows) for its depth and views.
+
+```powershell
+cargo build --release --examples
+python tests\scripts.py               # every script, 4 at a time; one line each, exit code 1 on a failure
+python tests\scripts.py -k haptics    # the ones with "haptics" in the name
+python tests\scripts.py --server      # with the headset in xrmimic-server
+```
+
+Each script runs headless (`XRMIMIC_HIDDEN=1`, `XRMIMIC_SCRIPT`,
+`XRMIMIC_SCRIPT_REPORT`, `XRMIMIC_SCRIPT_EXIT=1`, `XR_RUNTIME_JSON` at this
+build, a device file and recordings folder of its own) in a fresh process of
+its app; the runner prints PASS / FAIL / SKIP with the checks, frames and
+milliseconds, and trusts the report. To add one, write
+`tests/scripts/<feature>.rhai`: comment lines at the top say what it checks
+and which app it needs, then `import "lib/probe" as probe; probe::start();`
+and the steps (`probe::cell("right", "trigger")` reads a cell,
+`probe::reads(eye, cell, [r, g, b])` compares one, `probe::find(eye, rgb)`
+finds a marker). Header lines the runner reads: `// app: probe | scene`,
+`// platform: windows | linux`, `// env: NAME=value`, `// device: key=value`,
+`// server: skip`, `// expect: fail <text>`, `// absent: <text>`,
+`// log: <text>`, `// repeat: 2` with `// identical: <file>`, `// file: <file>`,
+`// timeout: <s>`.
 
 **The report** is logged, shown in the window's Library tab when the script was
 started there, returned by
@@ -1038,6 +1095,7 @@ fails the run on GL errors.
 ```powershell
 cargo test --workspace
 python tests\xrmimic_test.py
+python tests\scripts.py
 node tools\smoke\smoke.mjs
 ```
 
@@ -1059,7 +1117,8 @@ Test scripts are covered over `/v1/script` (`script_api`: checks, errors,
 hooks, pixels, `/v1/user`, a recording replayed) and on the native demo
 (`DemoScriptTest`, which needs `cargo build --release --examples`): a passing
 script, a failing one (report and exit code 1), and a recording of the demo
-replayed twice with identical eye captures.
+replayed twice with identical eye captures. Run `python tests\scripts.py`
+alongside (the script suite, above).
 `XRMIMIC_PY_SERVER=1` runs every test with its headset in an
 `xrmimic-server` started for that test. `-v -k <name>` runs one; `--scenario <name>` runs one scenario in this process
 and prints its checks; `XRMIMIC_TEST_DLL` points it at another build (a build
