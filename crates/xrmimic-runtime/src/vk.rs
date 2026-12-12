@@ -14,6 +14,10 @@ use openxr_sys as xr;
 use std::ffi::{c_void, CStr};
 use std::sync::{Arc, Mutex};
 
+// The frame hub: frames into exportable images for the headset window.
+#[cfg(target_os = "linux")]
+pub mod hub;
+
 /// The extensions this backend adds (Linux; on Windows d3d.rs lists them).
 pub const EXTENSIONS: &[(&str, u32)] = &[
     ("XR_KHR_vulkan_enable", 8),
@@ -31,9 +35,16 @@ const V1_INSTANCE_EXTENSIONS: &str =
 #[cfg(windows)]
 const V1_DEVICE_EXTENSIONS: &str = "VK_KHR_external_memory VK_KHR_external_memory_win32 VK_KHR_external_semaphore \
      VK_KHR_external_semaphore_win32 VK_KHR_dedicated_allocation VK_KHR_get_memory_requirements2";
-#[cfg(not(windows))]
+// Linux: sharing frames with the window by file descriptor.
+#[cfg(target_os = "linux")]
+const V1_INSTANCE_EXTENSIONS: &str =
+    "VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities VK_KHR_get_physical_device_properties2";
+#[cfg(target_os = "linux")]
+const V1_DEVICE_EXTENSIONS: &str = "VK_KHR_external_memory VK_KHR_external_memory_fd VK_KHR_external_semaphore \
+     VK_KHR_external_semaphore_fd VK_KHR_dedicated_allocation VK_KHR_get_memory_requirements2";
+#[cfg(not(any(windows, target_os = "linux")))]
 const V1_INSTANCE_EXTENSIONS: &str = "";
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 const V1_DEVICE_EXTENSIONS: &str = "";
 
 /// Formats offered to apps, preferred first (Chrome takes the first of
@@ -199,10 +210,13 @@ struct Globals {
     gipa: Option<vk::PFN_vkGetInstanceProcAddr>,
     instance: vk::Instance,
     device: vk::Device,
+    /// Linux: timeline semaphores were turned on in `device`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    timeline: bool,
 }
 
 static GLOBALS: Mutex<Globals> =
-    Mutex::new(Globals { gipa: None, instance: vk::Instance::null(), device: vk::Device::null() });
+    Mutex::new(Globals { gipa: None, instance: vk::Instance::null(), device: vk::Device::null(), timeline: false });
 
 /// The runtime created `device` (xrCreateVulkanDeviceKHR), so on Windows it
 /// has timeline semaphores; a v1 app's own device may not.
@@ -497,6 +511,19 @@ unsafe extern "system" fn create_device(
         let mut own = windows_device_needs(ci, &exts);
         #[cfg(windows)]
         let ci = &own.info();
+        // Linux: what sharing frames with the window takes, where the GPU
+        // has it (only when there may be a window).
+        #[cfg(target_os = "linux")]
+        let physical = vk::PhysicalDevice::from_raw(info.vulkan_physical_device as u64);
+        #[cfg(target_os = "linux")]
+        let mut own = hub::wanted().then(|| linux_device_needs(gipa, vk_instance, physical, ci, &exts)).flatten();
+        #[cfg(target_os = "linux")]
+        let timeline = own.as_ref().is_some_and(|o| o.timeline_on);
+        #[cfg(target_os = "linux")]
+        let ci = &match own.as_mut() {
+            Some(o) => o.info(),
+            None => *ci,
+        };
         let mut dev = vk::Device::null();
         let r = create(
             vk::PhysicalDevice::from_raw(info.vulkan_physical_device as u64),
@@ -506,7 +533,12 @@ unsafe extern "system" fn create_device(
         );
         xlog!("vkCreateDevice for the app: extensions {exts:?} -> {r:?}");
         if r == vk::Result::SUCCESS {
-            GLOBALS.lock().unwrap().device = dev;
+            let mut g = GLOBALS.lock().unwrap();
+            g.device = dev;
+            #[cfg(target_os = "linux")]
+            {
+                g.timeline = timeline;
+            }
         }
         *vk_result = r.as_raw();
         *out = dev.as_raw() as *const c_void;
@@ -517,16 +549,19 @@ unsafe extern "system" fn create_device(
 /// The app's device extensions plus the ones the D3D11 window needs, and
 /// timeline semaphores turned on (in the app's own feature struct if it
 /// chains one, else in one of ours put first).
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct DeviceNeeds {
     base: vk::DeviceCreateInfo<'static>,
     names: Vec<std::ffi::CString>,
     ptrs: Vec<*const std::ffi::c_char>,
     timeline: Box<vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>>,
     prepend: bool,
+    /// Linux: timeline semaphores are on (Windows assumes so).
+    #[cfg_attr(windows, allow(dead_code))]
+    timeline_on: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl DeviceNeeds {
     fn info(&mut self) -> vk::DeviceCreateInfo<'static> {
         self.ptrs = self.names.iter().map(|n| n.as_ptr()).collect();
@@ -543,15 +578,74 @@ impl DeviceNeeds {
 
 #[cfg(windows)]
 unsafe fn windows_device_needs(ci: &vk::DeviceCreateInfo, exts: &[String]) -> DeviceNeeds {
+    device_needs(ci, exts, &["VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32", "VK_KHR_timeline_semaphore"], true)
+}
+
+/// Linux: the extensions the hub takes that the GPU has (an app's device
+/// without them gets no window frames), timeline semaphores if it has them.
+/// None: the GPU cannot share memory by file descriptor.
+#[cfg(target_os = "linux")]
+unsafe fn linux_device_needs(
+    gipa: vk::PFN_vkGetInstanceProcAddr,
+    instance: vk::Instance,
+    physical: vk::PhysicalDevice,
+    ci: &vk::DeviceCreateInfo,
+    exts: &[String],
+) -> Option<DeviceNeeds> {
+    let entry = entry(Some(gipa))?;
+    let inst = ash::Instance::load(entry.static_fn(), instance);
+    let props = inst.get_physical_device_properties(physical);
+    let api = props.api_version;
+    if vk::api_version_major(api) == 1 && vk::api_version_minor(api) < 1 {
+        return None;
+    }
+    let has: Vec<String> = inst
+        .enumerate_device_extension_properties(physical)
+        .ok()?
+        .iter()
+        .map(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned())
+        .collect();
+    let mut wants: Vec<&str> = Vec::new();
+    for want in [
+        "VK_KHR_external_memory",
+        "VK_KHR_external_memory_fd",
+        "VK_KHR_external_semaphore",
+        "VK_KHR_external_semaphore_fd",
+        "VK_KHR_dedicated_allocation",
+        "VK_KHR_get_memory_requirements2",
+    ] {
+        if has.iter().any(|h| h == want) {
+            wants.push(want);
+        }
+    }
+    if !wants.contains(&"VK_KHR_external_memory_fd") {
+        xlog!("the app's GPU has no VK_KHR_external_memory_fd: no frames for the headset window");
+        return None;
+    }
+    let mut tl = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
+    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut tl);
+    inst.get_physical_device_features2(physical, &mut f2);
+    let core12 = vk::api_version_minor(api) >= 2;
+    let timeline = tl.timeline_semaphore == vk::TRUE && (core12 || has.iter().any(|h| h == "VK_KHR_timeline_semaphore"));
+    if timeline && !core12 {
+        wants.push("VK_KHR_timeline_semaphore");
+    }
+    let mut needs = device_needs(ci, exts, &wants, timeline);
+    needs.timeline_on = timeline;
+    Some(needs)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+unsafe fn device_needs(ci: &vk::DeviceCreateInfo, exts: &[String], wants: &[&str], timeline: bool) -> DeviceNeeds {
     let mut names: Vec<std::ffi::CString> = exts.iter().map(|e| std::ffi::CString::new(e.as_str()).unwrap()).collect();
-    for want in ["VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32", "VK_KHR_timeline_semaphore"] {
+    for want in wants {
         if !exts.iter().any(|e| e == want) {
-            names.push(std::ffi::CString::new(want).unwrap());
+            names.push(std::ffi::CString::new(*want).unwrap());
         }
     }
     // Timeline semaphores: set in the app's own struct where there is one.
-    let mut prepend = true;
-    let mut p = ci.p_next as *mut vk::BaseOutStructure;
+    let mut prepend = timeline;
+    let mut p = if timeline { ci.p_next as *mut vk::BaseOutStructure } else { std::ptr::null_mut() };
     while !p.is_null() {
         match (*p).s_type {
             vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
@@ -572,6 +666,7 @@ unsafe fn windows_device_needs(ci: &vk::DeviceCreateInfo, exts: &[String]) -> De
         ptrs: Vec::new(),
         timeline: Box::new(vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true)),
         prepend,
+        timeline_on: true,
     }
 }
 
@@ -591,12 +686,19 @@ pub struct SessionGfx {
     /// The control API's Depth view (`/v1/views`): window pictures show depth.
     #[cfg_attr(windows, allow(dead_code))]
     depth_view: bool,
+    /// Linux: frames copied into exportable images for the headset window.
+    #[cfg(target_os = "linux")]
+    hub: Option<hub::Hub>,
 }
 
 impl Drop for SessionGfx {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.queue_wait_idle(self.queue);
+            #[cfg(target_os = "linux")]
+            {
+                self.hub = None;
+            }
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
         }
@@ -640,6 +742,11 @@ pub struct EyeSource {
     pub rect: xr::Rect2Di,
     format: vk::Format,
     samples: u32,
+    /// The whole image's size.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    width: u32,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    height: u32,
 }
 
 pub unsafe fn write_images(sc: &SwapchainData, out: *mut xr::SwapchainImageBaseHeader) -> xr::Result {
@@ -661,6 +768,8 @@ pub fn eye_source(sc: &SwapchainData, idx: u32, sub: &xr::SwapchainSubImage) -> 
         rect: sub.image_rect,
         format: sc.format,
         samples: sc.sample_count,
+        width: sc.width,
+        height: sc.height,
     }
 }
 
@@ -708,7 +817,46 @@ impl SessionGfx {
         xlog!("session on queue family {} index {}", b.queue_family_index, b.queue_index);
         let physical = vk::PhysicalDevice::from_raw(b.physical_device as u64);
         let depth_view = std::env::var_os("XRMIMIC_TEST_DEPTH_VIEW").is_some_and(|v| v != "0");
-        Ok(SessionGfx { device, queue, pool, instance: inst, physical, cmd, fence, mem_props, shared, capture, depth_view })
+        // Linux: the hub, when a window may show the frames.
+        #[cfg(target_os = "linux")]
+        let hub = if hub::wanted() {
+            let timeline = {
+                let g = GLOBALS.lock().unwrap();
+                g.device == device.handle() && g.timeline
+            };
+            let app = hub::AppDevice {
+                instance: &inst,
+                device: &device,
+                physical,
+                queue,
+                family: b.queue_family_index,
+                timeline,
+            };
+            match hub::Hub::new(&app, shared.clone()) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    xlog!("no frames for the headset window: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(SessionGfx {
+            device,
+            queue,
+            pool,
+            instance: inst,
+            physical,
+            cmd,
+            fence,
+            mem_props,
+            shared,
+            capture,
+            depth_view,
+            #[cfg(target_os = "linux")]
+            hub,
+        })
     }
 
     /// Record commands with `f` and run them on the app's queue, waiting for
@@ -941,6 +1089,11 @@ impl SessionGfx {
         _blend: crate::shared::FrameBlend,
         frame: u64,
     ) {
+        #[cfg(target_os = "linux")]
+        if let Some(hub) = self.hub.as_mut() {
+            let flipped = self.shared.depth_flip.load(std::sync::atomic::Ordering::Relaxed);
+            hub.submit(eyes, _views, _quads, depths, _blend, flipped);
+        }
         self.shared.slot.lock().unwrap().frames += 1;
         let views = std::mem::take(&mut *self.shared.view_request.lock().unwrap());
         if let Some(on) = views[0] {
