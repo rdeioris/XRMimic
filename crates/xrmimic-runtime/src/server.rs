@@ -428,9 +428,16 @@ fn answer_pictures(s: &ServerSession) {
     if shared.window_up.load(Ordering::SeqCst) {
         return;
     }
+    // No views at all here: the frames come as eyes only.
+    *shared.window_request.lock().unwrap() = Default::default();
+    *shared.window_state.lock().unwrap() =
+        Some(crate::shared::WindowState { window: false, hidden: true, no_depth: true, ..Default::default() });
     let eyes = std::mem::take(&mut *shared.eye_requests.lock().unwrap());
     let window = std::mem::take(&mut *shared.window_requests.lock().unwrap());
-    if eyes.is_empty() && window.is_empty() {
+    // A script holding the frames asks for pictures between them: keep
+    // this frame's (crate::headset answers from them while frames wait).
+    let keep = crate::script::running();
+    if eyes.is_empty() && window.is_empty() && !keep {
         return;
     }
     let slot = shared.slot.lock().unwrap().clone();
@@ -449,6 +456,9 @@ fn answer_pictures(s: &ServerSession) {
         r.canvas.wait_eyes(slot.latest_value, Duration::from_secs(2))?;
         r.canvas.read_eyes(slot.latest)
     })();
+    if let (true, Ok(p)) = (keep, &picture) {
+        *shared.last_pictures.lock().unwrap() = Some((p.clone(), p.clone()));
+    }
     for tx in eyes.into_iter().chain(window) {
         let _ = tx.send(picture.clone());
     }

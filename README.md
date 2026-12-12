@@ -881,8 +881,9 @@ on Windows the window exists while hidden (`XRMIMIC_HIDDEN=1`), so its
 views, panel and captures all work; on Linux without a display there is no
 window, so `views(#{depth})` is the only view (window captures are then the
 eyes, or their depth), and `centre`, `reproject`, `mask`, `panel`, `tab` and
-`help` fail with a message saying so. While a script holds the clock,
-captures and pixels are of the last frame the app ended.
+`help` fail with a message saying so; a headless `xrmimic-server` on Linux
+gets only the eyes, so not even the Depth view. While a script holds the
+clock, captures and pixels are of the last frame the app ended.
 
 ### The script suite
 
@@ -900,14 +901,16 @@ Windows) for its depth and views.
 cargo build --release --examples
 python tests\scripts.py               # every script, 4 at a time; one line each, exit code 1 on a failure
 python tests\scripts.py -k haptics    # the ones with "haptics" in the name
-python tests\scripts.py --server      # with the headset in xrmimic-server
+python tests\scripts.py --server      # with the headset (and the scripts) in xrmimic-server
 ```
 
 Each script runs headless (`XRMIMIC_HIDDEN=1`, `XRMIMIC_SCRIPT`,
 `XRMIMIC_SCRIPT_REPORT`, `XRMIMIC_SCRIPT_EXIT=1`, `XR_RUNTIME_JSON` at this
 build, a device file and recordings folder of its own) in a fresh process of
 its app; the runner prints PASS / FAIL / SKIP with the checks, frames and
-milliseconds, and trusts the report. To add one, write
+milliseconds, and trusts the report. On Linux the `scene` scripts are
+skipped; with `--server`, `calls` is (the app's calls are counted in its own
+process). To add one, write
 `tests/scripts/<feature>.rhai`: comment lines at the top say what it checks
 and which app it needs, then `import "lib/probe" as probe; probe::start();`
 and the steps (`probe::cell("right", "trigger")` reads a cell,

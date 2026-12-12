@@ -1,7 +1,6 @@
 // Checks: record() writes what the user did as a script; replaying it (an
 // import runs it) gives the app the same user again.
 // app: probe
-// server: skip
 import "lib/probe" as probe;
 probe::start();
 let start = state().session.user;

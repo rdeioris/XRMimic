@@ -13,6 +13,9 @@ for ask in [#{centre: true}, #{reproject: true}, #{mask: true}, #{panel: true}, 
 }
 // Turning off what is not there is fine.
 window(#{panel: false, centre: false});
-views(#{depth: true});
-frames(2);
-expect(state().session.window.depth, "the Depth view works");
+// The Depth view works (except in a headless xrmimic-server: see view_depth).
+if !state().session.window.no_depth {
+    views(#{depth: true});
+    frames(2);
+    expect(state().session.window.depth, "the Depth view works");
+}

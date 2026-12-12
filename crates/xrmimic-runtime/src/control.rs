@@ -515,6 +515,9 @@ fn window(c: &dyn HeadsetControl, body: &Value) -> Result<Value, String> {
     };
     if let Some(state) = c.window_state().filter(|s| !s.window) {
         let wants = |o: Option<bool>| o == Some(true);
+        if state.no_depth && wants(ask.depth) {
+            return Err("no headset window in xrmimic-server (headless): no views, not even Depth; window captures are the eyes".into());
+        }
         if wants(ask.centre) || wants(ask.reproject) || wants(ask.mask) || wants(ask.panel) || ask.tab.is_some() || wants(ask.help) {
             return Err(format!(
                 "no headset window (headless): only the Depth view applies, to window captures (depth is {})",

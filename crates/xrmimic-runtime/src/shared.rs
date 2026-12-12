@@ -227,6 +227,8 @@ pub struct WindowState {
     pub blend: String,
     /// The window's own frames drawn so far (it draws while the app's wait).
     pub passes: u64,
+    /// No Depth view either (xrmimic-server without a window: it sees only the eyes).
+    pub no_depth: bool,
 }
 
 /// A picture: rows top down, 4 bytes a pixel (B, G, R, A).
