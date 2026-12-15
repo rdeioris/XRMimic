@@ -1,0 +1,304 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>XRMimic web probe</title>
+<p id="status">idle</p>
+<script>
+// A WebXR page for the Chrome scripts (tests/scripts/chrome_*.rhai): it reads
+// what WebXR gives it and draws that into each eye as a grid of coloured
+// cells, so a script checks the page's side with pixel() (lib/webprobe.rhai).
+// The runner (tests/scripts.py) calls webprobeStart(features) through the
+// DevTools protocol with a user gesture; window.webprobe holds the same
+// figures for the runner's page checks.
+//
+// Each eye is a 4 x 5 grid of cells (fractions of the eye: column c covers
+// x in [c/4, (c+1)/4), row r covers y in [r/5, (r+1)/5) from the top) on a
+// dark blue background (16, 24, 40); each cell is a square inset by 1/16 of
+// the cell. The left eye shows the left hand's input source, the right eye
+// the right hand's. A value 0..1 reads as 0..250, a yes as 250, a signed
+// value -1..1 as 0..250 (125 at 0); nothing reaches 255.
+//
+// | cell (col, row) | R | G | B |
+// | --- | --- | --- | --- |
+// | (0, 0) trigger, buttons[0] | value | touched | pressed |
+// | (1, 0) squeeze, buttons[1] | value | touched | pressed |
+// | (2, 0) thumbstick | axes[2] | axes[3] | buttons[3] pressed |
+// | (3, 0) face buttons | buttons[4] pressed (A / X) | buttons[5] pressed (B / Y) | buttons[6] touched (thumbrest) |
+// | (0, 1) touches | buttons[3] touched | buttons[4] touched | buttons[5] touched |
+// | (1, 1) gamepad | buttons.length x 20 | axes.length x 20 | haptic actuators: hapticActuators.length x 50 + 125 if vibrationActuator |
+// | (2, 1) select events | selectstart x 25 | selectend x 25 | select x 25 (each mod 250) |
+// | (3, 1) squeeze events | squeezestart x 25 | squeezeend x 25 | squeeze x 25 |
+// | (0, 2) session | visibilityState visible | visible-blurred | frames mod 250 |
+// | (1, 2) views | views x 50 | left view's horizontal field of view, degrees | IPD mm x 2 |
+// | (2, 2) hand | src.hand | joints with a pose x 10 | thumb and index tips < 2.5 cm apart |
+// | (3, 2) profile | 20 x (1 + profiles[0]'s index in PROFILES); 0: none | targetRayMode tracked-pointer | input sources x 50 |
+// | (0, 3) head | viewer yaw (-1..1 rad) | pitch (-1..1 rad) | height / 2.5 m |
+// | (1, 3) head position | x (-1..1 m) | z (-1..1 m) | emulatedPosition |
+// | (2, 3) grip | x (-1..1 m) | y / 2.5 m | z (-1..1 m); all 0 without a grip pose |
+// | (3, 3) events | visibilitychange x 50 | inputsourceschange x 25 | sessions started x 50 |
+// | (0, 4) target ray | has a pose | direction yaw (-1..1 rad) | direction pitch (-1..1 rad) |
+// | (1, 4) animation | display time since the first frame, ms / 4 mod 250 | frames since the first x 2 mod 250 | 0 |
+// | (2, 4) layers | 'layers' granted | quad layer made | cylinder layer made |
+// | (3, 4) haptics | pulses the page sent x 25 | pulses that resolved true x 25 | 0 |
+//
+// With 'layers' granted the page draws through an XRWebGLBinding projection
+// layer and adds a quad layer, solid (40, 200, 120), 0.3 x 0.3 m, 1.5 m ahead
+// at eye height, and a cylinder layer, solid (200, 60, 200), radius 2 m,
+// 0.8 rad wide, behind the quad and above it. On a select (trigger), the page
+// pulses that hand's first haptic actuator, if it has one (0.8, 100 ms).
+
+const COLS = 4, ROWS = 5;
+const BG = [16, 24, 40];
+const QUAD = [40, 200, 120], CYLINDER = [200, 60, 200];
+// profiles[0] values, in the order the profile cell counts them.
+const PROFILES = [
+  'oculus-touch-v3', 'oculus-touch-v2', 'oculus-touch', 'meta-quest-touch-plus', 'meta-quest-touch-pro',
+  'valve-index', 'htc-vive', 'htc-vive-cosmos', 'hp-mixed-reality', 'samsung-odyssey',
+  'microsoft-mixed-reality', 'generic-hand-select-grasp', 'generic-hand-select', 'generic-trigger',
+];
+
+const unit = (v) => Math.round(Math.min(Math.max(v, 0), 1) * 250);
+const signed = (v) => Math.round((Math.min(Math.max(v, -1), 1) + 1) * 125);
+const yes = (b) => (b ? 250 : 0);
+
+const probe = window.webprobe = { state: 'idle', sessions: 0, errors: [], granted: [], events: {}, hands: {} };
+const hand = (h) => (probe.hands[h] = probe.hands[h] || {
+  selectstart: 0, selectend: 0, select: 0, squeezestart: 0, squeezeend: 0, squeeze: 0, pulses: 0, pulsed: 0,
+});
+const count = (name) => { probe.events[name] = (probe.events[name] || 0) + 1; };
+
+let gl;
+async function webprobeStart(features = []) {
+  probe.state = 'requesting';
+  probe.requested = features;
+  let session;
+  try {
+    session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', ...features] });
+  } catch (e) {
+    probe.state = 'error';
+    probe.errors.push(`requestSession: ${e}`);
+    return probe.state;
+  }
+  probe.sessions++;
+  probe.state = 'running';
+  probe.ended = false;
+  probe.granted = session.enabledFeatures ? [...session.enabledFeatures] : [];
+  probe.frames = 0;
+  probe.firstTime = null;
+  if (!gl) gl = document.createElement('canvas').getContext('webgl2', { xrCompatible: true, antialias: false });
+  await gl.makeXRCompatible();
+  const space = await session.requestReferenceSpace('local-floor').catch(() => session.requestReferenceSpace('local'));
+  probe.space = space;
+
+  for (const ev of ['selectstart', 'selectend', 'select', 'squeezestart', 'squeezeend', 'squeeze']) {
+    session.addEventListener(ev, (e) => {
+      hand(e.inputSource.handedness)[ev]++;
+      if (ev === 'selectstart') pulse(e.inputSource);
+    });
+  }
+  session.addEventListener('visibilitychange', () => { count('visibilitychange'); probe.visibility = session.visibilityState; });
+  session.addEventListener('inputsourceschange', () => count('inputsourceschange'));
+  session.addEventListener('end', () => { probe.state = 'ended'; probe.ended = true; count('end'); });
+
+  // Layers when granted: a projection layer, a quad and a cylinder.
+  let binding = null, proj = null;
+  const layers = probe.layers = { granted: probe.granted.includes('layers') };
+  const extra = [];
+  if (layers.granted) {
+    try {
+      binding = new XRWebGLBinding(session, gl);
+      proj = binding.createProjectionLayer({});
+      layers.projection = true;
+      const solid = (layer, w, h, rgb) => ({ layer, w, h, rgb, drawn: 0 });
+      try {
+        extra.push(solid(binding.createQuadLayer({
+          space, viewPixelWidth: 64, viewPixelHeight: 64, width: 0.3, height: 0.3,
+          transform: new XRRigidTransform({ x: 0, y: 1.6, z: -1.5 }),
+        }), 64, 64, QUAD));
+        layers.quad = true;
+      } catch (e) { probe.errors.push(`quad: ${e}`); }
+      try {
+        extra.push(solid(binding.createCylinderLayer({
+          space, viewPixelWidth: 256, viewPixelHeight: 64, radius: 2, centralAngle: 0.8, aspectRatio: 4,
+          transform: new XRRigidTransform({ x: 0, y: 2.2, z: 0 }),
+        }), 256, 64, CYLINDER));
+        layers.cylinder = true;
+      } catch (e) { probe.errors.push(`cylinder: ${e}`); }
+      session.updateRenderState({ layers: [proj, ...extra.map((x) => x.layer).reverse()] });
+    } catch (e) {
+      probe.errors.push(`layers: ${e}`);
+      binding = proj = null;
+    }
+  }
+  if (!proj) session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl, { antialias: false }) });
+  const fb = gl.createFramebuffer();
+
+  const frame = (t, xf) => {
+    session.requestAnimationFrame(frame);
+    probe.frames++;
+    if (probe.firstTime === null) probe.firstTime = t;
+    probe.time = t;
+    const pose = xf.getViewerPose(space);
+    if (!pose) return;
+    const read = readAll(session, xf, space, pose);
+    probe.read = read;
+    for (const view of pose.views) {
+      let vp;
+      if (proj) {
+        const sub = binding.getViewSubImage(proj, view);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
+        vp = sub.viewport;
+      } else {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, session.renderState.baseLayer.framebuffer);
+        vp = session.renderState.baseLayer.getViewport(view);
+      }
+      draw(vp, cells(read, view.eye === 'right' ? 'right' : 'left'));
+    }
+    for (const x of extra) {
+      if (!x.layer.needsRedraw && x.drawn) continue;
+      const sub = binding.getSubImage(x.layer, xf);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, sub.colorTexture, 0);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.viewport(0, 0, x.w, x.h);
+      gl.clearColor(x.rgb[0] / 255, x.rgb[1] / 255, x.rgb[2] / 255, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      x.drawn++;
+    }
+  };
+  session.requestAnimationFrame(frame);
+  probe.session = session;
+  return probe.state;
+}
+
+// Pulse a hand's first actuator, if WebXR gives it one.
+function pulse(src) {
+  const a = src.gamepad?.hapticActuators?.[0];
+  if (!a) return;
+  const h = hand(src.handedness);
+  h.pulses++;
+  a.pulse(0.8, 100).then((ok) => { if (ok) h.pulsed++; }, () => {});
+}
+
+function yawPitch(q) {
+  // Forward is -Z: its direction's yaw (positive turns left) and pitch.
+  const fx = -2 * (q.x * q.z + q.w * q.y);
+  const fy = -2 * (q.y * q.z - q.w * q.x);
+  const fz = -(1 - 2 * (q.x * q.x + q.y * q.y));
+  return [Math.atan2(-fx, -fz), Math.asin(Math.max(-1, Math.min(1, fy)))];
+}
+
+// Everything the page reads this frame.
+function readAll(session, xf, space, pose) {
+  const v = pose.views;
+  const m = v[0].projectionMatrix;
+  const fovH = (Math.atan((1 + m[8]) / m[0]) - Math.atan((m[8] - 1) / m[0])) * 180 / Math.PI;
+  let ipd = 0;
+  if (v.length > 1) {
+    const a = v[0].transform.position, b = v[1].transform.position;
+    ipd = Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) * 1000;
+  }
+  const [yaw, pitch] = yawPitch(pose.transform.orientation);
+  const p = pose.transform.position;
+  const sources = [...session.inputSources];
+  const hands = {};
+  for (const src of sources) {
+    const g = src.gamepad;
+    const grip = src.gripSpace && xf.getPose(src.gripSpace, space);
+    const ray = xf.getPose(src.targetRaySpace, space);
+    let joints = 0, pinched = false;
+    if (src.hand && xf.getJointPose) {
+      for (const j of src.hand.values()) if (xf.getJointPose(j, space)) joints++;
+      const a = xf.getJointPose(src.hand.get('thumb-tip'), space);
+      const b = xf.getJointPose(src.hand.get('index-finger-tip'), space);
+      if (a && b) {
+        const q = a.transform.position, r = b.transform.position;
+        pinched = Math.hypot(q.x - r.x, q.y - r.y, q.z - r.z) < 0.025;
+      }
+    }
+    hands[src.handedness] = {
+      profiles: [...src.profiles],
+      mode: src.targetRayMode,
+      buttons: g ? [...g.buttons].map((b) => ({ value: b.value, pressed: b.pressed, touched: b.touched })) : [],
+      axes: g ? [...g.axes] : [],
+      mapping: g ? g.mapping : null,
+      actuators: g?.hapticActuators?.length ?? 0,
+      vibrationActuator: !!g?.vibrationActuator,
+      grip: grip ? [grip.transform.position.x, grip.transform.position.y, grip.transform.position.z] : null,
+      ray: ray ? yawPitch(ray.transform.orientation) : null,
+      hand: !!src.hand,
+      joints,
+      pinched,
+    };
+  }
+  return {
+    visibility: session.visibilityState,
+    views: v.length, fovH, ipd, yaw, pitch,
+    position: [p.x, p.y, p.z], emulated: pose.emulatedPosition,
+    sources: sources.length, hands,
+  };
+}
+
+// The cells of one eye: [[r, g, b] x COLS] x ROWS.
+function cells(read, which) {
+  const h = read.hands[which];
+  const b = (i) => h?.buttons[i] || { value: 0, pressed: false, touched: false };
+  const ax = (i) => h?.axes[i] ?? 0;
+  const ev = hand(which);
+  const e = (name) => ((probe.events[name] || 0) * 50) % 250;
+  const n25 = (k) => (k * 25) % 250;
+  const prof = h ? PROFILES.indexOf(h.profiles[0]) + 1 : 0;
+  const t = probe.time - probe.firstTime;
+  const grip = h?.grip;
+  return [
+    [[unit(b(0).value), yes(b(0).touched), yes(b(0).pressed)],
+      [unit(b(1).value), yes(b(1).touched), yes(b(1).pressed)],
+      [signed(ax(2)), signed(ax(3)), yes(b(3).pressed)],
+      [yes(b(4).pressed), yes(b(5).pressed), yes(b(6).touched)]],
+    [[yes(b(3).touched), yes(b(4).touched), yes(b(5).touched)],
+      [h ? h.buttons.length * 20 : 0, h ? h.axes.length * 20 : 0, h ? h.actuators * 50 + (h.vibrationActuator ? 125 : 0) : 0],
+      [n25(ev.selectstart), n25(ev.selectend), n25(ev.select)],
+      [n25(ev.squeezestart), n25(ev.squeezeend), n25(ev.squeeze)]],
+    [[yes(read.visibility === 'visible'), yes(read.visibility === 'visible-blurred'), probe.frames % 250],
+      [read.views * 50, Math.round(Math.min(read.fovH, 250)), Math.round(Math.min(read.ipd * 2, 250))],
+      [yes(h?.hand), Math.min((h?.joints || 0) * 10, 250), yes(h?.pinched)],
+      [Math.min(prof * 20, 250), yes(h?.mode === 'tracked-pointer'), Math.min(read.sources * 50, 250)]],
+    [[signed(read.yaw), signed(read.pitch), unit(read.position[1] / 2.5)],
+      [signed(read.position[0]), signed(read.position[2]), yes(read.emulated)],
+      grip ? [signed(grip[0]), unit(grip[1] / 2.5), signed(grip[2])] : [0, 0, 0],
+      [e('visibilitychange'), ((probe.events.inputsourceschange || 0) * 25) % 250, (probe.sessions * 50) % 250]],
+    [h?.ray ? [250, signed(h.ray[0]), signed(h.ray[1])] : [0, 0, 0],
+      [Math.round(t / 4) % 250, ((probe.frames - 1) * 2) % 250, 0],
+      [yes(probe.layers?.granted), yes(probe.layers?.quad), yes(probe.layers?.cylinder)],
+      [n25(ev.pulses), n25(ev.pulsed), 0]],
+  ];
+}
+
+function draw(vp, grid) {
+  // Clears are limited by the scissor only: each eye's background in its own rectangle.
+  gl.enable(gl.SCISSOR_TEST);
+  gl.viewport(vp.x, vp.y, vp.width, vp.height);
+  gl.scissor(vp.x, vp.y, vp.width, vp.height);
+  gl.clearColor(BG[0] / 255, BG[1] / 255, BG[2] / 255, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  const cw = vp.width / COLS, ch = vp.height / ROWS;
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const rgb = grid[r][c];
+      // Row 0 at the top: GL's y grows upwards.
+      const x0 = Math.round(vp.x + c * cw + cw / 16), x1 = Math.round(vp.x + (c + 1) * cw - cw / 16);
+      const y1 = Math.round(vp.y + vp.height - r * ch - ch / 16), y0 = Math.round(vp.y + vp.height - (r + 1) * ch + ch / 16);
+      gl.scissor(x0, y0, x1 - x0, y1 - y0);
+      gl.clearColor(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+    }
+  }
+  gl.disable(gl.SCISSOR_TEST);
+}
+
+// Plain JSON of what the page read (for the runner's page.json and checks).
+function webprobeState() {
+  const { session, space, ...rest } = probe;
+  return JSON.stringify(rest);
+}
+</script>
