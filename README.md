@@ -921,6 +921,53 @@ finds a marker). Header lines the runner reads: `// app: probe | scene`,
 `// log: <text>`, `// repeat: 2` with `// identical: <file>`, `// file: <file>`,
 `// timeout: <s>`.
 
+**Chrome scripts** (`tests/scripts/chrome_*.rhai`, `// app: chrome`) run the
+same way on a real WebXR page in Chrome (Windows; Chrome 158 here; `CHROME=<path>`
+names another, and without one they are skipped, "Chrome not found"). Chrome's
+XR process is sandboxed, so for each script the runner starts
+`xrmimic-server` with the script (on a pipe of its own) and Chrome against it:
+a profile of its own in the script's work folder (granted to the
+AppContainer), `XR_RUNTIME_JSON` at a copy of this build's runtime there
+(never the system's runtime), `--headless=new` (`XRMIMIC_CHROME_WINDOW=1`: an
+off-screen window instead), and `XRMIMIC_SERVER=local`. The page,
+`tests/chrome/probe.html`, is served on localhost; the runner grants WebXR's
+permissions over the DevTools protocol (`vr`, and `handTracking` when the
+script asks for `hand-tracking`) and calls `webprobeStart(features)` with
+`Runtime.evaluate` and `userGesture: true`, a gesture inside the page with no
+OS input. The page draws what it reads into each eye as a 4 x 5 grid of
+coloured cells (the Gamepad's buttons and axes, select and squeeze events,
+visibility, views, field of view and IPD, XRHand joints and pinch, the
+profile, the viewer, grip and target ray poses, its frame time, layers and
+haptics; the table is at the top of the page), so scripts check the page's
+side with `pixel()` through `lib/webprobe.rhai` (`web::start()`,
+`web::rgb(eye, "trigger")`, `web::reads(eye, cell, [r, g, b])`). When the
+script's report is written the runner keeps the page's figures
+(`window.webprobe`) as `page.json`, checks the `// page-expect: <JS>` lines
+against them, and ends Chrome and the server by their PIDs (Chrome's GPU and XR
+processes take up to some 15 s to go; the runner waits for them at the end).
+More header lines for them: `// features: hand-tracking,layers` (the
+optional features asked for), `// restart: 1` (the page enters VR again,
+with a fresh gesture, each time its session ends, that many times),
+`// page: <name>` (another page in `tests/chrome`), `// chrome-args: ...`.
+One Chrome runs at a time.
+
+What Chrome 158 on Windows gives a page, as the scripts check it: Quest 2's
+Touch controllers as `oculus-touch-v3` (`xr-standard`, 7 buttons: trigger,
+squeeze, an empty touchpad slot, thumbstick, A / X, B / Y, the thumbrest's
+touch; 4 axes, the stick's y pointing down); select and squeeze events from
+the trigger and grip; viewer, grip and target-ray poses; `visible-blurred`
+with no input sources while the headset is off; `hand-tracking` (granted by
+DevTools) with 25 joints and `generic-hand-select-grasp`; a device preset's
+controllers at the next session (the field of view and IPD at once); a new
+session after the headset closes; frame times that follow the stepped
+clock, so a script's eyes come out byte for byte the same on every run. What
+it does not: haptics (no `hapticActuators`, no `vibrationActuator`: XRMimic
+gets no vibration), the `layers` feature (not granted, even with the Blink and
+browser `WebXRLayers` switches; the layers script checks the projection
+picture then, and would check a quad layer in the window where granted), and
+the left menu button, which is Chrome's own: pressing it ends the session
+from the browser's side.
+
 **The report** is logged, shown in the window's Library tab when the script was
 started there, returned by
 `/v1/script` and, with `XRMIMIC_SCRIPT_REPORT`, written as JSON: `passed`,
