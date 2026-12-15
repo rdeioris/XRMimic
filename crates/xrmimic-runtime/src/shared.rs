@@ -186,6 +186,11 @@ pub struct Shared {
     /// the graphics backend reads them back itself).
     #[cfg_attr(windows, allow(dead_code))]
     pub window_up: AtomicBool,
+    /// The headset window was asked for and is still opening: until it is up
+    /// (or has failed), pictures wait for it rather than being answered as
+    /// if there were no window.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub window_coming: AtomicBool,
 }
 
 /// How many haptic events [`Shared::haptic_log`] keeps per hand.

@@ -1131,7 +1131,9 @@ impl SessionGfx {
         self.shared.slot.lock().unwrap().frames += 1;
         // The headset window, when it is up, answers the control API (the
         // eyes only if it has them, through the hub).
-        let window = self.shared.window_up.load(std::sync::atomic::Ordering::SeqCst);
+        // (One still opening counts: the pictures wait for it.)
+        let window = self.shared.window_up.load(std::sync::atomic::Ordering::SeqCst)
+            || self.shared.window_coming.load(std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         let eyes_shown = window && self.hub.is_some();
         #[cfg(not(target_os = "linux"))]
