@@ -28,6 +28,18 @@ pub fn extensions() -> Vec<(&'static str, u32)> {
             v.push((name, *version));
         }
     }
+    // An extension once offered stays offered for the process's life: an
+    // app may ask for what it read before at a later instance (Chrome on
+    // Linux makes one per session and keeps its first list, so a switch to a
+    // preset without hand tracking had the loader refuse its next session).
+    static OFFERED: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+    let mut offered = OFFERED.lock().unwrap();
+    for e in offered.iter() {
+        if !v.iter().any(|(n, _)| n == &e.0) {
+            v.push(*e);
+        }
+    }
+    *offered = v.clone();
     v
 }
 
@@ -1528,7 +1540,13 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 let Some(idx) = sc.last_released else {
                     return xr::Result::ERROR_LAYER_INVALID;
                 };
-                eyes.push(gfx::eye_source(sc, idx, sub));
+                // A view whose field of view points up below its bottom
+                // (angleUp < angleDown) says its image is upside down (Chrome
+                // on Linux draws WebGL's bottom-up rows so): read it turned
+                // over, with the field of view put the right way up.
+                let mut eye = gfx::eye_source(sc, idx, sub);
+                eye.flip = view.fov.angle_up < view.fov.angle_down;
+                eyes.push(eye);
                 let di = find_in_chain(view.next, xr::StructureType::COMPOSITION_LAYER_DEPTH_INFO_KHR)
                     as *const xr::CompositionLayerDepthInfoKHR;
                 if !di.is_null() {
@@ -1554,10 +1572,8 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 }
                 if let Some(base) = space_pose(&rt, p.space.into_raw()) {
                     let f = view.fov;
-                    views.push((
-                        base.compose(&from_xr(&view.pose)),
-                        Fov { left: f.angle_left, right: f.angle_right, up: f.angle_up, down: f.angle_down },
-                    ));
+                    let (up, down) = if f.angle_up < f.angle_down { (f.angle_down, f.angle_up) } else { (f.angle_up, f.angle_down) };
+                    views.push((base.compose(&from_xr(&view.pose)), Fov { left: f.angle_left, right: f.angle_right, up, down }));
                 }
             }
         }
@@ -1585,9 +1601,10 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
         let n = s.frames_ended;
         if crate::log::hit("endframe-detail") {
             xlog!(
-                "xrEndFrame #{n}: {} layers {layer_types:?}, eye rects {:?}",
+                "xrEndFrame #{n}: {} layers {layer_types:?}, eye rects {:?}{}",
                 info.layer_count,
-                eyes.iter().map(|e| (e.rect.offset.x, e.rect.offset.y, e.rect.extent.width, e.rect.extent.height)).collect::<Vec<_>>()
+                eyes.iter().map(|e| (e.rect.offset.x, e.rect.offset.y, e.rect.extent.width, e.rect.extent.height)).collect::<Vec<_>>(),
+                if eyes.iter().any(|e| e.flip) { " (upside down: angleUp < angleDown)" } else { "" }
             );
         }
         if matches!(n, 1 | 10 | 100) || n % 1000 == 0 {

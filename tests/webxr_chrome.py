@@ -30,11 +30,19 @@ PAGES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chrome')
 
 
 def find_chrome():
-    """Chrome's executable (CHROME, else the default install), or None."""
-    path = os.environ.get('CHROME') or (
-        r'C:\Program Files\Google\Chrome\Application\chrome.exe' if WINDOWS
-        else os.path.expanduser('~/xrmimic-chrome/root/opt/google/chrome/chrome'))
-    return path if os.path.isfile(path) else None
+    """Chrome's executable, or None: CHROME, else the default install
+    (Windows), else on Linux an unpacked Chrome in ~/chrome, then
+    google-chrome or google-chrome-stable on the PATH."""
+    if os.environ.get('CHROME'):
+        path = os.environ['CHROME']
+        return path if os.path.isfile(path) else None
+    if WINDOWS:
+        path = r'C:\Program Files\Google\Chrome\Application\chrome.exe'
+        return path if os.path.isfile(path) else None
+    path = os.path.expanduser('~/chrome/opt/google/chrome/google-chrome')
+    if os.path.isfile(path):
+        return path
+    return shutil.which('google-chrome') or shutil.which('google-chrome-stable')
 
 
 class DevTools:
@@ -164,7 +172,87 @@ def runtime_manifest(work, runtime):
     return path
 
 
-def chrome_args(profile, url, headless, extra=()):
+class Compositor:
+    """A headless Wayland compositor of the runner's own (GNOME Shell, no
+    root, its own D-Bus session), for Chrome on Linux: headless Chrome's GPU
+    process cannot share WebXR frames with the runtime (every frame arrives
+    empty), a Wayland window's can. Ended by its process group, ours alone."""
+
+    def __init__(self):
+        run = os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+        self.socket = os.path.join(run, f'xrmimic-scripts-wl-{os.getpid()}')
+        self.log = os.path.join(tempfile.gettempdir(), f'xrmimic-scripts-wl-{os.getpid()}.log')
+        with open(self.log, 'w', encoding='utf-8') as log:
+            self.proc = subprocess.Popen(
+                ['dbus-run-session', '--', 'gnome-shell', '--headless', '--wayland', '--no-x11',
+                 '--virtual-monitor', '1920x1080', f'--wayland-display={os.path.basename(self.socket)}'],
+                env=dict(os.environ, XDG_RUNTIME_DIR=run), stdin=subprocess.DEVNULL, stdout=log,
+                stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = time.monotonic() + 30
+        while not os.path.exists(self.socket):
+            if self.proc.poll() is not None or time.monotonic() > deadline:
+                self.close()
+                raise RuntimeError(f'the Wayland compositor did not start (see {self.log})')
+            time.sleep(0.1)
+        self.started = True
+
+    def close(self):
+        if self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, 15)
+                self.proc.wait(10)
+            except (OSError, subprocess.TimeoutExpired):
+                kill(self.proc.pid)
+                self.proc.wait()
+        if getattr(self, 'started', False):
+            try:
+                os.remove(self.log)
+            except OSError:
+                pass
+
+
+COMPOSITOR = []
+COMPOSITOR_LOCK = threading.Lock()
+
+
+def wayland_display():
+    """WAYLAND_DISPLAY for Chrome and the headset window on Linux: the
+    session's, else (an absolute path to) the runner's own compositor,
+    started on first use."""
+    if os.environ.get('WAYLAND_DISPLAY'):
+        return os.environ['WAYLAND_DISPLAY']
+    with COMPOSITOR_LOCK:
+        if not COMPOSITOR:
+            COMPOSITOR.append(Compositor())
+        return COMPOSITOR[0].socket
+
+
+def own_display():
+    """The display is the runner's own compositor, not a desktop session's."""
+    return bool(COMPOSITOR) and not os.environ.get('WAYLAND_DISPLAY')
+
+
+def sandbox_usable(exe):
+    """Whether Chrome's Linux sandbox can start: its setuid helper beside the
+    executable owned by root and setuid, or user namespaces this user may
+    map itself into (Ubuntu 23.10+ forbids that to a Chrome without an
+    AppArmor profile, as an unpacked one is). Without either Chrome aborts
+    rather than run unsandboxed, so the runner passes --no-sandbox."""
+    helper = os.path.join(os.path.dirname(os.path.realpath(exe)), 'chrome-sandbox')
+    try:
+        st = os.stat(helper)
+        if st.st_uid == 0 and st.st_mode & 0o4000:
+            return True
+    except OSError:
+        pass
+    try:
+        return subprocess.run(['unshare', '-Ur', 'true'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def chrome_args(exe, profile, url, headless, extra=()):
     return [
         f'--user-data-dir={profile}',
         '--remote-debugging-port=0',
@@ -174,9 +262,12 @@ def chrome_args(profile, url, headless, extra=()):
         '--disable-backgrounding-occluded-windows',
         '--disable-renderer-backgrounding',
         '--disable-background-timer-throttling',
-        *(['--headless=new'] if headless else ['--window-position=-3000,-3000']),
+        # Linux: a window on a Wayland compositor (see wayland_display()).
+        *((['--headless=new'] if headless else ['--window-position=-3000,-3000']) if WINDOWS
+          else ['--ozone-platform=wayland']),
         '--window-size=800,600',
         *([] if WINDOWS else ['--enable-features=OpenXR', '--use-angle=vulkan']),
+        *([] if WINDOWS or sandbox_usable(exe) else ['--no-sandbox']),
         *extra,
         url,
     ]
@@ -276,7 +367,7 @@ class Chrome:
         # A profile of its own each time (an earlier run's Chrome may still be going).
         self.profile = tempfile.mkdtemp(prefix='profile-', dir=work)
         with open(os.path.join(work, 'chrome.log'), 'a', encoding='utf-8') as log:
-            self.proc = subprocess.Popen([exe, *chrome_args(self.profile, url, headless, extra)], env=env, cwd=work,
+            self.proc = subprocess.Popen([exe, *chrome_args(exe, self.profile, url, headless, extra)], env=env, cwd=work,
                                          stdout=log, stderr=subprocess.STDOUT, start_new_session=not WINDOWS)
 
     def connect(self):
@@ -361,9 +452,13 @@ LEFT = []
 
 
 def wait_closed():
-    """Wait for every Chrome closed so far to be gone; the PIDs of browsers
-    some process of which is still there (ended but still exiting: a GPU
-    under load can hold a process's exit for minutes)."""
+    """Wait for every Chrome closed so far to be gone (then end the runner's
+    compositor); the PIDs of browsers some process of which is still there
+    (ended but still exiting: a GPU under load can hold a process's exit for
+    minutes)."""
     for t in CLOSING:
         t.join()
+    for c in COMPOSITOR:
+        c.close()
+    COMPOSITOR.clear()
     return LEFT

@@ -756,25 +756,45 @@ impl Hub {
             if extent.width == 0 || extent.height == 0 {
                 return;
             }
-            let dst_offset = vk::Offset3D { x: x as i32, y: 0, z: 0 };
-            if e.samples > 1 {
-                let region = vk::ImageResolve {
-                    src_subresource: layers(colour_aspect, layer),
-                    src_offset,
-                    dst_subresource: layers(colour_aspect, 0),
-                    dst_offset,
-                    extent,
-                };
-                d.cmd_resolve_image(cmd, e.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::GENERAL, &[region]);
+            // (src offset, dst offset, extent) pieces: the whole rectangle,
+            // or an upside-down one row by row, each into its mirror.
+            let pieces: Vec<(vk::Offset3D, vk::Offset3D, vk::Extent3D)> = if e.flip {
+                (0..extent.height)
+                    .map(|y| {
+                        (
+                            vk::Offset3D { y: src_offset.y + y as i32, ..src_offset },
+                            vk::Offset3D { x: x as i32, y: (extent.height - 1 - y) as i32, z: 0 },
+                            vk::Extent3D { height: 1, ..extent },
+                        )
+                    })
+                    .collect()
             } else {
-                let region = vk::ImageCopy {
-                    src_subresource: layers(colour_aspect, layer),
-                    src_offset,
-                    dst_subresource: layers(colour_aspect, 0),
-                    dst_offset,
-                    extent,
-                };
-                d.cmd_copy_image(cmd, e.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::GENERAL, &[region]);
+                vec![(src_offset, vk::Offset3D { x: x as i32, y: 0, z: 0 }, extent)]
+            };
+            if e.samples > 1 {
+                let regions: Vec<vk::ImageResolve> = pieces
+                    .iter()
+                    .map(|&(src_offset, dst_offset, extent)| vk::ImageResolve {
+                        src_subresource: layers(colour_aspect, layer),
+                        src_offset,
+                        dst_subresource: layers(colour_aspect, 0),
+                        dst_offset,
+                        extent,
+                    })
+                    .collect();
+                d.cmd_resolve_image(cmd, e.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::GENERAL, &regions);
+            } else {
+                let regions: Vec<vk::ImageCopy> = pieces
+                    .iter()
+                    .map(|&(src_offset, dst_offset, extent)| vk::ImageCopy {
+                        src_subresource: layers(colour_aspect, layer),
+                        src_offset,
+                        dst_subresource: layers(colour_aspect, 0),
+                        dst_offset,
+                        extent,
+                    })
+                    .collect();
+                d.cmd_copy_image(cmd, e.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, dst, vk::ImageLayout::GENERAL, &regions);
             }
         };
         if let Some(ring) = &self.eyes {
@@ -1037,6 +1057,7 @@ mod tests {
             samples: 1,
             width: w,
             height: h,
+            flip: false,
         }
     }
 

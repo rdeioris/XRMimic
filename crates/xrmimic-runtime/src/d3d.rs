@@ -157,6 +157,23 @@ pub fn eye_source(sc: &SwapchainData, idx: u32, sub: &xr::SwapchainSubImage) -> 
         vk: sc.vk.as_ref().map(|v| crate::vkd3d::copy_for(v, idx, sub.image_array_index)),
         d12: sc.d12.as_ref().map(|d| crate::d3d12::copy_for(d, idx, sub.image_array_index)),
         gl: sc.gl.as_ref().map(|g| crate::opengl::copy_for(g, idx, sub.image_array_index)),
+        flip: false,
+    }
+}
+
+/// `rect` of `src`'s subresource into (x, 0) of `dst`; upside down (`flip`)
+/// row by row, each into its mirror.
+unsafe fn copy_rect(context: &ID3D11DeviceContext, dst: &ID3D11Texture2D, x: u32, src: &ID3D11Texture2D, sub: u32, r: xr::Rect2Di, flip: bool) {
+    let (left, top) = (r.offset.x.max(0) as u32, r.offset.y.max(0) as u32);
+    let (right, bottom) = ((r.offset.x + r.extent.width).max(0) as u32, (r.offset.y + r.extent.height).max(0) as u32);
+    if !flip {
+        let b = D3D11_BOX { left, top, front: 0, right, bottom, back: 1 };
+        context.CopySubresourceRegion(dst, 0, x, 0, 0, src, sub, Some(&b));
+        return;
+    }
+    for y in top..bottom {
+        let b = D3D11_BOX { left, top: y, front: 0, right, bottom: y + 1, back: 1 };
+        context.CopySubresourceRegion(dst, 0, x, bottom - 1 - y, 0, src, sub, Some(&b));
     }
 }
 
@@ -416,6 +433,9 @@ pub struct EyeSource {
     pub d12: Option<crate::d3d12::D12Copy>,
     /// An OpenGL app's texture: copied into `texture` (its proxy) first.
     pub gl: Option<crate::opengl::GlCopy>,
+    /// The rectangle is upside down (its view's angleUp < angleDown): copied
+    /// row by row, each into its mirror.
+    pub flip: bool,
 }
 
 /// Reads sample 0 of an MSAA depth image into an R32_FLOAT texture, on the
@@ -1107,34 +1127,16 @@ impl SessionGfx {
                 if e.format != c.format {
                     continue;
                 }
-                let r = e.rect;
-                let b = D3D11_BOX {
-                    left: r.offset.x.max(0) as u32,
-                    top: r.offset.y.max(0) as u32,
-                    front: 0,
-                    right: (r.offset.x + r.extent.width) as u32,
-                    bottom: (r.offset.y + r.extent.height) as u32,
-                    back: 1,
-                };
                 let Some(Some((tex, sub))) = eye_src.get(i) else { continue };
-                self.context.CopySubresourceRegion(&c.texs[k], 0, i as u32 * c.eye_w, 0, 0, tex, *sub, Some(&b));
+                copy_rect(&self.context, &c.texs[k], i as u32 * c.eye_w, tex, *sub, e.rect, e.flip);
             }
             if let (Some(ring), Some((fw, _))) = (&self.focus_ring, focus_size) {
                 for (i, e) in focus.iter().enumerate() {
                     if e.format != ring.format {
                         continue;
                     }
-                    let r = e.rect;
-                    let b = D3D11_BOX {
-                        left: r.offset.x.max(0) as u32,
-                        top: r.offset.y.max(0) as u32,
-                        front: 0,
-                        right: (r.offset.x + r.extent.width) as u32,
-                        bottom: (r.offset.y + r.extent.height) as u32,
-                        back: 1,
-                    };
                     let Some(Some((tex, sub))) = focus_src.get(i) else { continue };
-                    self.context.CopySubresourceRegion(&ring.texs[k], 0, i as u32 * fw, 0, 0, tex, *sub, Some(&b));
+                    copy_rect(&self.context, &ring.texs[k], i as u32 * fw, tex, *sub, e.rect, e.flip);
                 }
             }
             for (i, (src, meta)) in quads.iter().enumerate() {

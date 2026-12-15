@@ -60,6 +60,13 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    /// Its window is done with, or never came.
+    fn drop(&mut self) {
+        self.shared.window_coming.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The window thread's inbox (it starts with the first session).
 static INBOX: Mutex<Option<mpsc::Sender<Session>>> = Mutex::new(None);
 
@@ -69,6 +76,7 @@ impl Window {
     pub fn spawn(luid: (u32, i32), sim: Arc<Mutex<SimState>>, shared: Arc<Shared>) -> Window {
         let (tx, rx) = mpsc::channel();
         let session = Session { luid, sim, shared: shared.clone(), _closed: tx };
+        shared.window_coming.store(true, Ordering::SeqCst);
         let mut inbox = INBOX.lock().unwrap();
         if inbox.is_none() {
             let (itx, irx) = mpsc::channel();
@@ -599,6 +607,7 @@ impl Open {
         );
         let canvas = Canvas::new(&device).map_err(e)?;
         shared.window_up.store(true, Ordering::SeqCst);
+        shared.window_coming.store(false, Ordering::SeqCst);
         xlog!(
             "window up (hidden: {hidden}, compushady on {}, {}; device in {device_ms:.0} ms, all in {:.0} ms)",
             device.info().name,

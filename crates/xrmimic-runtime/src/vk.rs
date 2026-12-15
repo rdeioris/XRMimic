@@ -777,6 +777,9 @@ pub struct EyeSource {
     width: u32,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     height: u32,
+    /// The rectangle is upside down (its view's angleUp < angleDown): read
+    /// its rows bottom first.
+    pub flip: bool,
 }
 
 pub unsafe fn write_images(sc: &SwapchainData, out: *mut xr::SwapchainImageBaseHeader) -> xr::Result {
@@ -800,6 +803,7 @@ pub fn eye_source(sc: &SwapchainData, idx: u32, sub: &xr::SwapchainSubImage) -> 
         samples: sc.sample_count,
         width: sc.width,
         height: sc.height,
+        flip: false,
     }
 }
 
@@ -1127,7 +1131,9 @@ impl SessionGfx {
         self.shared.slot.lock().unwrap().frames += 1;
         // The headset window, when it is up, answers the control API (the
         // eyes only if it has them, through the hub).
-        let window = self.shared.window_up.load(std::sync::atomic::Ordering::SeqCst);
+        // (One still opening counts: the pictures wait for it.)
+        let window = self.shared.window_up.load(std::sync::atomic::Ordering::SeqCst)
+            || self.shared.window_coming.load(std::sync::atomic::Ordering::SeqCst);
         #[cfg(target_os = "linux")]
         let eyes_shown = window && self.hub.is_some();
         #[cfg(not(target_os = "linux"))]
@@ -1317,9 +1323,10 @@ impl SessionGfx {
             let bgra_in = matches!(e.format, vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM);
             let (ew, eh) = (e.rect.extent.width as usize, e.rect.extent.height as usize);
             for y in 0..eh {
+                let row = if e.flip { eh - 1 - y } else { y };
                 for x in 0..ew {
                     let s = &data[(y * ew + x) * 4..(y * ew + x) * 4 + 4];
-                    let o = (y * w + i * eye_w + x) * 4;
+                    let o = (row * w + i * eye_w + x) * 4;
                     let c = if bgra_in { [s[0], s[1], s[2], 255] } else { [s[2], s[1], s[0], 255] };
                     px[o..o + 4].copy_from_slice(&c);
                 }

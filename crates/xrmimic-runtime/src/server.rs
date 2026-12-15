@@ -425,7 +425,8 @@ struct Reader {
 #[cfg(target_os = "linux")]
 fn answer_pictures(s: &ServerSession) {
     let shared = &s.target;
-    if shared.window_up.load(Ordering::SeqCst) {
+    // The window answers them (or will, once it is up).
+    if shared.window_up.load(Ordering::SeqCst) || shared.window_coming.load(Ordering::SeqCst) {
         return;
     }
     // No views at all here: the frames come as eyes only.
