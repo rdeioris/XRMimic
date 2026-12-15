@@ -257,6 +257,18 @@ fn to_dyn(v: &Value) -> Dynamic {
     rhai::serde::to_dynamic(v).unwrap_or(Dynamic::UNIT)
 }
 
+/// The session's headset control, or, once the session is gone, the last
+/// one this script saw (its states stay readable).
+static LAST_CONTROL: Mutex<Option<Arc<dyn crate::headset::HeadsetControl>>> = Mutex::new(None);
+
+fn session_control() -> Option<Arc<dyn crate::headset::HeadsetControl>> {
+    let mut last = LAST_CONTROL.lock().unwrap();
+    if let Some(c) = control::current_control() {
+        *last = Some(c);
+    }
+    last.clone()
+}
+
 fn frame_now() -> u64 {
     control::current().and_then(|s| s.info()).map(|i| i.frame).unwrap_or(0)
 }
@@ -310,6 +322,7 @@ fn release_clock() {
 fn run(name: &str, source: Result<String, String>, base: Option<PathBuf>) -> Value {
     let started = Instant::now();
     CANCEL.store(false, Ordering::SeqCst);
+    *LAST_CONTROL.lock().unwrap() = None;
     hold_clock();
     settle();
     let start_frame = frame_now();
@@ -807,11 +820,15 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
             // The states the session went through, kept after it ends: a
             // state passed through quickly (STOPPING) still counts.
-            let control = control::current_control();
+            let control = session_control();
             let seen = control.as_ref().map(|c| c.states().len()).unwrap_or(0);
             loop {
                 going()?;
-                let state = control::current().and_then(|s| s.info()).map(|i| i.state).unwrap_or_default();
+                // A session already gone (the app ended it at once): its last state.
+                let state = match control::current().and_then(|s| s.info()) {
+                    Some(i) => i.state,
+                    None => session_control().and_then(|c| c.states().last().cloned()).unwrap_or_default(),
+                };
                 poll_hooks(&nc, &c, None)?;
                 let passed = control.as_ref().is_some_and(|c| c.states().iter().skip(seen).any(|s| *s == want));
                 if state == want || passed {
@@ -893,7 +910,7 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
     }
     e.register_fn("haptics", |hand: &str| -> R<Dynamic> { Ok(to_dyn(&haptics_json(hand_name(hand)?))) });
     e.register_fn("states", || -> Array {
-        control::current_control().map(|c| c.states()).unwrap_or_default().into_iter().map(Dynamic::from).collect()
+        session_control().map(|c| c.states()).unwrap_or_default().into_iter().map(Dynamic::from).collect()
     });
     e.register_fn("profile", || -> String { control::state()["session"]["profile"].as_str().unwrap_or("").to_string() });
     e.register_fn("dpad", |hand: &str| -> R<Map> {
@@ -1001,7 +1018,13 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
             if !matches!(event, "state" | "haptic" | "frame") {
                 return Err(err(format!("on: no event {event:?}: \"state\", \"haptic\" or \"frame\"")));
             }
-            c.borrow_mut().hooks.push((event.to_string(), f));
+            let mut c = c.borrow_mut();
+            // A first state hook is called with the state as it is now (at its
+            // next poll), however early or late the app got there.
+            if event == "state" && !c.hooks.iter().any(|(e, _)| e == "state") {
+                c.seen_state.clear();
+            }
+            c.hooks.push((event.to_string(), f));
             Ok(())
         });
     }
