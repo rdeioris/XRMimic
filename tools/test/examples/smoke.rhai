@@ -9,16 +9,18 @@ let f0 = frame();
 frames(60);
 expect(frame() - f0 >= 60, "60 frames went through: " + (frame() - f0));
 
-// A few pixels across the left eye: they must not all be the same.
+// A 12 x 12 grid of pixels across the left eye: at least two colours.
 let size = eye_size();
 let w = size[0];
 let h = size[1];
-let first = pixel("left", w / 2, h / 2);
-let differs = false;
-for p in [[w / 4, h / 4], [w * 3 / 4, h / 4], [w / 4, h * 3 / 4], [w * 3 / 4, h * 3 / 4], [w / 2, h / 3]] {
-    let q = pixel("left", p[0], p[1]);
-    if q[0] != first[0] || q[1] != first[1] || q[2] != first[2] { differs = true; }
+let seen = [];
+for i in 0..12 {
+    for j in 0..12 {
+        let q = pixel("left", w * (2 * i + 1) / 24, h * (2 * j + 1) / 24);
+        let c = q[0] * 65536 + q[1] * 256 + q[2];
+        if !seen.contains(c) { seen.push(c); }
+    }
 }
-expect(differs, "the left eye is not one flat colour " + first);
+expect(seen.len() >= 2, "the left eye is not one flat colour (" + seen.len() + " colours in 144 samples)");
 capture("smoke.png");
 log("eye " + w + "x" + h + ", profile " + profile());

@@ -17,6 +17,19 @@ The package's `test\` folder has (in a checkout: `tools\test`, with the suite in
 | `examples\*.rhai` | small scripts that work on any app: `smoke`, `look-around`, `controllers` |
 | `reference\*.rhai` | XRMimic's own test suite, one feature per script: the best place to look up how a function is used. They run on XRMimic's own probe apps (`lib\probe.rhai` reads its coloured cells, `lib\webprobe.rhai` a probe page), so read them; don't run them on your app |
 
+## Telling Claude Code about it
+
+Put this in your project's `CLAUDE.md` (change the path to where you
+unzipped XRMimic):
+
+```markdown
+## VR testing
+XRMimic (a simulated OpenXR headset) is in C:\Tools\XRMimic. To test the app in VR,
+read C:\Tools\XRMimic\TESTING.md first, then write Rhai scripts in tests\xr\ and run
+them with `python C:\Tools\XRMimic\test\xrmimic-test.py app|web <script> ...`.
+Never change the system's OpenXR runtime; never kill processes by name.
+```
+
 ## If you are Claude: the rules
 
 1. **Never change the system's OpenXR runtime.** Don't run
