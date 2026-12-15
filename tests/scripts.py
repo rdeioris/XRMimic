@@ -38,7 +38,9 @@ A script's first comment lines say what it needs:
     // file: eyes.png              this file must exist afterwards (repeatable)
     // timeout: 120                seconds (default 120)
 
-and for Chrome scripts (Windows; skipped when Chrome is not found):
+and for Chrome scripts (Windows and Linux, where the runner starts a headless
+GNOME Shell for Chrome unless WAYLAND_DISPLAY is set; skipped when Chrome is
+not found):
 
     // page: probe                 the page in tests/chrome (default probe)
     // features: hand-tracking     WebXR optional features to ask for (comma-separated)
@@ -214,6 +216,19 @@ def run_chrome(name, meta, work, env, scripting, timeout):
     # is closed first, while its runtime still has the server to talk to.
     srv_env = dict(env, XRMIMIC_SERVER_PIPE=pipe, XRMIMIC_LOG=os.path.join(work, 'server.log'), **scripting)
     del srv_env['XRMIMIC_SCRIPT_EXIT']
+    if not WINDOWS:
+        # Chrome's window, and the headset's, on a Wayland compositor: the
+        # headset window composites every layer (headless shows only the
+        # projection), as the hidden window does on Windows.
+        try:
+            app_env['WAYLAND_DISPLAY'] = srv_env['WAYLAND_DISPLAY'] = webxr_chrome.wayland_display()
+        except (OSError, RuntimeError) as e:
+            return None, str(e)
+        if webxr_chrome.own_display():
+            # No desktop session to answer Chrome on D-Bus: without one it
+            # starts at once, on the desktop's bus it waits 25 s for a reply.
+            app_env['DBUS_SESSION_BUS_ADDRESS'] = 'disabled:'
+        del srv_env['XRMIMIC_HIDDEN']
     deadline = time.monotonic() + timeout
     srv = subprocess.Popen([SERVER], env=srv_env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pages = webxr_chrome.Pages()
@@ -287,8 +302,6 @@ def run(name, server):
     if d.get('app') == 'chrome':
         if not CHROME:
             return Result(name, 'SKIP', 'Chrome not found (CHROME= its path)')
-        if not WINDOWS:
-            return Result(name, 'SKIP', 'Chrome scripts run on Windows')
         if not os.path.exists(SERVER):
             return Result(name, 'FAIL', f'{SERVER} not built')
     app = APPS.get(d.get('app', 'probe'), SERVER)

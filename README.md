@@ -922,8 +922,11 @@ finds a marker). Header lines the runner reads: `// app: probe | scene`,
 `// timeout: <s>`.
 
 **Chrome scripts** (`tests/scripts/chrome_*.rhai`, `// app: chrome`) run the
-same way on a real WebXR page in Chrome (Windows; Chrome 158 here; `CHROME=<path>`
-names another, and without one they are skipped, "Chrome not found"). Chrome's
+same way on a real WebXR page in Chrome (Windows: Chrome 158 here; Linux:
+Chrome 159 here; `CHROME=<path>` names another, else the runner looks for the
+default install on Windows and, on Linux, `~/chrome/opt/google/chrome/google-chrome`
+(an unpacked package), then `google-chrome` and `google-chrome-stable` on the
+`PATH`; without one they are skipped, "Chrome not found"). Chrome's
 XR process is sandboxed, so for each script the runner starts
 `xrmimic-server` with the script (on a pipe of its own) and Chrome against it:
 a profile of its own in the script's work folder (granted to the
@@ -964,9 +967,32 @@ clock, so a script's eyes come out byte for byte the same on every run. What
 it does not: haptics (no `hapticActuators`, no `vibrationActuator`: XRMimic
 gets no vibration), the `layers` feature (not granted, even with the Blink and
 browser `WebXRLayers` switches; the layers script checks the projection
-picture then, and would check a quad layer in the window where granted), and
+picture then, and the quad layer in the window where granted), and
 the left menu button, which is Chrome's own: pressing it ends the session
 from the browser's side.
+
+On Linux headless Chrome cannot hand WebXR frames to the runtime (every frame
+arrives empty), so the runner starts a headless GNOME Shell of its own
+(`dbus-run-session gnome-shell --headless`, no root; ended by its process
+group when the run ends) unless `WAYLAND_DISPLAY` names a desktop's, and puts
+Chrome (`--ozone-platform=wayland`) and the headset window on it: the window
+is not hidden there, as Linux's hidden headset has no window at all and
+composites only the projection. On its own compositor Chrome gets no D-Bus
+session (`DBUS_SESSION_BUS_ADDRESS=disabled:`); on the desktop's bus with no
+desktop running it waits 25 s for a reply before it starts. Chrome's sandbox
+is kept where it can start (its `chrome-sandbox` helper root-owned and setuid,
+or user namespaces open to the user); else Chrome refuses to run unsandboxed
+and the runner passes `--no-sandbox`. That is the case for an unpacked Chrome
+on Ubuntu 23.10 and newer (AppArmor keeps user namespaces from programs
+without a profile), so whether a sandboxed Linux Chrome reaches the server's
+Unix socket is untested here.
+
+| | Chrome 158, Windows | Chrome 159, Linux |
+| --- | --- | --- |
+| graphics | D3D11 | Vulkan (ANGLE): the page's frames come upside down, said by each view's field of view (`angleUp < angleDown`); XRMimic turns them over for the window and the captures |
+| `layers` | not granted | granted: a quad and a cylinder layer, composited by the window |
+| OpenXR instance | one for Chrome's life | one per session, with the extensions Chrome read first (XRMimic keeps offering what it offered once, so a preset without hand tracking chosen between sessions does not stop the next) |
+| controllers, buttons, select and squeeze, hands, presence, poses, stepped clock, menu, haptics | as above | the same |
 
 **The report** is logged, shown in the window's Library tab when the script was
 started there, returned by
