@@ -28,6 +28,18 @@ pub fn extensions() -> Vec<(&'static str, u32)> {
             v.push((name, *version));
         }
     }
+    // An extension once offered stays offered for the process's life: an
+    // app may ask for what it read before at a later instance (Chrome on
+    // Linux makes one per session and keeps its first list, so a switch to a
+    // preset without hand tracking had the loader refuse its next session).
+    static OFFERED: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+    let mut offered = OFFERED.lock().unwrap();
+    for e in offered.iter() {
+        if !v.iter().any(|(n, _)| n == &e.0) {
+            v.push(*e);
+        }
+    }
+    *offered = v.clone();
     v
 }
 
