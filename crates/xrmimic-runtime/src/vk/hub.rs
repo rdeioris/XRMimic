@@ -832,7 +832,7 @@ impl Hub {
                     image_extent: vk::Extent3D { width: ring.w, height: ring.h, depth: 1 },
                 };
                 d.cmd_copy_image_to_buffer(cmd, e.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, staging, &[region]);
-                back.push((ring.images[k], ring.w, ring.h, ring.format, *offset));
+                back.push((ring.images[k], ring.w, ring.h, ring.format, *offset, e.flip));
             }
             let b = [vk::BufferMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -843,7 +843,7 @@ impl Hub {
                 .offset(0)
                 .size(vk::WHOLE_SIZE)];
             d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &b, &[]);
-            for (image, w, h, format, offset) in back {
+            for (image, w, h, format, offset, upside_down) in back {
                 let texel = if format == vk::Format::R16_UNORM { 2 } else { 4 };
                 let row = |y: u32, to: u32| vk::BufferImageCopy {
                     buffer_offset: offset + y as u64 * w as u64 * texel,
@@ -853,8 +853,8 @@ impl Hub {
                     image_offset: vk::Offset3D { x: 0, y: to as i32, z: 0 },
                     image_extent: vk::Extent3D { width: w, height: 1, depth: 1 },
                 };
-                let regions: Vec<vk::BufferImageCopy> = if flipped {
-                    // Upside down: each row into its mirror.
+                let regions: Vec<vk::BufferImageCopy> = if flipped ^ upside_down {
+                    // Upside down (all depth, or this view's: not both): each row into its mirror.
                     (0..h).map(|y| row(y, h - 1 - y)).collect()
                 } else {
                     vec![vk::BufferImageCopy { image_extent: vk::Extent3D { width: w, height: h, depth: 1 }, ..row(0, 0) }]

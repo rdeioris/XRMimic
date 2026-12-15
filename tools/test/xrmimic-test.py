@@ -149,7 +149,7 @@ def run_app(args, name, out):
                 if time.monotonic() - started > args.timeout:
                     why = f'timed out after {args.timeout:.0f} s'
                     break
-                if os.path.exists(report) and time.monotonic() - os.path.getmtime(report) > 20:
+                if os.path.exists(report) and time.time() - os.path.getmtime(report) > 20:
                     why = 'the app did not quit after the script (ended it)'
                     break
                 time.sleep(0.1)
@@ -193,7 +193,13 @@ def run_web(args, name, out):
     # xrmimic-server, and Chrome's runtime (a copy in the output folder) is its client.
     app_env = dict(env, XRMIMIC_SERVER='local', XRMIMIC_SERVER_PIPE=pipe,
                    XR_RUNTIME_JSON=webxr_chrome.runtime_manifest(out, os.path.join(BIN, LIB)))
-    srv = server(env, scripting, out, pipe)
+    srv_env = dict(env)
+    if not WINDOWS:
+        try:
+            webxr_chrome.linux_display(app_env, srv_env)
+        except (OSError, RuntimeError) as e:
+            fail(str(e))
+    srv = server(srv_env, scripting, out, pipe)
     folder = Folder(os.path.abspath(args.serve)) if args.serve else None
     url = args.url
     if folder:

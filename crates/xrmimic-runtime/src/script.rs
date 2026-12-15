@@ -538,7 +538,7 @@ fn picture(ctx: &Rc<RefCell<Ctx>>, window: bool) -> R<Arc<crate::shared::Image>>
     let held = ctx.borrow().held;
     // No frame ended yet (a session just FOCUSED): with the clock held none
     // ever would, so let the first one through.
-    if held && frame_now() == 0 {
+    if held && frame_now() == 0 && control::current().is_some() {
         step_held(1)?;
     }
     let frame = frame_now();
@@ -825,10 +825,15 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
             // The states the session went through, kept after it ends: a
             // state passed through quickly (STOPPING) still counts.
-            let control = session_control();
+            let mut control = session_control();
             let seen = control.as_ref().map(|c| c.states().len()).unwrap_or(0);
             loop {
                 going()?;
+                // No session yet when the wait began: every state of the one
+                // that comes counts (`seen` is 0).
+                if control.is_none() {
+                    control = session_control();
+                }
                 // A session already gone (the app ended it at once): its last state.
                 let state = match control::current().and_then(|s| s.info()) {
                     Some(i) => i.state,

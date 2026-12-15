@@ -966,7 +966,7 @@ impl SessionGfx {
             }]));
             c.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.VSSetShader(&r.vs, None);
-            let shader = match (ms, self.depth_flipped()) {
+            let shader = match (ms, self.depth_flipped() ^ src.flip) {
                 (true, false) => &r.ps,
                 (false, false) => &r.ps1,
                 (true, true) => &r.ps_flip,
@@ -1050,7 +1050,7 @@ impl SessionGfx {
         // MSAA depth images: sample 0 drawn into R32_FLOAT rings instead.
         for (i, (_, src, _)) in depths.iter().enumerate() {
             let Some((typeless, _)) = depth_formats(src.format) else { continue };
-            let msaa = depth_drawn(src.format, src.sample_count, flipped);
+            let msaa = depth_drawn(src.format, src.sample_count, flipped ^ src.flip);
             let ring_format = if msaa { DXGI_FORMAT_R32_FLOAT } else { typeless };
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src.texture.GetDesc(&mut desc) };
@@ -1114,7 +1114,7 @@ impl SessionGfx {
         // MSAA depth: sample 0 into this frame's ring texture.
         let mut resolved_depth = vec![false; depths.len()];
         for (i, (_, src, _)) in depths.iter().enumerate() {
-            if depth_drawn(src.format, src.sample_count, flipped) {
+            if depth_drawn(src.format, src.sample_count, flipped ^ src.flip) {
                 if let Some(Some(r)) = self.depth_rings.get(i) {
                     let dst = r.texs[k].clone();
                     resolved_depth[i] = self.resolve_depth(i, src, &dst).is_some();
@@ -1165,7 +1165,7 @@ impl SessionGfx {
             }
             for (i, (_, src, _)) in depths.iter().enumerate() {
                 if let Some(Some(r)) = self.depth_rings.get(i) {
-                    if !depth_drawn(src.format, src.sample_count, flipped) && depth_formats(src.format).is_some() {
+                    if !depth_drawn(src.format, src.sample_count, flipped ^ src.flip) && depth_formats(src.format).is_some() {
                         // (MSAA and D32S8 ones were drawn in above.)
                         self.context.CopySubresourceRegion(&r.texs[k], 0, 0, 0, 0, &src.texture, src.subresource, None);
                     }
@@ -1229,7 +1229,7 @@ impl SessionGfx {
             .filter_map(|(i, (eye, src, info))| {
                 let r = self.depth_rings.get(i)?.as_ref()?;
                 let (_, read) = depth_formats(src.format)?;
-                let msaa = depth_drawn(src.format, src.sample_count, flipped);
+                let msaa = depth_drawn(src.format, src.sample_count, flipped ^ src.flip);
                 (!msaa || resolved_depth[i]).then(|| DepthSlot {
                     eye: *eye,
                     handles: r.handles.iter().map(|h| h.0 as usize).collect(),

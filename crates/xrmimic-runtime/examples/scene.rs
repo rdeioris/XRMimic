@@ -410,7 +410,8 @@ unsafe fn run() -> i32 {
         for i in 0..8 {
             let a = i as f32 * std::f32::consts::TAU / 8.0 + 0.2;
             let hue = i as f32 / 8.0;
-            let c = [0.5 + 0.5 * (hue * 6.28).cos(), 0.5 + 0.5 * (hue * 6.28 + 2.1).cos(), 0.5 + 0.5 * (hue * 6.28 + 4.2).cos()];
+            let t = hue * std::f32::consts::TAU;
+            let c = [0.5 + 0.5 * t.cos(), 0.5 + 0.5 * (t + 2.1).cos(), 0.5 + 0.5 * (t + 4.2).cos()];
             add([4.0 * a.sin(), 1.5, -4.0 * a.cos()], a, [0.4, 3.0, 0.4], 0.0, c);
         }
         // A table 1.2 m ahead, with three cubes (the middle one spins).

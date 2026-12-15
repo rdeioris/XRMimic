@@ -1567,7 +1567,10 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                     if let Some(didx) = dsc.last_released {
                         let info =
                             crate::shared::DepthInfo { min: d.min_depth, max: d.max_depth, near: d.near_z, far: d.far_z };
-                        depths.push((v, gfx::eye_source(dsc, didx, &d.sub_image), info));
+                        // An upside-down view's depth is upside down with it.
+                        let mut depth = gfx::eye_source(dsc, didx, &d.sub_image);
+                        depth.flip = view.fov.angle_up < view.fov.angle_down;
+                        depths.push((v, depth, info));
                     }
                 }
                 if let Some(base) = space_pose(&rt, p.space.into_raw()) {

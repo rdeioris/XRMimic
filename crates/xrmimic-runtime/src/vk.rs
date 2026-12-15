@@ -1379,7 +1379,8 @@ impl SessionGfx {
                         _ => f32::from_le_bytes(data[i..i + 4].try_into().unwrap()),
                     };
                     let g = (depth_shade(depth_distance(d, info.min, info.max, info.near, info.far)) * 255.0).round() as u8;
-                    let o = (y * w + view * eye_w + x) * 4;
+                    let row = if e.flip { eh - 1 - y } else { y };
+                    let o = (row * w + view * eye_w + x) * 4;
                     px[o..o + 4].copy_from_slice(&[g, g, g, 255]);
                 }
             }

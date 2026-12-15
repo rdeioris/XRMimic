@@ -232,6 +232,19 @@ def own_display():
     return bool(COMPOSITOR) and not os.environ.get('WAYLAND_DISPLAY')
 
 
+def linux_display(app_env, srv_env):
+    """Linux: Chrome's window, and the headset's, on a Wayland compositor (the
+    headset window composites every layer; headless shows only the
+    projection, as the hidden window does on Windows). Raises OSError or
+    RuntimeError when the runner's own compositor cannot start."""
+    app_env['WAYLAND_DISPLAY'] = srv_env['WAYLAND_DISPLAY'] = wayland_display()
+    if own_display():
+        # No desktop session to answer Chrome on D-Bus: without one it
+        # starts at once, on the desktop's bus it waits 25 s for a reply.
+        app_env['DBUS_SESSION_BUS_ADDRESS'] = 'disabled:'
+    srv_env.pop('XRMIMIC_HIDDEN', None)
+
+
 def sandbox_usable(exe):
     """Whether Chrome's Linux sandbox can start: its setuid helper beside the
     executable owned by root and setuid, or user namespaces this user may
@@ -427,10 +440,16 @@ class Chrome:
         if WINDOWS:
             for pid in family(self.proc.pid, self.family):
                 kill(pid)
-        if self.proc.poll() is None:
-            # Through our own handle: Chrome's browser process refuses others
-            # PROCESS_TERMINATE.
-            self.proc.kill()
+        if WINDOWS:
+            if self.proc.poll() is None:
+                # Through our own handle: Chrome's browser process refuses others
+                # PROCESS_TERMINATE.
+                self.proc.kill()
+        elif self.proc.poll() is None:
+            # Its whole process group (its own: start_new_session), so no GPU
+            # or XR process outlives the browser. Only while the browser is
+            # there: once it is gone its PID may name another group.
+            kill(self.proc.pid)
         t = threading.Thread(target=self._reap, daemon=True)
         t.start()
         CLOSING.append(t)

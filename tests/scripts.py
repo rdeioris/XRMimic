@@ -93,6 +93,8 @@ KEYS = {'app', 'platform', 'env', 'device', 'server', 'expect', 'absent', 'log',
 CHROME = webxr_chrome.find_chrome()
 # One Chrome at a time: each has a GPU process, an XR process and a server.
 CHROME_LANE = threading.Semaphore(1)
+# Set when the run is interrupted: scripts under way end their processes and give up.
+STOP = threading.Event()
 
 
 def header(path):
@@ -217,18 +219,10 @@ def run_chrome(name, meta, work, env, scripting, timeout):
     srv_env = dict(env, XRMIMIC_SERVER_PIPE=pipe, XRMIMIC_LOG=os.path.join(work, 'server.log'), **scripting)
     del srv_env['XRMIMIC_SCRIPT_EXIT']
     if not WINDOWS:
-        # Chrome's window, and the headset's, on a Wayland compositor: the
-        # headset window composites every layer (headless shows only the
-        # projection), as the hidden window does on Windows.
         try:
-            app_env['WAYLAND_DISPLAY'] = srv_env['WAYLAND_DISPLAY'] = webxr_chrome.wayland_display()
+            webxr_chrome.linux_display(app_env, srv_env)
         except (OSError, RuntimeError) as e:
             return None, str(e)
-        if webxr_chrome.own_display():
-            # No desktop session to answer Chrome on D-Bus: without one it
-            # starts at once, on the desktop's bus it waits 25 s for a reply.
-            app_env['DBUS_SESSION_BUS_ADDRESS'] = 'disabled:'
-        del srv_env['XRMIMIC_HIDDEN']
     deadline = time.monotonic() + timeout
     srv = subprocess.Popen([SERVER], env=srv_env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     pages = webxr_chrome.Pages()
@@ -252,6 +246,9 @@ def run_chrome(name, meta, work, env, scripting, timeout):
         while srv.poll() is None and not os.path.exists(report):
             if time.monotonic() > deadline:
                 why = f'timed out after {timeout:.0f} s'
+                break
+            if STOP.is_set():
+                why = 'interrupted'
                 break
             if started <= restarts and browser.page.evaluate('webprobe.ended'):
                 time.sleep(0.2)
@@ -304,6 +301,8 @@ def run(name, server):
             return Result(name, 'SKIP', 'Chrome not found (CHROME= its path)')
         if not os.path.exists(SERVER):
             return Result(name, 'FAIL', f'{SERVER} not built')
+    if d.get('app', 'probe') not in (*APPS, 'chrome'):
+        return Result(name, 'FAIL', f"// app: {d['app']} is not one of {', '.join((*APPS, 'chrome'))}")
     app = APPS.get(d.get('app', 'probe'), SERVER)
     if not os.path.exists(app):
         return Result(name, 'SKIP' if d.get('app') == 'scene' and not WINDOWS else 'FAIL', f'{app} not built')
@@ -322,6 +321,8 @@ def run(name, server):
     total = 0
     rep = None
     for i in range(repeat):
+        if STOP.is_set():
+            return Result(name, 'SKIP', 'interrupted', work=work)
         rep, why, ms = run_once(name, meta, server, work)
         total += ms
         if rep is None or why:
@@ -373,7 +374,8 @@ def main():
         names = [n for n in names if args.pattern in n]
     started = time.monotonic()
     results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs))
+    try:
         futures = {pool.submit(run, n, args.server): n for n in names}
         for f in concurrent.futures.as_completed(futures):
             r = f.result()
@@ -383,6 +385,15 @@ def main():
                 print(json.dumps(r.report, indent=1)[:4000])
             if r.status == 'PASS' and not args.keep and r.work:
                 shutil.rmtree(r.work, ignore_errors=True)
+    except KeyboardInterrupt:
+        # Stopped: let the scripts under way end what they started (each
+        # gives up at once), start no more, then end Chrome and the compositor.
+        STOP.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        webxr_chrome.wait_closed()
+        print('interrupted')
+        return 130
+    pool.shutdown()
     left = webxr_chrome.wait_closed()
     if left:
         print(f'Chrome processes ended but still exiting 3 minutes later (browser PIDs {left})')
