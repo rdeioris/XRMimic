@@ -91,6 +91,19 @@ app starts from. If PowerShell refuses the scripts, run
 `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
 `tools\package.ps1` builds the package from a checkout.
 
+**Testing your app.** The package's `test\xrmimic-test.py` runs an OpenXR app,
+or a WebXR page in Chrome, under a test script and prints PASS or FAIL. It is
+headless and changes nothing system-wide:
+
+```powershell
+python test\xrmimic-test.py app test\examples\smoke.rhai -- "C:\Path\To\Game.exe"
+python test\xrmimic-test.py web test\examples\smoke.rhai http://localhost:5173/
+```
+
+[TESTING.md](tools/test/TESTING.md) (`TESTING.md` in the package) explains how
+to write scripts and look at results. It is written so that an AI coding
+agent such as Claude Code can test an app with it.
+
 ## Build
 
 Needs Rust (stable) and Windows 10/11 with a D3D11 GPU.
@@ -348,7 +361,7 @@ interface: there are no plain Windows controls any more (`XRMIMIC_UI=classic`
 is gone). The tests that photograph the window (`XRMIMIC_TEST_SNAPSHOT`) get
 the picture alone, filling the window, unless `XRMIMIC_TEST_CHROME=1`.
 
-The window is drawn with compushady on the app's GPU, on the same window loop
+The window is drawn with [compushady](https://github.com/rdeioris/compushady) on the app's GPU, on the same window loop
 on Windows and Linux, and keeps showing the app's frames while it is moved or
 resized. `XRMIMIC_HIDDEN=1` never shows it (Windows: it still draws, for the
 captures; Linux: the headset runs headless).

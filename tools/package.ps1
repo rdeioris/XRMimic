@@ -4,7 +4,8 @@
 #
 # The package is a flat folder that works where it is unzipped: the runtime and
 # its manifest, the runtime selector, the helper and the server, the two launch
-# scripts, the WebXR test page, a small native demo, the README and the licences.
+# scripts, the WebXR test page, a small native demo, the test runner and its
+# guide (TESTING.md), the README and the licences.
 param([switch]$NoBuild)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -18,12 +19,13 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo build of the demo failed" }
     }
     $name = "XRMimic-$version-windows-x64"
-    $out = Join-Path $root "target\package"
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root "target" }
+    $out = Join-Path $target "package"
     $stage = Join-Path $out $name
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force $stage | Out-Null
 
-    $rel = Join-Path $root "target\release"
+    $rel = Join-Path $target "release"
     Copy-Item (Join-Path $rel "xrmimic_runtime.dll") $stage
     Copy-Item (Join-Path $rel "xrmimic-select.exe") $stage
     Copy-Item (Join-Path $rel "xrmimic-launch.exe") $stage
@@ -33,6 +35,14 @@ try {
     New-Item -ItemType Directory -Force (Join-Path $stage "tools") | Out-Null
     Copy-Item -Recurse tools\testpage (Join-Path $stage "tools\testpage")
     Copy-Item -Recurse tools\webxr-minimal (Join-Path $stage "tools\webxr-minimal")
+    # Tests: the runner, its Chrome driver, the guide, examples and the suite's scripts.
+    $test = Join-Path $stage "test"
+    New-Item -ItemType Directory -Force $test | Out-Null
+    Copy-Item tools\test\xrmimic-test.py, tests\webxr_chrome.py $test
+    Copy-Item -Recurse tools\test\examples (Join-Path $test "examples")
+    Copy-Item -Recurse tests\scripts (Join-Path $test "reference")
+    Copy-Item -Recurse tests\chrome (Join-Path $test "reference\chrome")
+    Copy-Item tools\test\TESTING.md (Join-Path $stage "TESTING.md")
     # The manifest: the runtime next to it (the loader reads the path relative to the file).
     @'
 {
@@ -51,6 +61,8 @@ XRMimic $version for Windows x64: an OpenXR runtime that simulates a headset.
   xrmimic-demo.exe         a small native VR scene: run it to see the headset window
   xrmimic.json             the runtime's manifest
   xrmimic-server.exe       the headset in a process of its own (XRMIMIC_SERVER=local)
+  test\xrmimic-test.py     run an app or a WebXR page under a test script: PASS / FAIL (see TESTING.md)
+  TESTING.md               automated testing with scripts (written for Claude Code and people alike)
 
 Optional, for one app only (nothing system-wide changes):
   xrmimic-run.ps1 <app>    run one OpenXR app (Unreal, Unity, Godot, ...) on XRMimic
