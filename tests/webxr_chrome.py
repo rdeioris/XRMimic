@@ -207,22 +207,44 @@ def processes():
     return out
 
 
+def started(pid):
+    """When a process started (a FILETIME count), or None."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return None
+    times = [wintypes.FILETIME() for _ in range(4)]
+    ok = k32.GetProcessTimes(ctypes.c_void_p(h), *[ctypes.byref(t) for t in times])
+    k32.CloseHandle(ctypes.c_void_p(h))
+    return (times[0].dwHighDateTime << 32 | times[0].dwLowDateTime) if ok else None
+
+
 def family(pid, known=None):
-    """{pid: (parent, exe)} of the processes `pid` started, and those started
-    by them, plus `known` ones (seen before) that are still the same process."""
+    """{pid: (parent, exe, start time)} of the processes `pid` started, and
+    those started by them, plus `known` ones (seen before) that are still the
+    same process.
+    A child must have started after its parent: a parent's PID may since have
+    been given to another process."""
     procs = processes()
     out = {}
-    todo = [pid]
+    todo = [(pid, started(pid))]
     while todo:
-        parent = todo.pop()
+        parent, since = todo.pop()
+        if since is None:
+            continue
         for p, (pp, exe) in procs.items():
             if pp == parent and p not in out and p != pid:
-                out[p] = (pp, exe)
-                todo.append(p)
+                t = started(p)
+                if t is not None and t >= since:
+                    out[p] = (pp, exe, t)
+                    todo.append((p, t))
     # A child whose parent is gone no longer shows as its child: the same PID,
-    # parent and executable as before is the same process.
+    # parent, executable and start time as before is the same process.
     for p, v in (known or {}).items():
-        if procs.get(p) == v:
+        if procs.get(p) == v[:2] and started(p) == v[2]:
             out[p] = v
     return out
 
@@ -315,7 +337,9 @@ class Chrome:
             for pid in family(self.proc.pid, self.family):
                 kill(pid)
         if self.proc.poll() is None:
-            kill(self.proc.pid)
+            # Through our own handle: Chrome's browser process refuses others
+            # PROCESS_TERMINATE.
+            self.proc.kill()
         t = threading.Thread(target=self._reap, daemon=True)
         t.start()
         CLOSING.append(t)
@@ -329,7 +353,7 @@ class Chrome:
             for pid in left:
                 kill(pid)
             time.sleep(0.5)
-        LEFT.append((self.proc.pid, self.proc.poll(), family(-1, self.family)))
+        LEFT.append(self.proc.pid)
 
 
 CLOSING = []
@@ -338,7 +362,8 @@ LEFT = []
 
 def wait_closed():
     """Wait for every Chrome closed so far to be gone; the PIDs of browsers
-    some process of which is still there."""
+    some process of which is still there (ended but still exiting: a GPU
+    under load can hold a process's exit for minutes)."""
     for t in CLOSING:
         t.join()
     return LEFT

@@ -13,5 +13,10 @@ head(#{position: [0.0, 1.2, 0.0]});
 frames(2);
 expect(web::rgb("left", "head")[2] == web::unit(1.2 / 2.5), "crouched to 1.2 m: " + web::rgb("left", "head"));
 device("ipd_mm=70");
-frames(2);
-expect(web::rgb("left", "views")[2] == 140, "the views 70 mm apart: " + web::rgb("left", "views"));
+// The device reaches Chrome's process from the server with a frame's answer.
+let n = 0;
+while web::rgb("left", "views")[2] != 140 && n < 10 {
+    frames(1);
+    n += 1;
+}
+expect(web::rgb("left", "views")[2] == 140, "the views 70 mm apart within 10 frames: " + web::rgb("left", "views"));

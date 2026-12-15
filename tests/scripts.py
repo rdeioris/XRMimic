@@ -372,7 +372,7 @@ def main():
                 shutil.rmtree(r.work, ignore_errors=True)
     left = webxr_chrome.wait_closed()
     if left:
-        print(f'Chrome processes still running 3 minutes after closing: {left}')
+        print(f'Chrome processes ended but still exiting 3 minutes later (browser PIDs {left})')
     by = {s: sum(1 for r in results if r.status == s) for s in ('PASS', 'FAIL', 'SKIP')}
     secs = time.monotonic() - started
     print(f"{by['PASS']} passed, {by['FAIL']} failed, {by['SKIP']} skipped, in {secs:.1f} s"
