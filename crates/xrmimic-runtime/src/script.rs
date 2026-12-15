@@ -536,6 +536,11 @@ fn near(a: &Dynamic, b: &Dynamic, tol: f64) -> R<bool> {
 /// the last frame it ended while the clock is held, else of the next frame.
 fn picture(ctx: &Rc<RefCell<Ctx>>, window: bool) -> R<Arc<crate::shared::Image>> {
     let held = ctx.borrow().held;
+    // No frame ended yet (a session just FOCUSED): with the clock held none
+    // ever would, so let the first one through.
+    if held && frame_now() == 0 {
+        step_held(1)?;
+    }
     let frame = frame_now();
     let which = window as usize;
     if held {
