@@ -117,14 +117,21 @@ struct GateState {
     open: bool,
     /// Frames that went through, ever.
     passed: u64,
+    /// Threads waiting at the gate (an app in xrWaitFrame).
+    waiting: u64,
 }
 
 impl FrameGate {
     /// Wait until a frame may start; while paused that takes one allowed frame.
     pub fn pass(&self) {
         let mut s = self.state.lock().unwrap();
-        while s.paused && s.allowed == 0 && !s.open {
-            s = self.changed.wait(s).unwrap();
+        if s.paused && s.allowed == 0 && !s.open {
+            s.waiting += 1;
+            self.changed.notify_all();
+            while s.paused && s.allowed == 0 && !s.open {
+                s = self.changed.wait(s).unwrap();
+            }
+            s.waiting -= 1;
         }
         if s.paused && s.allowed > 0 {
             s.allowed -= 1;
@@ -167,6 +174,12 @@ impl FrameGate {
     pub fn status(&self) -> (bool, u64) {
         let s = self.state.lock().unwrap();
         (s.paused, s.allowed)
+    }
+
+    /// The app waits at the gate for a frame (so everything it did before
+    /// asking for that frame, its session's state among it, is known).
+    pub fn waiting(&self) -> bool {
+        self.state.lock().unwrap().waiting > 0
     }
 
     /// How many frames went through the gate (xrWaitFrame calls let on).

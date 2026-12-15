@@ -820,11 +820,13 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
                 if Instant::now() > deadline {
                     return Ok(false);
                 }
-                // Holding the clock: let the app on one frame at a time.
+                // Holding the clock: let the app on one frame at a time, once
+                // it asks for one (in xrmimic-server the app's state comes over
+                // the pipe: a frame let on before the app asked would race it).
                 if c.borrow().held {
                     hold_clock();
                     if let Some(g) = control::current().and_then(|s| s.gate()) {
-                        if g.status().1 == 0 {
+                        if g.status().1 == 0 && g.waiting() {
                             g.step(1);
                         }
                     }
