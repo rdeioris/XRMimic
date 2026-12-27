@@ -39,6 +39,8 @@ pub struct InstanceData {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub engine: String,
     pub extensions: Vec<String>,
+    /// The app asked for a graphics API's requirements (xrCreateSession wants that first).
+    pub requirements_asked: bool,
     /// Suggested bindings per interaction profile path: (action, binding path).
     pub suggested: HashMap<u64, Vec<(u64, u64)>>,
     /// XR_EXT_dpad_binding: (profile, input path, action set) -> the app's
@@ -85,6 +87,10 @@ pub struct SessionData {
     pub last_wake: i64,
     pub frame_begun: bool,
     pub frames_waited: u64,
+    /// When each frame let through xrWaitFrame and not begun yet started, and
+    /// when the one xrBeginFrame began last did (crate::time).
+    pub waits: VecDeque<i64>,
+    pub frame_started: i64,
     pub stats: FrameStats,
     pub frames_ended: u64,
     /// Frames that carried a projection layer (the app's first ones may not).
@@ -245,6 +251,9 @@ impl Runtime {
         }
         crate::control::unregister(session);
         self.spaces.retain(|_, s| s.session != session);
+        if let Some(s) = self.sessions.get(&session) {
+            s.gfx.finish();
+        }
         self.swapchains.retain(|_, s| s.session != session);
         if let Some(mut s) = self.sessions.remove(&session) {
             if let Some(stop) = s.headset.shutdown() {

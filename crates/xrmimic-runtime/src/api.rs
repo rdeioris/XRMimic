@@ -93,6 +93,26 @@ pub fn from_xr(p: &xr::Posef) -> Pose {
     )
 }
 
+/// A pose xrEndFrame and the space functions may take: numbers, the
+/// orientation a unit quaternion within the 1% the specification allows.
+pub fn pose_ok(p: &xr::Posef) -> bool {
+    let (q, v) = (p.orientation, p.position);
+    let norm = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+    (norm - 1.0).abs() <= 0.01 && (v.x + v.y + v.z).is_finite()
+}
+
+/// What is wrong with a sub-image of a `width` x `height` swapchain of
+/// `layers` array layers (faces counted), if anything.
+fn sub_image_error(width: u32, height: u32, layers: u32, sub: &xr::SwapchainSubImage) -> Option<xr::Result> {
+    if sub.image_array_index >= layers {
+        return Some(xr::Result::ERROR_VALIDATION_FAILURE);
+    }
+    let r = sub.image_rect;
+    let inside = |at: i32, size: i32, whole: u32| at >= 0 && size >= 0 && at as u32 + size as u32 <= whole;
+    let ok = inside(r.offset.x, r.extent.width, width) && inside(r.offset.y, r.extent.height, height);
+    (!ok).then_some(xr::Result::ERROR_SWAPCHAIN_RECT_INVALID)
+}
+
 fn fov_xr(f: Fov) -> xr::Fovf {
     xr::Fovf { angle_left: f.left, angle_right: f.right, angle_up: f.up, angle_down: f.down }
 }
@@ -195,6 +215,7 @@ pub unsafe extern "system" fn create_instance(
                 app_name: app,
                 engine,
                 extensions: exts,
+                requirements_asked: false,
                 suggested: HashMap::new(),
                 dpad: HashMap::new(),
             },
@@ -429,6 +450,21 @@ pub fn check_system(instance: xr::Instance, system: xr::SystemId) -> Option<xr::
     None
 }
 
+/// [`check_system`] for the calls that tell an app what its graphics API
+/// needs: xrCreateSession wants one made first.
+pub fn check_requirements(instance: xr::Instance, system: xr::SystemId) -> Option<xr::Result> {
+    let e = check_system(instance, system);
+    if e.is_none() {
+        if let Some(i) = rt().instances.get_mut(&instance.into_raw()) {
+            i.requirements_asked = true;
+        }
+    }
+    e
+}
+
+/// Composition layers a frame may have.
+const MAX_LAYERS: u32 = 16;
+
 pub unsafe extern "system" fn system_properties(
     instance: xr::Instance,
     system: xr::SystemId,
@@ -446,7 +482,7 @@ pub unsafe extern "system" fn system_properties(
         p.graphics_properties = xr::SystemGraphicsProperties {
             max_swapchain_image_width: d.max_eye_width * 2,
             max_swapchain_image_height: d.max_eye_height,
-            max_layer_count: 16,
+            max_layer_count: MAX_LAYERS,
         };
         p.tracking_properties =
             xr::SystemTrackingProperties { orientation_tracking: xr::TRUE, position_tracking: xr::TRUE };
@@ -634,6 +670,9 @@ pub unsafe extern "system" fn create_session(
         if let Some(e) = check_system(instance, (*info).system_id) {
             return e;
         }
+        if !rt().instances.get(&instance.into_raw()).is_some_and(|i| i.requirements_asked) {
+            return xr::Result::ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING;
+        }
         let target = LocalHeadset::frame_target();
         #[allow(unused_mut)] // changed below on Windows only
         let mut gfx = match SessionGfx::from_session_create((*info).next, target.clone()) {
@@ -704,6 +743,8 @@ pub unsafe extern "system" fn create_session(
                 last_wake: now,
                 frame_begun: false,
                 frames_waited: 0,
+                waits: VecDeque::new(),
+                frame_started: 0,
                 stats: Default::default(),
                 frames_ended: 0,
                 frames_shown: 0,
@@ -779,6 +820,7 @@ pub unsafe extern "system" fn begin_session(session: xr::Session, info: *const x
             xlog!("session {h} begins with quad views (XR_VARJO_quad_views)");
         }
         s.running = true;
+        s.waits.clear();
         // A headset nobody wears shows the app but does not give it focus.
         let present = s.headset.user().user_present;
         s.presence = Some(present);
@@ -906,6 +948,9 @@ pub unsafe extern "system" fn create_reference_space(
         xlog!("xrCreateReferenceSpace {ty:?}{}", if ok { "" } else { " (unsupported)" });
         if !ok {
             return xr::Result::ERROR_REFERENCE_SPACE_UNSUPPORTED;
+        }
+        if !pose_ok(&(*info).pose_in_reference_space) {
+            return xr::Result::ERROR_POSE_INVALID;
         }
         let id = rt.new_handle();
         rt.spaces.insert(
@@ -1101,11 +1146,14 @@ pub unsafe extern "system" fn create_swapchain(
 
 pub unsafe extern "system" fn destroy_swapchain(swapchain: xr::Swapchain) -> xr::Result {
     crate::traced!("xrDestroySwapchain", [swapchain], || {
-        if rt().swapchains.remove(&swapchain.into_raw()).is_some() {
-            xr::Result::SUCCESS
-        } else {
-            xr::Result::ERROR_HANDLE_INVALID
+        let mut rt = rt();
+        let Some(sc) = rt.swapchains.remove(&swapchain.into_raw()) else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        if let Some(s) = rt.sessions.get(&sc.session) {
+            s.gfx.finish();
         }
+        xr::Result::SUCCESS
     })
 }
 
@@ -1138,11 +1186,15 @@ pub unsafe extern "system" fn acquire_image(
 ) -> xr::Result {
     crate::traced!("xrAcquireSwapchainImage", [swapchain, _info, index], || {
         let mut rt = rt();
+        let rt = &mut *rt;
         let Some(sc) = rt.swapchains.get_mut(&swapchain.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
         if sc.acquired.len() >= sc.images.len() {
             return xr::Result::ERROR_CALL_ORDER_INVALID;
+        }
+        if let Some(Err(e)) = rt.sessions.get(&sc.session).map(|s| s.gfx.first_use(sc)) {
+            return e;
         }
         let i = sc.next_index;
         sc.next_index = (i + 1) % sc.images.len() as u32;
@@ -1223,6 +1275,7 @@ pub unsafe extern "system" fn wait_frame(
             }
             s.last_wake = wake;
             s.frames_waited += 1;
+            s.waits.push_back(now);
             let render = matches!(s.state, xr::SessionState::VISIBLE | xr::SessionState::FOCUSED);
             (wake, period, render)
         };
@@ -1251,6 +1304,9 @@ pub unsafe extern "system" fn begin_frame(session: xr::Session, _info: *const xr
         };
         if !s.running {
             return xr::Result::ERROR_SESSION_NOT_RUNNING;
+        }
+        if let Some(started) = s.waits.pop_front() {
+            s.frame_started = started;
         }
         if s.frame_begun {
             // The previous frame was never ended: it is discarded.
@@ -1294,6 +1350,17 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
         if !BLEND_MODES.contains(&info.environment_blend_mode) {
             return xr::Result::ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED;
         }
+        if info.display_time.as_nanos() <= 0 {
+            return xr::Result::ERROR_TIME_INVALID;
+        }
+        if info.layer_count > MAX_LAYERS {
+            return xr::Result::ERROR_LAYER_LIMIT_EXCEEDED;
+        }
+        // What every layer's space, pose and images must be.
+        let space_ok = |space: xr::Space| rt.spaces.get(&space.into_raw()).is_some_and(|sp| sp.session == h);
+        let bad_image = |sc: &gfx::SwapchainData, sub: &xr::SwapchainSubImage| {
+            sub_image_error(sc.width, sc.height, sc.array_size * sc.faces, sub)
+        };
         let inverted_ok = session_has_extension(&rt, h, "XR_EXT_composition_layer_inverted_alpha");
         let inverted = |f: xr::CompositionLayerFlags| inverted_ok && f.contains(xr::CompositionLayerFlags::INVERTED_ALPHA);
         // XR_KHR_composition_layer_color_scale_bias, chained on any layer.
@@ -1403,6 +1470,9 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                     // v1: scale and bias in texture space, drawn as the
                     // equirect2 band they amount to (math::equirect1_band).
                     let e = &*(l as *const xr::CompositionLayerEquirectKHR);
+                    if !pose_ok(&e.pose) {
+                        return xr::Result::ERROR_POSE_INVALID;
+                    }
                     let band = xrmimic_core::math::equirect1_band([e.scale.x, e.scale.y], [e.bias.x, e.bias.y]);
                     let ok = !e.radius.is_nan() && e.radius >= 0.0 && band.is_some();
                     if !ok {
@@ -1449,7 +1519,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                                     extent: xr::Extent2Di { width: sc.width as i32, height: sc.height as i32 },
                                 },
                                 // The first face of the cube at that array index.
-                                image_array_index: c.image_array_index * 6,
+                                image_array_index: c.image_array_index.saturating_mul(6),
                             },
                             xr::Posef { orientation: c.orientation, position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 } },
                             crate::shared::Shape::Cube,
@@ -1469,16 +1539,16 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 let Some(idx) = sc.last_released else {
                     return xr::Result::ERROR_LAYER_INVALID;
                 };
+                if let Some(e) = bad_image(sc, &sub_image) {
+                    return e;
+                }
+                if !space_ok(space) {
+                    return xr::Result::ERROR_HANDLE_INVALID;
+                }
+                if !pose_ok(&pose) {
+                    return xr::Result::ERROR_POSE_INVALID;
+                }
                 let Some(base) = space_pose(&rt, space.into_raw()) else {
-                    if !rt.spaces.contains_key(&space.into_raw()) {
-                        let kind = match shape {
-                            crate::shared::Shape::Quad { .. } => "quad",
-                            crate::shared::Shape::Cylinder { .. } => "cylinder",
-                            crate::shared::Shape::Cube => "cube",
-                            _ => "equirect",
-                        };
-                        layer_dropped(kind, &format!("its space {space:?} is not a space of this session"));
-                    }
                     continue; // its space is not located right now: not shown
                 };
                 use crate::shared::Blend;
@@ -1518,6 +1588,9 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
             if n != 2 && n != s.view_count {
                 return xr::Result::ERROR_VALIDATION_FAILURE;
             }
+            if !space_ok(p.space) {
+                return xr::Result::ERROR_HANDLE_INVALID;
+            }
             {
                 use crate::shared::Blend;
                 let f = p.layer_flags;
@@ -1540,6 +1613,12 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 let Some(idx) = sc.last_released else {
                     return xr::Result::ERROR_LAYER_INVALID;
                 };
+                if let Some(e) = bad_image(sc, sub) {
+                    return e;
+                }
+                if !pose_ok(&view.pose) {
+                    return xr::Result::ERROR_POSE_INVALID;
+                }
                 // A view whose field of view points up below its bottom
                 // (angleUp < angleDown) says its image is upside down (Chrome
                 // on Linux draws WebGL's bottom-up rows so): read it turned
@@ -1564,6 +1643,9 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                     let Some(dsc) = rt.swapchains.get(&d.sub_image.swapchain.into_raw()) else {
                         return xr::Result::ERROR_HANDLE_INVALID;
                     };
+                    if let Some(e) = bad_image(dsc, &d.sub_image) {
+                        return e;
+                    }
                     if let Some(didx) = dsc.last_released {
                         let info =
                             crate::shared::DepthInfo { min: d.min_depth, max: d.max_depth, near: d.near_z, far: d.far_z };
@@ -1581,6 +1663,13 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
             }
         }
         let s = rt.sessions.get_mut(&h).unwrap();
+        // No projection layer: the other layers are seen from where the eyes
+        // are, over nothing (black, or the real world).
+        if eyes.is_empty() {
+            let device = headset::device();
+            views = s.headset.eye_poses().into_iter().enumerate().map(|(i, p)| (p, view_fov(&device, i))).collect();
+            blend.layer = crate::shared::Blend::Premultiplied;
+        }
         s.frame_begun = false;
         s.frames_ended += 1;
         {
@@ -1619,7 +1708,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 xlog!("first frame with a projection layer: #{n}");
             }
         }
-        s.gfx.submit(&eyes, &views, &quads, &depths, blend, s.frames_shown);
+        s.gfx.submit(&eyes, &views, &quads, &depths, blend, s.frames_shown, s.frame_started);
         s.headset.frame_submitted(n, s.frames_shown);
         // Tests only: behave as if the user closed the headset window after N frames.
         if std::env::var("XRMIMIC_TEST_CLOSE_AFTER").ok().and_then(|v| v.parse::<u64>().ok()) == Some(n) {
@@ -1738,4 +1827,38 @@ pub unsafe extern "system" fn get_visibility_mask(
             xr::Result::SUCCESS
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sub(x: i32, y: i32, width: i32, height: i32, image_array_index: u32) -> xr::SwapchainSubImage {
+        let image_rect = xr::Rect2Di { offset: xr::Offset2Di { x, y }, extent: xr::Extent2Di { width, height } };
+        xr::SwapchainSubImage { swapchain: xr::Swapchain::NULL, image_rect, image_array_index }
+    }
+
+    /// A 100 x 50 swapchain of two layers.
+    #[test]
+    fn sub_images_stay_inside_their_swapchain() {
+        let error = |s| sub_image_error(100, 50, 2, &s);
+        assert_eq!(error(sub(0, 0, 100, 50, 1)), None);
+        assert_eq!(error(sub(60, 10, 40, 40, 0)), None);
+        assert_eq!(error(sub(0, 0, 100, 50, 2)), Some(xr::Result::ERROR_VALIDATION_FAILURE));
+        for s in [sub(0, 0, 101, 50, 0), sub(1, 0, 100, 50, 0), sub(0, 1, 100, 50, 0), sub(-1, 0, 10, 10, 0), sub(0, 0, -1, 10, 0), sub(i32::MAX, 0, i32::MAX, 1, 0)] {
+            assert_eq!(error(s), Some(xr::Result::ERROR_SWAPCHAIN_RECT_INVALID), "{:?}", s.image_rect);
+        }
+    }
+
+    #[test]
+    fn poses_need_a_unit_quaternion() {
+        let pose = |w: f32, x: f32| {
+            let mut p = to_xr(&Pose::IDENTITY);
+            (p.orientation.w, p.position.x) = (w, x);
+            p
+        };
+        assert!(pose_ok(&pose(1.0, 2.0)) && pose_ok(&pose(1.009, 0.0)));
+        assert!(!pose_ok(&pose(0.0, 0.0)), "no rotation at all: it would become NaN");
+        assert!(!pose_ok(&pose(1.02, 0.0)) && !pose_ok(&pose(f32::NAN, 0.0)) && !pose_ok(&pose(1.0, f32::INFINITY)));
+    }
 }

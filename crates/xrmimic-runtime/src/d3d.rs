@@ -1,12 +1,13 @@
 //! D3D11 side: swapchain images on the app's device, and the copy of each
 //! submitted frame into a shared side-by-side texture the window displays.
 
-use crate::shared::Shared;
+use crate::shared::{turned_rect, Picture, Shared, Texels, NO_PROJECTION};
 use crate::{time, xlog};
 use openxr_sys as xr;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;
 use windows::core::Interface;
-use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, LUID};
+use windows::Win32::Foundation::{GENERIC_ALL, LUID};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -63,7 +64,7 @@ pub unsafe extern "system" fn d3d11_requirements(
     req: *mut xr::GraphicsRequirementsD3D11KHR,
 ) -> xr::Result {
     crate::traced!("xrGetD3D11GraphicsRequirementsKHR", [instance, system, req], || {
-        if let Some(e) = crate::api::check_system(instance, system) {
+        if let Some(e) = crate::api::check_requirements(instance, system) {
             return e;
         }
         let Some(luid) = default_adapter_luid() else {
@@ -83,7 +84,7 @@ pub unsafe extern "system" fn d3d12_requirements(
     req: *mut xr::GraphicsRequirementsD3D12KHR,
 ) -> xr::Result {
     crate::traced!("xrGetD3D12GraphicsRequirementsKHR", [instance, system, req], || {
-        if let Some(e) = crate::api::check_system(instance, system) {
+        if let Some(e) = crate::api::check_requirements(instance, system) {
             return e;
         }
         let Some(luid) = default_adapter_luid() else {
@@ -204,6 +205,10 @@ pub struct Slot {
     /// XR_VARJO_quad_views: the newest frame's focus views, if it sent them.
     #[serde(default)]
     pub focus: Option<FocusSlot>,
+    /// When the newest frame started (its xrWaitFrame, crate::time), and why
+    /// it has no eyes to capture, if it has none.
+    pub started: i64,
+    pub no_picture: Option<String>,
 }
 
 /// The focus views of a quad-views frame (XR_VARJO_quad_views) as the window
@@ -267,23 +272,24 @@ pub struct QuadSlot {
     pub meta: crate::shared::QuadMeta,
 }
 
-/// The runtime's side of a quad ring.
-struct QuadRing {
+/// The runtime's side of a ring of textures (its handles close with it).
+struct Ring {
     texs: Vec<ID3D11Texture2D>,
-    handles: Vec<HANDLE>,
+    /// None when the textures are not shared (the window cannot open them).
+    handles: Vec<OwnedHandle>,
     w: u32,
     h: u32,
     format: DXGI_FORMAT,
     generation: u64,
 }
 
-impl Drop for QuadRing {
-    fn drop(&mut self) {
-        unsafe {
-            for h in &self.handles {
-                let _ = CloseHandle(*h);
-            }
-        }
+impl Ring {
+    fn fits(&self, w: u32, h: u32, format: DXGI_FORMAT) -> bool {
+        self.w == w && self.h == h && self.format == format
+    }
+
+    fn slot_handles(&self) -> Vec<usize> {
+        self.handles.iter().map(|h| h.as_raw_handle() as usize).collect()
     }
 }
 
@@ -338,27 +344,19 @@ pub fn device_luid(device: &ID3D11Device) -> Option<LUID> {
 pub const RING: usize = 3;
 
 struct Compositor {
-    texs: Vec<ID3D11Texture2D>,
-    handles: Vec<HANDLE>,
-    fence: ID3D11Fence,
-    fence_handle: HANDLE,
-    ctx4: ID3D11DeviceContext4,
+    /// The eyes, side by side.
+    ring: Ring,
+    /// None: textures or fences cannot be shared here. Frames are still
+    /// copied and captured; the window does not see them.
+    fence: Option<Fence>,
     next: usize,
-    value: u64,
-    eye_w: u32,
-    eye_h: u32,
-    format: DXGI_FORMAT,
 }
 
-impl Drop for Compositor {
-    fn drop(&mut self) {
-        unsafe {
-            for h in &self.handles {
-                let _ = CloseHandle(*h);
-            }
-            let _ = CloseHandle(self.fence_handle);
-        }
-    }
+/// The shared fence each copy signals, on the app's context.
+struct Fence {
+    fence: ID3D11Fence,
+    handle: OwnedHandle,
+    ctx4: ID3D11DeviceContext4,
 }
 
 pub struct SessionGfx {
@@ -369,11 +367,15 @@ pub struct SessionGfx {
     /// sRGB colour swapchains are made as typed UNORM textures (Chromium).
     pub srgb_as_unorm: bool,
     compositor: Option<Compositor>,
+    /// The last frame's number, which the fence is signalled with.
+    value: u64,
     generation: u64,
-    quad_rings: Vec<QuadRing>,
+    quad_rings: Vec<Option<Ring>>,
     /// The focus views' ring (XR_VARJO_quad_views), both side by side.
-    focus_ring: Option<QuadRing>,
-    depth_rings: Vec<Option<QuadRing>>,
+    focus_ring: Option<Ring>,
+    depth_rings: Vec<Option<Ring>>,
+    /// Rings that could not be made, not tried again: size, format, shared.
+    failed_rings: std::collections::HashSet<(u32, u32, i32, bool)>,
     capture: Option<(std::path::PathBuf, u64)>,
     /// MSAA colour images resolve here first (one per eye or layer slot).
     resolves: Vec<Option<ID3D11Texture2D>>,
@@ -555,10 +557,12 @@ impl SessionGfx {
             shared,
             srgb_as_unorm: false,
             compositor: None,
+            value: 0,
             generation: 0,
             quad_rings: Vec::new(),
             focus_ring: None,
             depth_rings: Vec::new(),
+            failed_rings: Default::default(),
             capture,
             resolves: Vec::new(),
             msaa_depth: Vec::new(),
@@ -724,92 +728,79 @@ impl SessionGfx {
         })
     }
 
-    fn ensure_compositor(&mut self, eye_w: u32, eye_h: u32, format: DXGI_FORMAT) -> Option<()> {
-        if let Some(c) = &self.compositor {
-            if c.eye_w == eye_w && c.eye_h == eye_h && c.format == format {
-                return Some(());
-            }
+    /// A Vulkan app's swapchain at its first xrAcquireSwapchainImage
+    /// (crate::vk's `first_use`); nothing for the others.
+    pub fn first_use(&self, sc: &mut SwapchainData) -> Result<(), xr::Result> {
+        match (&self.vk, &mut sc.vk) {
+            (Some(b), Some(images)) => b.first_use(images),
+            _ => Ok(()),
+        }
+    }
+
+    /// Wait for our own copies of a Vulkan app's images, so a swapchain can go
+    /// (the other APIs count references to theirs).
+    pub fn finish(&self) {
+        if let Some(b) = &self.vk {
+            b.finish();
+        }
+    }
+
+    /// The eyes' ring, each eye `eye_w` x `eye_h`, and its fence.
+    fn ensure_compositor(&mut self, eye_w: u32, eye_h: u32, format: DXGI_FORMAT) -> Result<(), String> {
+        if self.compositor.as_ref().is_some_and(|c| c.ring.fits(eye_w * 2, eye_h, format)) {
+            return Ok(());
+        }
+        // Not even an unshared one: nothing is tried (or logged) again.
+        if self.failed_rings.contains(&(eye_w * 2, eye_h, format.0, false)) {
+            return Err("the eyes' textures failed before".into());
         }
         self.compositor = None;
-        let device5: ID3D11Device5 = match self.device.cast() {
-            Ok(d) => d,
+        let bind = D3D11_BIND_RENDER_TARGET.0 as u32;
+        let shared = self.make_fence().and_then(|f| Ok((self.make_ring(eye_w * 2, eye_h, format, bind, true)?, f)));
+        let (ring, fence) = match shared {
+            Ok((ring, fence)) => (ring, Some(fence)),
             Err(e) => {
-                xlog!("the app's device has no D3D11.4 fences: {e:?}");
-                return None;
+                let ring = self.make_ring(eye_w * 2, eye_h, format, bind, false).map_err(|own| format!("{own}; shared: {e}"))?;
+                xlog!("the headset window gets no frames, captures still do: {e}");
+                (ring, None)
             }
         };
-        let ctx4: ID3D11DeviceContext4 = self.context.cast().ok()?;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: eye_w * 2,
-            Height: eye_h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
-        };
-        unsafe {
-            let mut texs = Vec::new();
-            let mut handles = Vec::new();
-            for _ in 0..RING {
-                let mut tex = None;
-                if let Err(e) = self.device.CreateTexture2D(&desc, None, Some(&mut tex)) {
-                    xlog!("compositor texture failed: {e:?}");
-                    return None;
-                }
-                let tex = tex?;
-                let res: IDXGIResource1 = tex.cast().ok()?;
-                match res.CreateSharedHandle(None, (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0, None) {
-                    Ok(h) => handles.push(h),
-                    Err(e) => {
-                        xlog!("CreateSharedHandle failed: {e:?}");
-                        return None;
-                    }
-                }
-                texs.push(tex);
-            }
-            let mut fence: Option<ID3D11Fence> = None;
-            if let Err(e) = device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence) {
-                xlog!("CreateFence failed: {e:?}");
-                return None;
-            }
-            let fence = fence?;
-            let fence_handle = match fence.CreateSharedHandle(None, GENERIC_ALL.0, None) {
-                Ok(h) => h,
-                Err(e) => {
-                    xlog!("fence CreateSharedHandle failed: {e:?}");
-                    return None;
-                }
-            };
-            self.generation += 1;
-            xlog!("compositor ring {RING} x {}x{} format {} (generation {})", eye_w * 2, eye_h, format.0, self.generation);
-            {
-                let mut slot = self.shared.slot.lock().unwrap();
-                slot.handles = handles.iter().map(|h| h.0 as usize).collect();
-                slot.fence = fence_handle.0 as usize;
-                slot.latest = 0;
-                slot.latest_value = 0;
-                slot.generation = self.generation;
-                slot.eye_w = eye_w;
-                slot.eye_h = eye_h;
-                slot.format = format.0;
-            }
-            self.compositor =
-                Some(Compositor { texs, handles, fence, fence_handle, ctx4, next: 0, value: 0, eye_w, eye_h, format });
+        xlog!("compositor ring {RING} x {}x{eye_h} format {} (generation {})", eye_w * 2, format.0, ring.generation);
+        {
+            let mut slot = self.shared.slot.lock().unwrap();
+            slot.handles = ring.slot_handles();
+            slot.fence = fence.as_ref().map_or(0, |f| f.handle.as_raw_handle() as usize);
+            slot.latest = 0;
+            slot.latest_value = 0;
+            // 0: nothing for the window to open.
+            slot.generation = if fence.is_some() { ring.generation } else { 0 };
+            slot.eye_w = eye_w;
+            slot.eye_h = eye_h;
+            slot.format = format.0;
         }
-        Some(())
+        self.compositor = Some(Compositor { ring, fence, next: 0 });
+        Ok(())
     }
 
-    /// A ring of RING shared textures (NT handles) for one quad layer.
-    fn make_quad_ring(&mut self, w: u32, h: u32, format: DXGI_FORMAT) -> Option<QuadRing> {
-        self.make_ring(w, h, format, 0)
+    fn make_fence(&self) -> Result<Fence, String> {
+        let device5: ID3D11Device5 = self.device.cast().map_err(|e| format!("the app's device has no D3D11.4 fences: {e:?}"))?;
+        let ctx4: ID3D11DeviceContext4 = self.context.cast().map_err(|e| format!("ID3D11DeviceContext4: {e:?}"))?;
+        let mut fence: Option<ID3D11Fence> = None;
+        unsafe {
+            device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence).map_err(|e| format!("CreateFence: {e:?}"))?;
+            let fence = fence.ok_or("no fence")?;
+            let handle = fence.CreateSharedHandle(None, GENERIC_ALL.0, None).map_err(|e| format!("fence CreateSharedHandle: {e:?}"))?;
+            Ok(Fence { fence, handle: OwnedHandle::from_raw_handle(handle.0), ctx4 })
+        }
     }
 
-    /// A ring of RING shared textures, bindable as shader resources and `bind`.
-    fn make_ring(&mut self, w: u32, h: u32, format: DXGI_FORMAT, bind: u32) -> Option<QuadRing> {
+    /// A ring of RING textures, bindable as shader resources and `bind`;
+    /// `shared`: with NT handles, for the window. One that fails is not tried
+    /// again.
+    fn make_ring(&mut self, w: u32, h: u32, format: DXGI_FORMAT, bind: u32, shared: bool) -> Result<Ring, String> {
+        if self.failed_rings.contains(&(w, h, format.0, shared)) {
+            return Err(format!("{w}x{h} format {} failed before", format.0));
+        }
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
@@ -820,26 +811,50 @@ impl SessionGfx {
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32 | bind,
             CPUAccessFlags: 0,
-            MiscFlags: (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+            MiscFlags: if shared { (D3D11_RESOURCE_MISC_SHARED.0 | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32 } else { 0 },
         };
         let mut texs = Vec::new();
         let mut handles = Vec::new();
-        unsafe {
+        let made = (|| -> windows::core::Result<()> {
             for _ in 0..RING {
                 let mut tex = None;
-                if let Err(e) = self.device.CreateTexture2D(&desc, None, Some(&mut tex)) {
-                    xlog!("quad texture failed ({w}x{h}, format {}, bind {bind:#x}): {e:?}", format.0);
-                    return None;
+                unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }?;
+                let tex: ID3D11Texture2D = tex.unwrap();
+                if shared {
+                    let access = (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0;
+                    let handle = unsafe { tex.cast::<IDXGIResource1>()?.CreateSharedHandle(None, access, None) }?;
+                    handles.push(unsafe { OwnedHandle::from_raw_handle(handle.0) });
                 }
-                let tex = tex?;
-                let res: IDXGIResource1 = tex.cast().ok()?;
-                handles.push(res.CreateSharedHandle(None, DXGI_SHARED_RESOURCE_READ.0, None).ok()?);
                 texs.push(tex);
             }
+            Ok(())
+        })();
+        if let Err(e) = made {
+            self.failed_rings.insert((w, h, format.0, shared));
+            return Err(format!("textures {w}x{h} format {} bind {bind:#x} shared {shared}: {e:?}", format.0));
         }
         self.generation += 1;
-        xlog!("quad layer textures {w}x{h} format {} (generation {})", format.0, self.generation);
-        Some(QuadRing { texs, handles, w, h, format, generation: self.generation })
+        Ok(Ring { texs, handles, w, h, format, generation: self.generation })
+    }
+
+    /// `ring` if it fits, else a new one for the window (None: it cannot be made).
+    fn window_ring(&mut self, ring: Option<Ring>, (w, h, format): (u32, u32, DXGI_FORMAT), bind: u32, what: &str) -> Option<Ring> {
+        if ring.as_ref().is_some_and(|r| r.fits(w, h, format)) {
+            return ring;
+        }
+        let known = self.failed_rings.len();
+        match self.make_ring(w, h, format, bind, true) {
+            Ok(r) => {
+                xlog!("{what} textures {w}x{h} format {} (generation {})", format.0, r.generation);
+                Some(r)
+            }
+            Err(e) => {
+                if self.failed_rings.len() > known {
+                    xlog!("{what} not shown in the window: {e}");
+                }
+                None
+            }
+        }
     }
 
     /// An image to copy from: the source itself, or for MSAA its resolve into
@@ -882,8 +897,9 @@ impl SessionGfx {
     }
 
     /// The depth of an image's slice (sample 0 if MSAA) into `dst`
-    /// (R32_FLOAT, the whole image's size), through a typeless copy kept for `slot`.
-    fn resolve_depth(&mut self, slot: usize, src: &EyeSource, dst: &ID3D11Texture2D) -> Option<()> {
+    /// (R32_FLOAT, the whole image's size), through a typeless copy kept for
+    /// `slot`; `copy`: made now (else it holds this frame's image already).
+    fn resolve_depth(&mut self, slot: usize, copy: bool, src: &EyeSource, dst: &ID3D11Texture2D) -> Option<()> {
         let (typeless, read) = depth_formats(src.format)?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { src.texture.GetDesc(&mut desc) };
@@ -919,10 +935,12 @@ impl SessionGfx {
             }
             xlog!("MSAA depth resolve pass ready");
         }
-        let copy = self.msaa_depth[slot].clone()?;
+        let image = self.msaa_depth[slot].clone()?;
         let r = self.depth_resolver.as_ref()?;
         unsafe {
-            self.context.CopyResource(&copy, &src.texture);
+            if copy {
+                self.context.CopyResource(&image, &src.texture);
+            }
             let ms = desc.SampleDesc.Count > 1;
             let srv_desc = if ms {
                 D3D11_SHADER_RESOURCE_VIEW_DESC {
@@ -948,7 +966,7 @@ impl SessionGfx {
                 }
             };
             let mut srv = None;
-            self.device.CreateShaderResourceView(&copy, Some(&srv_desc), Some(&mut srv)).ok()?;
+            self.device.CreateShaderResourceView(&image, Some(&srv_desc), Some(&mut srv)).ok()?;
             let mut rtv = None;
             self.device.CreateRenderTargetView(dst, None, Some(&mut rtv)).ok()?;
             let ctx1: ID3D11DeviceContext1 = self.context.cast().ok()?;
@@ -999,7 +1017,11 @@ impl SessionGfx {
     /// Copy the eyes of the projection layer and each quad layer's image into
     /// the shared textures, signal the fence, and tell the window where things are.
     /// `eyes` and `views`: the projection layer's views, 2, or 4 with quad
-    /// views (the two context views, then the two focus views).
+    /// views (the two context views, then the two focus views). Without eyes
+    /// the window shows the other layers over nothing.
+    /// `started`: when the frame did (xrWaitFrame); it answers the captures
+    /// asked for before that, or all of them while frames are held.
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &mut self,
         eyes: &[EyeSource],
@@ -1008,27 +1030,55 @@ impl SessionGfx {
         depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
         blend: crate::shared::FrameBlend,
         frame: u64,
+        started: i64,
     ) {
+        // Captures while frames are held come between frames: keep this
+        // frame's picture unless the window has it (crate::headset answers).
+        let keep = !self.shared.window_sees.load(std::sync::atomic::Ordering::SeqCst) && self.shared.may_hold();
+        let wanted = keep || self.shared.eye_requests.any(self.shared.answers_until(started));
+        let shown = self.show(eyes, views, quads, depths, blend, frame, started, wanted);
+        let picture = shown.unwrap_or_else(|why| {
+            self.shared.slot.lock().unwrap().blank(started, &why);
+            Some(Err(why))
+        });
+        self.shared.frame_ended(started, picture.map(|p| (p.clone(), p)), true, false);
+    }
+
+    /// The frame into the shared textures; the eyes' picture if it is `wanted`.
+    #[allow(clippy::too_many_arguments)]
+    fn show(
+        &mut self,
+        eyes: &[EyeSource],
+        views: &[(xrmimic_core::math::Pose, xrmimic_core::math::Fov)],
+        quads: &[(EyeSource, crate::shared::QuadMeta)],
+        depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
+        blend: crate::shared::FrameBlend,
+        frame: u64,
+        started: i64,
+        wanted: bool,
+    ) -> Result<Option<Picture>, String> {
         // A Vulkan or D3D12 app: its images go into their proxies first (on
         // its queue; this context waits for that), and the proxies are free
         // again once the copies below are done. An OpenGL app's go in here,
         // in its context, under the interop lock.
         let all: Vec<&EyeSource> =
             eyes.iter().chain(quads.iter().map(|q| &q.0)).chain(depths.iter().map(|d| &d.1)).collect();
-        let read = self.vk.as_mut().and_then(|b| b.copy(&all));
-        let read12 = self.d12.as_mut().and_then(|b| b.copy(&all));
+        let read = self.vk.as_mut().map_or(Ok(None), |b| b.copy(&all))?;
+        let read12 = self.d12.as_mut().map_or(Ok(None), |b| b.copy(&all))?;
         if let Some(b) = self.gl.as_mut() {
-            b.copy(&all, &self.context);
+            b.copy(&all, &self.context)?;
         }
-        self.submit_frame(eyes, views, quads, depths, blend, frame);
+        let shown = self.submit_frame(eyes, views, quads, depths, blend, frame, started, wanted);
         if let (Some(v), Some(b)) = (read, self.vk.as_mut()) {
             b.read_done(v);
         }
         if let (Some(v), Some(b)) = (read12, self.d12.as_mut()) {
             b.read_done(v);
         }
+        shown
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_frame(
         &mut self,
         eyes: &[EyeSource],
@@ -1037,52 +1087,55 @@ impl SessionGfx {
         depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
         blend: crate::shared::FrameBlend,
         frame: u64,
-    ) {
-        if eyes.is_empty() {
-            return;
-        }
+        started: i64,
+        wanted: bool,
+    ) -> Result<Option<Picture>, String> {
+        let blank = eyes.is_empty();
         // Quad views: the focus views go round a ring of their own.
         let (eyes, focus) = eyes.split_at(eyes.len().min(2));
         let (views, focus_views) = views.split_at(views.len().min(2));
+        let (eye_w, eye_h, format) = match (eyes.first(), &self.compositor) {
+            (Some(first), _) => (
+                eyes.iter().map(|e| e.rect.extent.width.max(1) as u32).max().unwrap(),
+                eyes.iter().map(|e| e.rect.extent.height.max(1) as u32).max().unwrap(),
+                first.format,
+            ),
+            (None, Some(c)) => (c.ring.w / 2, c.ring.h, c.ring.format),
+            // Nothing shown yet, and nothing to show.
+            (None, None) if quads.is_empty() => return Err(NO_PROJECTION.into()),
+            (None, None) => {
+                let d = crate::headset::device();
+                (d.eye_width, d.eye_height, COLOR_FORMATS[0])
+            }
+        };
+        self.ensure_compositor(eye_w, eye_h, format)?;
+        // Only the window reads the rest: nothing of it without sharing.
+        let sharing = self.compositor.as_ref().is_some_and(|c| c.fence.is_some());
+        let (focus, quads, depths) = if sharing { (focus, quads, depths) } else { (&[][..], &[][..], &[][..]) };
         let flipped = self.depth_flipped();
+        let drawn = |src: &EyeSource| depth_drawn(src.format, src.sample_count, flipped ^ src.flip);
         // Depth rings: typeless textures the size of the app's whole depth
         // image (a depth copy must take the whole subresource).
         // MSAA depth images: sample 0 drawn into R32_FLOAT rings instead.
+        self.depth_rings.resize_with(self.depth_rings.len().max(depths.len()), || None);
         for (i, (_, src, _)) in depths.iter().enumerate() {
             let Some((typeless, _)) = depth_formats(src.format) else { continue };
-            let msaa = depth_drawn(src.format, src.sample_count, flipped ^ src.flip);
-            let ring_format = if msaa { DXGI_FORMAT_R32_FLOAT } else { typeless };
+            let (ring_format, bind) =
+                if drawn(src) { (DXGI_FORMAT_R32_FLOAT, D3D11_BIND_RENDER_TARGET.0 as u32) } else { (typeless, 0) };
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { src.texture.GetDesc(&mut desc) };
-            let fits = self
-                .depth_rings
-                .get(i)
-                .and_then(|r| r.as_ref())
-                .is_some_and(|r| r.w == desc.Width && r.h == desc.Height && r.format == ring_format);
-            if !fits {
-                let bind = if msaa { D3D11_BIND_RENDER_TARGET.0 as u32 } else { 0 };
-                let ring = self.make_ring(desc.Width, desc.Height, ring_format, bind);
-                if self.depth_rings.len() <= i {
-                    self.depth_rings.resize_with(i + 1, || None);
-                }
-                self.depth_rings[i] = ring;
-            }
+            let ring = self.depth_rings[i].take();
+            self.depth_rings[i] = self.window_ring(ring, (desc.Width, desc.Height, ring_format), bind, "depth buffer");
         }
         // Quad rings follow their layers' sizes and formats. A cube layer's
         // six faces go side by side in one texture, +X -X +Y -Y +Z -Z.
         let faces = |m: &crate::shared::QuadMeta| if matches!(m.shape, crate::shared::Shape::Cube) { 6 } else { 1 };
+        self.quad_rings.resize_with(self.quad_rings.len().max(quads.len()), || None);
         for (i, (src, meta)) in quads.iter().enumerate() {
             let w = src.rect.extent.width.max(1) as u32 * faces(meta);
             let h = src.rect.extent.height.max(1) as u32;
-            let fits = self.quad_rings.get(i).is_some_and(|r| r.w == w && r.h == h && r.format == src.format);
-            if !fits {
-                let Some(ring) = self.make_quad_ring(w, h, src.format) else { return };
-                if i < self.quad_rings.len() {
-                    self.quad_rings[i] = ring;
-                } else {
-                    self.quad_rings.push(ring);
-                }
-            }
+            let ring = self.quad_rings[i].take();
+            self.quad_rings[i] = self.window_ring(ring, (w, h, src.format), 0, "quad layer");
         }
         // The focus views' ring: both side by side, each as wide as the wider.
         let focus_size = (!focus.is_empty()).then(|| {
@@ -1091,44 +1144,44 @@ impl SessionGfx {
             (w, h)
         });
         if let Some((w, h)) = focus_size {
-            let fits = self.focus_ring.as_ref().is_some_and(|r| r.w == w * 2 && r.h == h && r.format == focus[0].format);
-            if !fits {
-                self.focus_ring = self.make_ring(w * 2, h, focus[0].format, 0);
-            }
+            let ring = self.focus_ring.take();
+            self.focus_ring = self.window_ring(ring, (w * 2, h, focus[0].format), 0, "focus views");
         }
         // MSAA colour images resolve first; everything below copies from these.
-        let eye_src: Vec<Option<(ID3D11Texture2D, u32)>> =
-            eyes.iter().enumerate().take(2).map(|(i, e)| self.single_sample(i, e)).collect();
+        let eye_src: Vec<(ID3D11Texture2D, u32)> =
+            eyes.iter().enumerate().map(|(i, e)| self.single_sample(i, e).ok_or("no texture to resolve an MSAA eye into")).collect::<Result<_, _>>()?;
         let quad_src: Vec<Option<(ID3D11Texture2D, u32)>> =
             quads.iter().enumerate().map(|(i, (e, _))| self.single_sample(2 + i, e)).collect();
         // (Quad layers take slots 2..10.)
         let focus_src: Vec<Option<(ID3D11Texture2D, u32)>> =
             focus.iter().enumerate().map(|(i, e)| self.single_sample(10 + i, e)).collect();
-        let eye_w = eyes.iter().map(|e| e.rect.extent.width.max(1) as u32).max().unwrap();
-        let eye_h = eyes.iter().map(|e| e.rect.extent.height.max(1) as u32).max().unwrap();
-        let format = eyes[0].format;
-        if self.ensure_compositor(eye_w, eye_h, format).is_none() {
-            return;
-        }
         let k = self.compositor.as_ref().unwrap().next;
         // MSAA depth: sample 0 into this frame's ring texture.
         let mut resolved_depth = vec![false; depths.len()];
         for (i, (_, src, _)) in depths.iter().enumerate() {
-            if depth_drawn(src.format, src.sample_count, flipped ^ src.flip) {
+            if drawn(src) {
                 if let Some(Some(r)) = self.depth_rings.get(i) {
                     let dst = r.texs[k].clone();
-                    resolved_depth[i] = self.resolve_depth(i, src, &dst).is_some();
+                    // Both eyes in one array image: copied once.
+                    let first = depths.iter().position(|(_, s, _)| s.texture == src.texture && drawn(s)).unwrap_or(i);
+                    resolved_depth[i] = self.resolve_depth(first, first == i || !resolved_depth[first], src, &dst).is_some();
                 }
             }
         }
         let c = self.compositor.as_mut().unwrap();
+        let mut picture = None;
         unsafe {
-            for (i, e) in eyes.iter().enumerate().take(2) {
-                if e.format != c.format {
-                    continue;
+            // What the copies below do not cover is empty, not an older frame's.
+            let covered = |e: &EyeSource| (e.rect.extent.width, e.rect.extent.height, e.format) == (eye_w as i32, eye_h as i32, format);
+            if eyes.len() < 2 || !eyes.iter().all(covered) {
+                let mut rtv = None;
+                self.device.CreateRenderTargetView(&c.ring.texs[k], None, Some(&mut rtv)).map_err(|e| format!("clearing the eyes: {e:?}"))?;
+                self.context.ClearRenderTargetView(&rtv.unwrap(), &[0.0; 4]);
+            }
+            for (i, (e, (tex, sub))) in eyes.iter().zip(&eye_src).enumerate() {
+                if e.format == format {
+                    copy_rect(&self.context, &c.ring.texs[k], i as u32 * eye_w, tex, *sub, e.rect, e.flip);
                 }
-                let Some(Some((tex, sub))) = eye_src.get(i) else { continue };
-                copy_rect(&self.context, &c.texs[k], i as u32 * c.eye_w, tex, *sub, e.rect, e.flip);
             }
             if let (Some(ring), Some((fw, _))) = (&self.focus_ring, focus_size) {
                 for (i, e) in focus.iter().enumerate() {
@@ -1140,7 +1193,7 @@ impl SessionGfx {
                 }
             }
             for (i, (src, meta)) in quads.iter().enumerate() {
-                let Some(Some((tex, sub))) = quad_src.get(i) else { continue };
+                let (Some(Some((tex, sub))), Some(ring)) = (quad_src.get(i), &self.quad_rings[i]) else { continue };
                 for f in 0..faces(meta) {
                 let r = src.rect;
                 let b = D3D11_BOX {
@@ -1152,7 +1205,7 @@ impl SessionGfx {
                     back: 1,
                 };
                 self.context.CopySubresourceRegion(
-                    &self.quad_rings[i].texs[k],
+                    &ring.texs[k],
                     0,
                     f * r.extent.width as u32,
                     0,
@@ -1165,7 +1218,7 @@ impl SessionGfx {
             }
             for (i, (_, src, _)) in depths.iter().enumerate() {
                 if let Some(Some(r)) = self.depth_rings.get(i) {
-                    if !depth_drawn(src.format, src.sample_count, flipped ^ src.flip) && depth_formats(src.format).is_some() {
+                    if !drawn(src) && depth_formats(src.format).is_some() {
                         // (MSAA and D32S8 ones were drawn in above.)
                         self.context.CopySubresourceRegion(&r.texs[k], 0, 0, 0, 0, &src.texture, src.subresource, None);
                     }
@@ -1174,8 +1227,8 @@ impl SessionGfx {
             if let Some((path, at)) = &self.capture {
                 static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 // Once per process: the first session's frame is the one tests check.
-                if frame == *at && !TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    let written = read_image(&self.device, &self.context, &c.texs[k])
+                if frame == *at && !blank && !TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let written = read_image(&self.device, &self.context, &c.ring.texs[k])
                         .and_then(|i| crate::log::write_bmp(path, i.width, i.height, &i.bgra).map_err(|e| e.to_string()));
                     match written {
                         Ok(()) => xlog!("captured frame {frame} to {}", path.display()),
@@ -1184,15 +1237,13 @@ impl SessionGfx {
                 }
             }
             // The control API's captures: this frame's eyes, side by side.
-            let waiting = std::mem::take(&mut *self.shared.eye_requests.lock().unwrap());
-            if !waiting.is_empty() {
-                let image = read_image(&self.device, &self.context, &c.texs[k]);
-                for tx in waiting {
-                    let _ = tx.send(image.clone());
-                }
+            if wanted {
+                picture = Some(if blank { Err(NO_PROJECTION.into()) } else { read_image(&self.device, &self.context, &c.ring.texs[k]) });
             }
-            c.value += 1;
-            let _ = c.ctx4.Signal(&c.fence, c.value);
+            self.value += 1;
+            if let Some(f) = &c.fence {
+                let _ = f.ctx4.Signal(&f.fence, self.value);
+            }
             // Submit now so the window's GPU wait on this value is not left
             // waiting for the app's next flush.
             self.context.Flush();
@@ -1200,27 +1251,33 @@ impl SessionGfx {
         c.next = (k + 1) % RING;
         let mut slot = self.shared.slot.lock().unwrap();
         slot.latest = k;
-        slot.latest_value = c.value;
-        slot.frames += 1;
+        slot.latest_value = if sharing { self.value } else { 0 };
+        slot.frames += !blank as u64;
+        slot.started = started;
+        slot.no_picture = blank.then(|| NO_PROJECTION.into());
         slot.views = views.to_vec();
         slot.blend = blend;
         slot.focus = match (&self.focus_ring, focus_size) {
-            (Some(r), Some((w, h))) if focus.len() == 2 && focus_views.len() == 2 => Some(FocusSlot {
-                handles: r.handles.iter().map(|h| h.0 as usize).collect(),
-                generation: r.generation,
-                eye_w: w,
-                eye_h: h,
-                views: focus_views.to_vec(),
-            }),
+            (Some(r), Some((w, h)))
+                if focus.len() == 2 && focus_views.len() == 2 && focus_src.iter().all(Option::is_some) && focus[1].format == r.format =>
+            {
+                Some(FocusSlot {
+                    handles: r.slot_handles(),
+                    generation: r.generation,
+                    eye_w: w,
+                    eye_h: h,
+                    views: focus_views.to_vec(),
+                })
+            }
             _ => None,
         };
         slot.quads = quads
             .iter()
             .enumerate()
-            .map(|(i, (_, meta))| QuadSlot {
-                handles: self.quad_rings[i].handles.iter().map(|h| h.0 as usize).collect(),
-                generation: self.quad_rings[i].generation,
-                meta: *meta,
+            .filter_map(|(i, (_, meta))| {
+                quad_src[i].as_ref()?;
+                let r = self.quad_rings[i].as_ref()?;
+                Some(QuadSlot { handles: r.slot_handles(), generation: r.generation, meta: *meta })
             })
             .collect();
         slot.depth = depths
@@ -1229,22 +1286,27 @@ impl SessionGfx {
             .filter_map(|(i, (eye, src, info))| {
                 let r = self.depth_rings.get(i)?.as_ref()?;
                 let (_, read) = depth_formats(src.format)?;
-                let msaa = depth_drawn(src.format, src.sample_count, flipped ^ src.flip);
+                let msaa = drawn(src);
                 (!msaa || resolved_depth[i]).then(|| DepthSlot {
                     eye: *eye,
-                    handles: r.handles.iter().map(|h| h.0 as usize).collect(),
+                    handles: r.slot_handles(),
                     generation: r.generation,
                     srv_format: if msaa { DXGI_FORMAT_R32_FLOAT.0 } else { read.0 },
-                    rect: [src.rect.offset.x, src.rect.offset.y, src.rect.extent.width, src.rect.extent.height],
+                    // (Turned over: the whole image was, so the rectangle moved.)
+                    rect: turned_rect(
+                        [src.rect.offset.x, src.rect.offset.y, src.rect.extent.width, src.rect.extent.height],
+                        r.h as i32,
+                        flipped ^ src.flip,
+                    ),
                     info: *info,
                 })
             })
             .collect();
+        Ok(picture)
     }
 }
 
-
-/// An 8-bit RGBA or BGRA texture read back, rows top down (B, G, R, 255).
+/// A texture (8-bit RGBA or BGRA, or half floats) read back, rows top down (B, G, R, 255).
 unsafe fn read_image(
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
@@ -1252,11 +1314,12 @@ unsafe fn read_image(
 ) -> Result<crate::shared::Image, String> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     tex.GetDesc(&mut desc);
-    let bgra = matches!(desc.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-    let rgba = matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-    if !bgra && !rgba {
-        return Err(format!("format {} not capturable", desc.Format.0));
-    }
+    let texels = match desc.Format {
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Texels::Bgra8,
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Texels::Rgba8,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Texels::RgbaF16,
+        f => return Err(format!("format {} not capturable", f.0)),
+    };
     let sdesc = D3D11_TEXTURE2D_DESC {
         Usage: D3D11_USAGE_STAGING,
         BindFlags: 0,
@@ -1271,15 +1334,10 @@ unsafe fn read_image(
     let mut m = D3D11_MAPPED_SUBRESOURCE::default();
     context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).map_err(|e| e.to_string())?;
     let (w, h) = (desc.Width as usize, desc.Height as usize);
-    let mut px = vec![0u8; w * h * 4];
+    let mut px = Vec::with_capacity(w * h * 4);
     for y in 0..h {
-        let src = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w * 4);
-        let dst = &mut px[y * w * 4..(y + 1) * w * 4];
-        for x in 0..w {
-            let s = &src[x * 4..x * 4 + 4];
-            let (b, g, r) = if bgra { (s[0], s[1], s[2]) } else { (s[2], s[1], s[0]) };
-            dst[x * 4..x * 4 + 4].copy_from_slice(&[b, g, r, 255]);
-        }
+        let row = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), w * texels.size());
+        px.extend(texels.bgra(row));
     }
     context.Unmap(&staging, 0);
     Ok(crate::shared::Image { width: w as u32, height: h as u32, bgra: px })

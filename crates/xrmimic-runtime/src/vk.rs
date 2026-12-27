@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 // The frame hub: frames into exportable images for the headset window.
 #[cfg(target_os = "linux")]
 pub mod hub;
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
 
 /// The extensions this backend adds (Linux; on Windows d3d.rs lists them).
 pub const EXTENSIONS: &[(&str, u32)] = &[
@@ -32,6 +34,9 @@ pub const EXTENSIONS: &[(&str, u32)] = &[
 #[cfg(windows)]
 const V1_INSTANCE_EXTENSIONS: &str =
     "VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities VK_KHR_get_physical_device_properties2";
+/// The one without which no frame can be shared.
+#[cfg(windows)]
+const SHARING_EXTENSION: &str = "VK_KHR_external_memory_win32";
 #[cfg(windows)]
 const V1_DEVICE_EXTENSIONS: &str = "VK_KHR_external_memory VK_KHR_external_memory_win32 VK_KHR_external_semaphore \
      VK_KHR_external_semaphore_win32 VK_KHR_dedicated_allocation VK_KHR_get_memory_requirements2";
@@ -40,10 +45,14 @@ const V1_DEVICE_EXTENSIONS: &str = "VK_KHR_external_memory VK_KHR_external_memor
 const V1_INSTANCE_EXTENSIONS: &str =
     "VK_KHR_external_memory_capabilities VK_KHR_external_semaphore_capabilities VK_KHR_get_physical_device_properties2";
 #[cfg(target_os = "linux")]
+const SHARING_EXTENSION: &str = "VK_KHR_external_memory_fd";
+#[cfg(target_os = "linux")]
 const V1_DEVICE_EXTENSIONS: &str = "VK_KHR_external_memory VK_KHR_external_memory_fd VK_KHR_external_semaphore \
      VK_KHR_external_semaphore_fd VK_KHR_dedicated_allocation VK_KHR_get_memory_requirements2";
 #[cfg(not(any(windows, target_os = "linux")))]
 const V1_INSTANCE_EXTENSIONS: &str = "";
+#[cfg(not(any(windows, target_os = "linux")))]
+const SHARING_EXTENSION: &str = "";
 #[cfg(not(any(windows, target_os = "linux")))]
 const V1_DEVICE_EXTENSIONS: &str = "";
 
@@ -157,6 +166,10 @@ pub struct Slot {
     pub blend: crate::shared::FrameBlend,
     /// XR_VARJO_quad_views: the newest frame's focus views, if it sent them.
     pub focus: Option<FocusSlot>,
+    /// When the newest frame started (its xrWaitFrame, crate::time), and why
+    /// it has no eyes to capture, if it has none.
+    pub started: i64,
+    pub no_picture: Option<String>,
     /// The app's GPU (VkPhysicalDeviceIDProperties::deviceUUID): the window
     /// opens its own device on it.
     pub uuid: [u8; 16],
@@ -240,20 +253,19 @@ struct Globals {
     gipa: Option<vk::PFN_vkGetInstanceProcAddr>,
     instance: vk::Instance,
     device: vk::Device,
-    /// Linux: timeline semaphores were turned on in `device`.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Timeline semaphores were asked for in `device`.
     timeline: bool,
 }
 
 static GLOBALS: Mutex<Globals> =
     Mutex::new(Globals { gipa: None, instance: vk::Instance::null(), device: vk::Device::null(), timeline: false });
 
-/// The runtime created `device` (xrCreateVulkanDeviceKHR), so on Windows it
-/// has timeline semaphores; a v1 app's own device may not.
-#[cfg(windows)]
-pub fn runtime_created(device: vk::Device) -> bool {
+/// `device` came from xrCreateVulkanDeviceKHR with timeline semaphores asked
+/// for. It has them only if the app's vkCreateDevice used the create info
+/// (Unity's may not): crate::vkd3d looks for the extensions too.
+pub(crate) fn asked_timeline(device: vk::Device) -> bool {
     let g = GLOBALS.lock().unwrap();
-    !device.is_null() && g.device == device
+    !device.is_null() && g.device == device && g.timeline
 }
 
 fn entry(gipa: Option<vk::PFN_vkGetInstanceProcAddr>) -> Option<ash::Entry> {
@@ -327,7 +339,7 @@ unsafe extern "system" fn requirements(
     req: *mut xr::GraphicsRequirementsVulkanKHR,
 ) -> xr::Result {
     crate::traced!("xrGetVulkanGraphicsRequirements2KHR", [instance, system, req], || {
-        if let Some(e) = crate::api::check_system(instance, system) {
+        if let Some(e) = crate::api::check_requirements(instance, system) {
             return e;
         }
         // XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR (v1) and ..._VULKAN2_KHR are one value.
@@ -536,39 +548,24 @@ unsafe extern "system" fn create_device(
         let exts: Vec<String> = (0..ci.enabled_extension_count as usize)
             .map(|i| CStr::from_ptr(*ci.pp_enabled_extension_names.add(i)).to_string_lossy().into_owned())
             .collect();
-        // Windows: what sharing frames with the D3D11 hub takes.
-        #[cfg(windows)]
-        let mut own = windows_device_needs(ci, &exts);
-        #[cfg(windows)]
-        let ci = &own.info();
-        // Linux: what sharing frames with the window takes, where the GPU
-        // has it (only when there may be a window).
+        // What sharing frames takes (with the D3D11 hub; on Linux with the
+        // window, when there may be one), where the GPU has it.
         #[cfg(target_os = "linux")]
+        let share = hub::wanted();
+        #[cfg(not(target_os = "linux"))]
+        let share = true;
         let physical = vk::PhysicalDevice::from_raw(info.vulkan_physical_device as u64);
-        #[cfg(target_os = "linux")]
-        let mut own = hub::wanted().then(|| linux_device_needs(gipa, vk_instance, physical, ci, &exts)).flatten();
-        #[cfg(target_os = "linux")]
-        let timeline = own.as_ref().is_some_and(|o| o.timeline_on);
-        #[cfg(target_os = "linux")]
-        let ci = &match own.as_mut() {
-            Some(o) => o.info(),
-            None => *ci,
-        };
+        let mut own = if share { device_needs(gipa, vk_instance, physical, ci, &exts) } else { None };
+        let timeline = own.as_ref().is_some_and(|o| o.timeline);
+        let ci = &own.as_mut().map_or(*ci, |o| o.info());
         let mut dev = vk::Device::null();
-        let r = create(
-            vk::PhysicalDevice::from_raw(info.vulkan_physical_device as u64),
-            ci,
-            info.vulkan_allocator as *const vk::AllocationCallbacks,
-            &mut dev,
-        );
-        xlog!("vkCreateDevice for the app: extensions {exts:?} -> {r:?}");
+        let r = create(physical, ci, info.vulkan_allocator as *const vk::AllocationCallbacks, &mut dev);
+        let added = own.as_ref().map_or(&[][..], |o| &o.names[exts.len()..]);
+        xlog!("vkCreateDevice for the app: extensions {exts:?}, and XRMimic's {added:?} -> {r:?}");
         if r == vk::Result::SUCCESS {
             let mut g = GLOBALS.lock().unwrap();
             g.device = dev;
-            #[cfg(target_os = "linux")]
-            {
-                g.timeline = timeline;
-            }
+            g.timeline = timeline;
         }
         *vk_result = r.as_raw();
         *out = dev.as_raw() as *const c_void;
@@ -576,46 +573,34 @@ unsafe extern "system" fn create_device(
     })
 }
 
-/// The app's device extensions plus the ones the D3D11 hub needs, and
-/// timeline semaphores turned on (in the app's own feature struct if it
-/// chains one, else in one of ours put first).
-#[cfg(any(windows, target_os = "linux"))]
+/// The app's device extensions plus the ones sharing frames takes, and
+/// timeline semaphores turned on: in one of our own structs put first or,
+/// where the app chains a struct with that field, in a copy of it.
 struct DeviceNeeds {
     base: vk::DeviceCreateInfo<'static>,
     names: Vec<std::ffi::CString>,
     ptrs: Vec<*const std::ffi::c_char>,
-    timeline: Box<vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>>,
-    prepend: bool,
-    /// Linux: timeline semaphores are on (Windows assumes so).
-    #[cfg_attr(windows, allow(dead_code))]
-    timeline_on: bool,
+    /// Structs of ours ahead of what is left of the app's chain.
+    chain: Vec<Box<[u64]>>,
+    timeline: bool,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 impl DeviceNeeds {
     fn info(&mut self) -> vk::DeviceCreateInfo<'static> {
         self.ptrs = self.names.iter().map(|n| n.as_ptr()).collect();
         let mut ci = self.base;
         ci.enabled_extension_count = self.ptrs.len() as u32;
         ci.pp_enabled_extension_names = self.ptrs.as_ptr();
-        if self.prepend {
-            self.timeline.p_next = self.base.p_next as *mut c_void;
-            ci.p_next = &*self.timeline as *const _ as *const c_void;
+        if let Some(first) = self.chain.first() {
+            ci.p_next = first.as_ptr() as *const c_void;
         }
         ci
     }
 }
 
-#[cfg(windows)]
-unsafe fn windows_device_needs(ci: &vk::DeviceCreateInfo, exts: &[String]) -> DeviceNeeds {
-    device_needs(ci, exts, &["VK_KHR_external_memory_win32", "VK_KHR_external_semaphore_win32", "VK_KHR_timeline_semaphore"], true)
-}
-
-/// Linux: the extensions the hub takes that the GPU has (an app's device
-/// without them gets no window frames), timeline semaphores if it has them.
-/// None: the GPU cannot share memory by file descriptor.
-#[cfg(target_os = "linux")]
-unsafe fn linux_device_needs(
+/// The extensions of ours the GPU has, and timeline semaphores if it has
+/// them. None: it cannot share memory, and the device is made as the app asks.
+unsafe fn device_needs(
     gipa: vk::PFN_vkGetInstanceProcAddr,
     instance: vk::Instance,
     physical: vk::PhysicalDevice,
@@ -624,79 +609,127 @@ unsafe fn linux_device_needs(
 ) -> Option<DeviceNeeds> {
     let entry = entry(Some(gipa))?;
     let inst = ash::Instance::load(entry.static_fn(), instance);
-    let props = inst.get_physical_device_properties(physical);
-    let api = props.api_version;
-    if vk::api_version_major(api) == 1 && vk::api_version_minor(api) < 1 {
+    let api = inst.get_physical_device_properties(physical).api_version;
+    // Vulkan 1.1 (its instance too: calling a function it lacks aborts).
+    if api < vk::API_VERSION_1_1 || gipa(instance, c"vkGetPhysicalDeviceFeatures2".as_ptr()).is_none() {
         return None;
     }
-    let has: Vec<String> = inst
-        .enumerate_device_extension_properties(physical)
-        .ok()?
-        .iter()
-        .map(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_string_lossy().into_owned())
-        .collect();
-    let mut wants: Vec<&str> = Vec::new();
-    for want in [
-        "VK_KHR_external_memory",
-        "VK_KHR_external_memory_fd",
-        "VK_KHR_external_semaphore",
-        "VK_KHR_external_semaphore_fd",
-        "VK_KHR_dedicated_allocation",
-        "VK_KHR_get_memory_requirements2",
-    ] {
-        if has.iter().any(|h| h == want) {
-            wants.push(want);
-        }
-    }
-    if !wants.contains(&"VK_KHR_external_memory_fd") {
-        xlog!("the app's GPU has no VK_KHR_external_memory_fd: no frames for the headset window");
+    let props = inst.enumerate_device_extension_properties(physical).ok()?;
+    let has = |name: &str| props.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_bytes() == name.as_bytes());
+    if !has(SHARING_EXTENSION) {
+        xlog!("the app's GPU has no {SHARING_EXTENSION}: XRMimic adds nothing to the app's device");
         return None;
     }
     let mut tl = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
     let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut tl);
     inst.get_physical_device_features2(physical, &mut f2);
-    let core12 = vk::api_version_minor(api) >= 2;
-    let timeline = tl.timeline_semaphore == vk::TRUE && (core12 || has.iter().any(|h| h == "VK_KHR_timeline_semaphore"));
-    if timeline && !core12 {
-        wants.push("VK_KHR_timeline_semaphore");
-    }
-    let mut needs = device_needs(ci, exts, &wants, timeline);
-    needs.timeline_on = timeline;
-    Some(needs)
+    let has_timeline = tl.timeline_semaphore == vk::TRUE && (api >= vk::API_VERSION_1_2 || has("VK_KHR_timeline_semaphore"));
+    let chain = if has_timeline { with_timeline(ci.p_next) } else { None };
+    let timeline = chain.is_some();
+    let wants = V1_DEVICE_EXTENSIONS.split_whitespace().chain(timeline.then_some("VK_KHR_timeline_semaphore"));
+    let names = exts.iter().map(|e| e.as_str()).chain(wants.filter(|w| has(w) && !exts.iter().any(|e| e == w)));
+    Some(DeviceNeeds {
+        base: std::mem::transmute::<vk::DeviceCreateInfo<'_>, vk::DeviceCreateInfo<'static>>(*ci),
+        names: names.map(|n| std::ffi::CString::new(n).unwrap()).collect(),
+        ptrs: Vec::new(),
+        chain: chain.unwrap_or_default(),
+        timeline,
+    })
 }
 
-#[cfg(any(windows, target_os = "linux"))]
-unsafe fn device_needs(ci: &vk::DeviceCreateInfo, exts: &[String], wants: &[&str], timeline: bool) -> DeviceNeeds {
-    let mut names: Vec<std::ffi::CString> = exts.iter().map(|e| std::ffi::CString::new(e.as_str()).unwrap()).collect();
-    for want in wants {
-        if !exts.iter().any(|e| e == want) {
-            names.push(std::ffi::CString::new(*want).unwrap());
-        }
-    }
-    // Timeline semaphores: set in the app's own struct where there is one.
-    let mut prepend = timeline;
-    let mut p = if timeline { ci.p_next as *mut vk::BaseOutStructure } else { std::ptr::null_mut() };
+/// What to put ahead of the app's feature chain so that timeline semaphores
+/// are on: nothing where the app turned them on, one struct of ours where it
+/// chains none with that field, else a copy of the one it has and of those
+/// before it (its own are not ours to write to). None: one of these is
+/// not known here, and timeline semaphores stay as the app has them.
+unsafe fn with_timeline(app: *const c_void) -> Option<Vec<Box<[u64]>>> {
+    use std::mem::{offset_of, size_of};
+    use vk::StructureType as S;
+    let copy = |from: *const c_void, size: usize| {
+        let mut words = vec![0u64; size.div_ceil(8)].into_boxed_slice();
+        std::ptr::copy_nonoverlapping(from as *const u8, words.as_mut_ptr() as *mut u8, size);
+        words
+    };
+    let mut chain: Vec<Box<[u64]>> = Vec::new();
+    let mut unknown = false;
+    let mut p = app as *const vk::BaseInStructure;
     while !p.is_null() {
-        match (*p).s_type {
-            vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
-                (*(p as *mut vk::PhysicalDeviceVulkan12Features)).timeline_semaphore = vk::TRUE;
-                prepend = false;
+        // Its size, and where its timelineSemaphore is.
+        let (size, field) = match (*p).s_type {
+            S::PHYSICAL_DEVICE_FEATURES_2 => (size_of::<vk::PhysicalDeviceFeatures2>(), None),
+            S::PHYSICAL_DEVICE_VULKAN_1_1_FEATURES => (size_of::<vk::PhysicalDeviceVulkan11Features>(), None),
+            S::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES => {
+                (size_of::<vk::PhysicalDeviceVulkan12Features>(), Some(offset_of!(vk::PhysicalDeviceVulkan12Features, timeline_semaphore)))
             }
-            vk::StructureType::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => {
-                (*(p as *mut vk::PhysicalDeviceTimelineSemaphoreFeatures)).timeline_semaphore = vk::TRUE;
-                prepend = false;
+            S::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES => (size_of::<vk::PhysicalDeviceVulkan13Features>(), None),
+            S::PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES => (
+                size_of::<vk::PhysicalDeviceTimelineSemaphoreFeatures>(),
+                Some(offset_of!(vk::PhysicalDeviceTimelineSemaphoreFeatures, timeline_semaphore)),
+            ),
+            _ => (0, None),
+        };
+        if field.is_some_and(|at| *(p.byte_add(at) as *const vk::Bool32) == vk::TRUE) {
+            return Some(Vec::new());
+        }
+        unknown |= size == 0;
+        if !unknown {
+            let mut words = copy(p as *const c_void, size);
+            if let Some(at) = field {
+                *(words.as_mut_ptr().byte_add(at) as *mut vk::Bool32) = vk::TRUE;
             }
-            _ => {}
+            if let Some(before) = chain.last_mut() {
+                (*(before.as_mut_ptr() as *mut vk::BaseOutStructure)).p_next = words.as_mut_ptr() as *mut _;
+            }
+            chain.push(words);
+        }
+        if field.is_some() {
+            return (!unknown).then_some(chain);
         }
         p = (*p).p_next;
     }
-    DeviceNeeds {
-        base: std::mem::transmute::<vk::DeviceCreateInfo<'_>, vk::DeviceCreateInfo<'static>>(*ci),
-        names,
-        ptrs: Vec::new(),
-        timeline: Box::new(vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true)),
-        prepend,
-        timeline_on: true,
+    let mut ours = vk::PhysicalDeviceTimelineSemaphoreFeatures::default().timeline_semaphore(true);
+    ours.p_next = app as *mut c_void;
+    Some(vec![copy(&ours as *const _ as *const c_void, size_of::<vk::PhysicalDeviceTimelineSemaphoreFeatures>())])
+}
+
+/// A fence, waited for only when work was submitted with it: one that was
+/// reset for a submit that failed never signals.
+#[derive(Default)]
+pub(crate) struct Fence {
+    raw: vk::Fence,
+    busy: std::cell::Cell<bool>,
+}
+
+/// How long a frame waits for a copy of ours before it goes without (ns).
+pub(crate) const FRAME_TIMEOUT: u64 = 5_000_000_000;
+
+impl Fence {
+    pub(crate) unsafe fn new(d: &ash::Device) -> Result<Fence, vk::Result> {
+        Ok(Fence { raw: d.create_fence(&vk::FenceCreateInfo::default(), None)?, busy: Default::default() })
+    }
+
+    /// Submit with this fence (its last work waited for).
+    pub(crate) unsafe fn submit(&self, d: &ash::Device, queue: vk::Queue, work: vk::SubmitInfo) -> Result<(), vk::Result> {
+        d.reset_fences(&[self.raw])?;
+        d.queue_submit(queue, &[work], self.raw)?;
+        self.busy.set(true);
+        Ok(())
+    }
+
+    /// Wait for the work submitted last, if it may still run. A wait on the
+    /// fence is not a use of the app's queue.
+    pub(crate) unsafe fn wait(&self, d: &ash::Device, timeout: u64) -> Result<(), vk::Result> {
+        if self.busy.get() {
+            d.wait_for_fences(&[self.raw], true, timeout)?;
+            self.busy.set(false);
+        }
+        Ok(())
+    }
+
+    /// Wait for its work, then destroy it.
+    pub(crate) unsafe fn destroy(&self, d: &ash::Device) {
+        let _ = self.wait(d, u64::MAX);
+        d.destroy_fence(self.raw, None);
     }
 }
 
@@ -704,12 +737,10 @@ pub struct SessionGfx {
     pub(crate) device: ash::Device,
     pub(crate) queue: vk::Queue,
     pub(crate) pool: vk::CommandPool,
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) instance: ash::Instance,
-    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) physical: vk::PhysicalDevice,
     cmd: vk::CommandBuffer,
-    fence: vk::Fence,
+    fence: Fence,
     mem_props: vk::PhysicalDeviceMemoryProperties,
     pub shared: Arc<Shared>,
     capture: Option<(std::path::PathBuf, u64)>,
@@ -724,12 +755,11 @@ pub struct SessionGfx {
 impl Drop for SessionGfx {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.queue_wait_idle(self.queue);
             #[cfg(target_os = "linux")]
             {
                 self.hub = None;
             }
-            self.device.destroy_fence(self.fence, None);
+            self.fence.destroy(&self.device);
             self.device.destroy_command_pool(self.pool, None);
         }
     }
@@ -743,20 +773,24 @@ pub struct SwapchainData {
     memories: Vec<vk::DeviceMemory>,
     pub width: u32,
     pub height: u32,
+    pub array_size: u32,
     /// 1, or 6 for a cube map (array layers face-major: layer = index * 6 + face).
     pub faces: u32,
     pub mip_count: u32,
     pub sample_count: u32,
     format: vk::Format,
+    /// The images are not in the layout the app gets them in yet (`first_use`).
+    fresh: bool,
     pub next_index: u32,
     pub acquired: std::collections::VecDeque<u32>,
     pub last_released: Option<u32>,
 }
 
+// Its images are in no work of the app's (xrDestroySwapchain asks that of it)
+// nor of ours (`SessionGfx::finish` comes first).
 impl Drop for SwapchainData {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
             for (i, m) in self.images.iter().zip(&self.memories) {
                 self.device.destroy_image(*i, None);
                 self.device.free_memory(*m, None);
@@ -835,15 +869,6 @@ impl SessionGfx {
                 None,
             )
             .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?;
-        let cmd = device
-            .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-            .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?[0];
-        let fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?;
         let capture = std::env::var_os("XRMIMIC_CAPTURE").map(|p| {
             let frame = std::env::var("XRMIMIC_CAPTURE_FRAME").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
             (std::path::PathBuf::from(p), frame)
@@ -851,50 +876,63 @@ impl SessionGfx {
         xlog!("session on queue family {} index {}", b.queue_family_index, b.queue_index);
         let physical = vk::PhysicalDevice::from_raw(b.physical_device as u64);
         let depth_view = std::env::var_os("XRMIMIC_TEST_DEPTH_VIEW").is_some_and(|v| v != "0");
-        // Linux: the hub, when a window may show the frames.
-        #[cfg(target_os = "linux")]
-        let hub = if hub::wanted() {
-            let timeline = {
-                let g = GLOBALS.lock().unwrap();
-                g.device == device.handle() && g.timeline
-            };
-            let app = hub::AppDevice {
-                instance: &inst,
-                device: &device,
-                physical,
-                queue,
-                family: b.queue_family_index,
-                timeline,
-            };
-            match hub::Hub::new(&app, shared.clone()) {
-                Ok(h) => Some(h),
-                Err(e) => {
-                    xlog!("no frames for the headset window: {e}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        Ok(SessionGfx {
+        // From here a failure drops what is made.
+        let mut gfx = SessionGfx {
             device,
             queue,
             pool,
             instance: inst,
             physical,
-            cmd,
-            fence,
+            cmd: vk::CommandBuffer::null(),
+            fence: Fence::default(),
             mem_props,
             shared,
             capture,
             depth_view,
             #[cfg(target_os = "linux")]
-            hub,
-        })
+            hub: None,
+        };
+        gfx.cmd = gfx
+            .device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?[0];
+        gfx.fence = Fence::new(&gfx.device).map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?;
+        // Linux: the hub, when a window may show the frames.
+        #[cfg(target_os = "linux")]
+        if hub::wanted() {
+            let app = hub::AppDevice {
+                instance: &gfx.instance,
+                device: &gfx.device,
+                physical,
+                queue,
+                family: b.queue_family_index,
+                timeline: asked_timeline(gfx.device.handle()),
+            };
+            match hub::Hub::new(&app, gfx.shared.clone()) {
+                Ok(h) => gfx.hub = Some(h),
+                Err(e) => xlog!("no frames for the headset window: {e}"),
+            }
+        }
+        Ok(gfx)
+    }
+
+    /// Wait for our own copies of the app's images, so a swapchain can go.
+    #[cfg(target_os = "linux")]
+    pub fn finish(&self) {
+        if let Some(h) = &self.hub {
+            h.finish();
+        }
     }
 
     /// Record commands with `f` and run them on the app's queue, waiting for
-    /// them to finish (setup and test captures only, never per frame).
+    /// them to finish (setup and test captures only, never per frame). Only
+    /// from xrBeginFrame, xrEndFrame and a swapchain image's acquire or
+    /// release: OpenXR keeps the runtime off the app's queue elsewhere.
     unsafe fn run_once(&self, f: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<(), vk::Result> {
         let d = &self.device;
         d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())?;
@@ -905,9 +943,21 @@ impl SessionGfx {
         f(d, self.cmd);
         d.end_command_buffer(self.cmd)?;
         let cmds = [self.cmd];
-        d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)?;
-        d.wait_for_fences(&[self.fence], true, u64::MAX)?;
-        d.reset_fences(&[self.fence])
+        self.fence.submit(d, self.queue, vk::SubmitInfo::default().command_buffers(&cmds))?;
+        self.fence.wait(d, u64::MAX)
+    }
+
+    /// An image and device-local memory of its own.
+    pub(crate) unsafe fn image(&self, info: &vk::ImageCreateInfo) -> Result<(vk::Image, vk::DeviceMemory), vk::Result> {
+        let d = &self.device;
+        let image = d.create_image(info, None)?;
+        let req = d.get_image_memory_requirements(image);
+        let mem = self
+            .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            .and_then(|ty| d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None))
+            .and_then(|m| d.bind_image_memory(image, m, 0).map(|()| m).inspect_err(|_| d.free_memory(m, None)));
+        mem.map(|m| (image, m)).inspect_err(|_| d.destroy_image(image, None))
     }
 
     /// The formats offered: those of ours the app's GPU can render to (AMD
@@ -993,16 +1043,38 @@ impl SessionGfx {
         let core12 = unsafe { self.instance.get_physical_device_properties(self.physical) }.api_version >= vk::API_VERSION_1_2;
         let mut list_info = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
         let mips = ci.mip_count.max(1);
-        let layers = ci.array_size.max(1) * ci.face_count;
+        let layers = ci.array_size.max(1).saturating_mul(ci.face_count);
         if cube {
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }
         let samples = vk::SampleCountFlags::from_raw(ci.sample_count.max(1));
-        // MSAA: no cube maps or mip chains, and only counts this format offers.
-        if ci.sample_count > 1 {
-            if cube || mips > 1 {
-                return Err(xr::Result::ERROR_FEATURE_UNSUPPORTED);
-            }
+        // MSAA: no cube maps or mip chains.
+        if ci.sample_count > 1 && (cube || mips > 1) {
+            xlog!("swapchain: {} samples with a cube map or {mips} mips unsupported", ci.sample_count);
+            return Err(xr::Result::ERROR_FEATURE_UNSUPPORTED);
+        }
+        // Storage views of an sRGB image are of a UNORM format: ask for the
+        // usage of any format the image may be viewed as.
+        if usage.contains(vk::ImageUsageFlags::STORAGE) && flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT) {
+            flags |= vk::ImageCreateFlags::EXTENDED_USAGE;
+        }
+        // What the GPU can make of this format with that usage.
+        let limits = unsafe {
+            self.instance.get_physical_device_image_format_properties(self.physical, format, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, flags)
+        }
+        .map_err(|e| {
+            xlog!("swapchain: no {format:?} images with usage {usage:?}, flags {flags:?} on this GPU: {e:?}");
+            xr::Result::ERROR_FEATURE_UNSUPPORTED
+        })?;
+        if ci.width > limits.max_extent.width || ci.height > limits.max_extent.height {
+            xlog!("swapchain: {}x{} is over this GPU's {}x{}", ci.width, ci.height, limits.max_extent.width, limits.max_extent.height);
+            return Err(xr::Result::ERROR_VALIDATION_FAILURE);
+        }
+        // max_mip_levels is for the GPU's largest image; this size has fewer.
+        let max_mips = limits.max_mip_levels.min(ci.width.max(ci.height).ilog2() + 1);
+        if !ci.sample_count.max(1).is_power_of_two() || !limits.sample_counts.contains(samples) || mips > max_mips || layers > limits.max_array_layers {
+            xlog!("swapchain: {} samples, {mips} mips or {layers} layers unsupported ({format:?} on this GPU: {limits:?})", ci.sample_count);
+            return Err(xr::Result::ERROR_FEATURE_UNSUPPORTED);
         }
         let info = vk::ImageCreateInfo::default()
             .flags(flags)
@@ -1017,56 +1089,80 @@ impl SessionGfx {
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         let info = if !view_formats.is_empty() && core12 { info.push_next(&mut list_info) } else { info };
-        let d = &self.device;
-        let mut images = Vec::new();
-        let mut memories = Vec::new();
+        // From here a failure drops the images made.
+        let mut sc = SwapchainData {
+            session,
+            device: self.device.clone(),
+            images: Vec::new(),
+            memories: Vec::new(),
+            width: ci.width,
+            height: ci.height,
+            array_size: ci.array_size.max(1),
+            faces: ci.face_count,
+            mip_count: mips,
+            sample_count: ci.sample_count.max(1),
+            format,
+            fresh: true,
+            next_index: 0,
+            acquired: Default::default(),
+            last_released: None,
+        };
+        for _ in 0..3 {
+            let (image, memory) = unsafe { self.image(&info) }.map_err(|e| {
+                xlog!("swapchain image {}x{} x{layers} ({format:?}) failed: {e:?}", ci.width, ci.height);
+                xr::Result::ERROR_RUNTIME_FAILURE
+            })?;
+            sc.images.push(image);
+            sc.memories.push(memory);
+        }
+        xlog!(
+            "swapchain {}x{} array {layers} mips {mips} samples {} format {} usage {:?}{}",
+            ci.width,
+            ci.height,
+            ci.sample_count,
+            format.as_raw(),
+            u,
+            if view_formats.is_empty() { String::new() } else { format!(", mutable, view formats {view_formats:?}") }
+        );
+        Ok(sc)
+    }
+
+    /// Swapchain images are handed to the app in the attachment layout: put
+    /// there at the first xrAcquireSwapchainImage, which may use its queue
+    /// (xrCreateSwapchain may not).
+    pub fn first_use(&self, sc: &mut SwapchainData) -> Result<(), xr::Result> {
+        if !sc.fresh {
+            return Ok(());
+        }
+        let (aspect_mask, layout) = if !is_depth(sc.format) {
+            (vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        } else if has_stencil(sc.format) {
+            (vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        } else {
+            (vk::ImageAspectFlags::DEPTH, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        };
+        let barriers: Vec<vk::ImageMemoryBarrier> = sc
+            .images
+            .iter()
+            .map(|&image| {
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(layout)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask,
+                        base_mip_level: 0,
+                        level_count: vk::REMAINING_MIP_LEVELS,
+                        base_array_layer: 0,
+                        layer_count: vk::REMAINING_ARRAY_LAYERS,
+                    })
+            })
+            .collect();
         unsafe {
-            for _ in 0..3 {
-                let img = d.create_image(&info, None).map_err(|e| {
-                    xlog!("vkCreateImage failed: {e:?}");
-                    xr::Result::ERROR_RUNTIME_FAILURE
-                })?;
-                let req = d.get_image_memory_requirements(img);
-                let ty = self
-                    .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-                    .ok_or(xr::Result::ERROR_RUNTIME_FAILURE)?;
-                let mem = d
-                    .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)
-                    .map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?;
-                d.bind_image_memory(img, mem, 0).map_err(|_| xr::Result::ERROR_RUNTIME_FAILURE)?;
-                images.push(img);
-                memories.push(mem);
-            }
-            // Swapchain images are handed to the app in the attachment layout.
-            let (aspect, layout) = if depth {
-                let mut a = vk::ImageAspectFlags::DEPTH;
-                if has_stencil(format) {
-                    a |= vk::ImageAspectFlags::STENCIL;
-                }
-                (a, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-            } else {
-                (vk::ImageAspectFlags::COLOR, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            };
-            let barriers: Vec<vk::ImageMemoryBarrier> = images
-                .iter()
-                .map(|&image| {
-                    vk::ImageMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::empty())
-                        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-                        .old_layout(vk::ImageLayout::UNDEFINED)
-                        .new_layout(layout)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(image)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: aspect,
-                            base_mip_level: 0,
-                            level_count: mips,
-                            base_array_layer: 0,
-                            layer_count: layers,
-                        })
-                })
-                .collect();
             self.run_once(|d, cmd| {
                 d.cmd_pipeline_barrier(
                     cmd,
@@ -1078,42 +1174,23 @@ impl SessionGfx {
                     &barriers,
                 );
             })
-            .map_err(|e| {
-                xlog!("swapchain layout transition failed: {e:?}");
-                xr::Result::ERROR_RUNTIME_FAILURE
-            })?;
         }
-        xlog!(
-            "swapchain {}x{} array {layers} mips {mips} samples {} format {} usage {:?}{}",
-            ci.width,
-            ci.height,
-            ci.sample_count,
-            format.as_raw(),
-            u,
-            if view_formats.is_empty() { String::new() } else { format!(", mutable, view formats {view_formats:?}") }
-        );
-        Ok(SwapchainData {
-            session,
-            device: self.device.clone(),
-            images,
-            memories,
-            width: ci.width,
-            height: ci.height,
-            faces: ci.face_count,
-            mip_count: mips,
-            sample_count: ci.sample_count.max(1),
-            format,
-            next_index: 0,
-            acquired: Default::default(),
-            last_released: None,
-        })
+        .map_err(|e| {
+            xlog!("swapchain layout transition failed: {e:?}");
+            xr::Result::ERROR_RUNTIME_FAILURE
+        })?;
+        sc.fresh = false;
+        Ok(())
     }
 
     /// A frame was submitted. Without a display there is nothing to show: the
     /// frame is counted, read back once for `XRMIMIC_CAPTURE`, and read back
     /// for the control API's pictures (`/v1/capture/eyes`; `/v1/capture/window`
     /// gives the same eyes, or their depth as greys while the Depth view is on).
+    /// `started`: when the frame did (xrWaitFrame); it answers the captures
+    /// asked for before that, or all of them while frames are held.
     #[cfg(not(windows))]
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &mut self,
         eyes: &[EyeSource],
@@ -1122,22 +1199,24 @@ impl SessionGfx {
         depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
         _blend: crate::shared::FrameBlend,
         frame: u64,
+        started: i64,
     ) {
         #[cfg(target_os = "linux")]
         if let Some(hub) = self.hub.as_mut() {
             let flipped = self.shared.depth_flip.load(std::sync::atomic::Ordering::Relaxed);
-            hub.submit(eyes, _views, _quads, depths, _blend, flipped);
+            hub.submit(eyes, _views, _quads, depths, _blend, flipped, started);
         }
-        self.shared.slot.lock().unwrap().frames += 1;
+        {
+            let mut slot = self.shared.slot.lock().unwrap();
+            slot.frames += 1;
+            slot.started = started; // also without a hub
+        }
         // The headset window, when it is up, answers the control API (the
-        // eyes only if it has them, through the hub).
+        // eyes only once it has them open).
         // (One still opening counts: the pictures wait for it.)
         let window = self.shared.window_up.load(std::sync::atomic::Ordering::SeqCst)
             || self.shared.window_coming.load(std::sync::atomic::Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
-        let eyes_shown = window && self.hub.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let eyes_shown = false;
+        let eyes_shown = self.shared.window_sees.load(std::sync::atomic::Ordering::SeqCst);
         if !window {
             // No window: the Depth view is the only one, for window pictures.
             let ask = std::mem::take(&mut *self.shared.window_request.lock().unwrap());
@@ -1147,29 +1226,18 @@ impl SessionGfx {
             *self.shared.window_state.lock().unwrap() =
                 Some(crate::shared::WindowState { window: false, hidden: true, depth: self.depth_view, ..Default::default() });
         }
-        let eye_waiting = if eyes_shown { Vec::new() } else { std::mem::take(&mut *self.shared.eye_requests.lock().unwrap()) };
-        let window_waiting = if window { Vec::new() } else { std::mem::take(&mut *self.shared.window_requests.lock().unwrap()) };
-        // A script holding the frames asks for pictures between them: keep
-        // this frame's (crate::headset answers from them while frames wait).
-        let keep = !window && crate::script::running();
-        if !eye_waiting.is_empty() || !window_waiting.is_empty() || keep {
+        let until = self.shared.answers_until(started);
+        let eyes_due = !eyes_shown && self.shared.eye_requests.any(until);
+        let window_due = !window && self.shared.window_requests.any(until);
+        // Captures while frames are held come between frames: keep this
+        // frame's pictures (crate::headset answers from them).
+        let keep = !eyes_shown && self.shared.may_hold();
+        let pictures = (eyes_due || window_due || keep).then(|| {
             let colour = unsafe { self.read_eyes(eyes) };
-            if keep {
-                if let Ok(c) = &colour {
-                    let picture = if self.depth_view { unsafe { self.read_depth_view(depths) }.unwrap_or_else(|_| c.clone()) } else { c.clone() };
-                    *self.shared.last_pictures.lock().unwrap() = Some((c.clone(), picture));
-                }
-            }
-            for tx in eye_waiting {
-                let _ = tx.send(colour.clone());
-            }
-            if !window_waiting.is_empty() {
-                let picture = if self.depth_view { unsafe { self.read_depth_view(depths) } } else { colour };
-                for tx in window_waiting {
-                    let _ = tx.send(picture.clone());
-                }
-            }
-        }
+            let picture = if self.depth_view { unsafe { self.read_depth_view(depths) } } else { colour.clone() };
+            (colour, picture)
+        });
+        self.shared.frame_ended(started, pictures, !eyes_shown, !window);
         let Some((path, at)) = &self.capture else { return };
         static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if frame != *at || eyes.is_empty() || TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1184,18 +1252,17 @@ impl SessionGfx {
     }
 
     /// One array layer's rectangle of an image, read back through a host
-    /// buffer (`texel` bytes per texel of `aspect`); the image is left in `layout`.
-    #[allow(clippy::too_many_arguments)]
+    /// buffer (`texel` bytes per texel of `aspect`), MSAA colour resolved
+    /// first; the image is left in `layout`.
     unsafe fn read_region(
         &self,
-        image: vk::Image,
-        layer: u32,
-        rect: xr::Rect2Di,
+        e: &EyeSource,
         layout: vk::ImageLayout,
         barrier_aspect: vk::ImageAspectFlags,
         aspect: vk::ImageAspectFlags,
         texel: u32,
     ) -> Result<Vec<u8>, String> {
+        let rect = e.rect;
         let (w, h) = (rect.extent.width.max(0) as u32, rect.extent.height.max(0) as u32);
         if w == 0 || h == 0 {
             return Err("empty image rectangle".into());
@@ -1219,16 +1286,23 @@ impl SessionGfx {
                 return Err(e.to_string());
             }
         };
+        let mut resolved = None;
         let result = (|| {
             d.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
-            let range = vk::ImageSubresourceRange {
-                aspect_mask: barrier_aspect,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: layer,
-                layer_count: 1,
-            };
-            let barrier = |from, to, src, dst| {
+            let layers = |base_array_layer| vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer, layer_count: 1 };
+            let extent = vk::Extent3D { width: w, height: h, depth: 1 };
+            if e.samples > 1 {
+                let info = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(e.format)
+                    .extent(extent)
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST);
+                resolved = Some(self.image(&info).map_err(|e| format!("the resolved picture: {e}"))?);
+            }
+            let barrier = |image, aspect_mask, base_array_layer, from, to, src, dst| {
                 vk::ImageMemoryBarrier::default()
                     .src_access_mask(src)
                     .dst_access_mask(dst)
@@ -1237,44 +1311,53 @@ impl SessionGfx {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(image)
-                    .subresource_range(range)
+                    .subresource_range(vk::ImageSubresourceRange { aspect_mask, base_mip_level: 0, level_count: 1, base_array_layer, layer_count: 1 })
             };
             let to_src = [barrier(
+                e.image,
+                barrier_aspect,
+                e.layer,
                 layout,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 vk::AccessFlags::MEMORY_WRITE,
                 vk::AccessFlags::TRANSFER_READ,
             )];
             let back = [barrier(
+                e.image,
+                barrier_aspect,
+                e.layer,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 layout,
                 vk::AccessFlags::TRANSFER_READ,
                 vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
             )];
-            let region = vk::BufferImageCopy {
-                buffer_offset: 0,
-                buffer_row_length: 0,
-                buffer_image_height: 0,
-                image_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: aspect,
-                    mip_level: 0,
-                    base_array_layer: layer,
-                    layer_count: 1,
-                },
-                image_offset: vk::Offset3D { x: rect.offset.x, y: rect.offset.y, z: 0 },
-                image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
-            };
+            let offset = vk::Offset3D { x: rect.offset.x, y: rect.offset.y, z: 0 };
+            let transfer = vk::PipelineStageFlags::TRANSFER;
             self.run_once(|d, cmd| {
-                d.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::ALL_COMMANDS,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &to_src,
-                );
-                d.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, transfer, vk::DependencyFlags::empty(), &[], &[], &to_src);
+                // Where the texels are read from: (image, layer, offset).
+                let (from, from_layer, from_offset) = match resolved {
+                    Some((image, _)) => {
+                        let (src, dst) = (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                        let (read, write) = (vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::TRANSFER_WRITE);
+                        let new = [barrier(image, aspect, 0, vk::ImageLayout::UNDEFINED, dst, vk::AccessFlags::empty(), write)];
+                        d.cmd_pipeline_barrier(cmd, transfer, transfer, vk::DependencyFlags::empty(), &[], &[], &new);
+                        let whole = vk::ImageResolve {
+                            src_subresource: layers(e.layer),
+                            src_offset: offset,
+                            dst_subresource: layers(0),
+                            dst_offset: vk::Offset3D::default(),
+                            extent,
+                        };
+                        d.cmd_resolve_image(cmd, e.image, src, image, dst, &[whole]);
+                        let done = [barrier(image, aspect, 0, dst, src, write, read)];
+                        d.cmd_pipeline_barrier(cmd, transfer, transfer, vk::DependencyFlags::empty(), &[], &[], &done);
+                        (image, 0, vk::Offset3D::default())
+                    }
+                    None => (e.image, e.layer, offset),
+                };
+                let region = vk::BufferImageCopy { image_subresource: layers(from_layer), image_offset: from_offset, image_extent: extent, ..Default::default() };
+                d.cmd_copy_image_to_buffer(cmd, from, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
                 d.cmd_pipeline_barrier(
                     cmd,
                     vk::PipelineStageFlags::TRANSFER,
@@ -1291,6 +1374,10 @@ impl SessionGfx {
             d.unmap_memory(mem);
             Ok(data)
         })();
+        if let Some((i, m)) = resolved {
+            d.destroy_image(i, None);
+            d.free_memory(m, None);
+        }
         d.destroy_buffer(buf, None);
         d.free_memory(mem, None);
         result
@@ -1299,22 +1386,17 @@ impl SessionGfx {
     /// The projection layer's eyes side by side (BGRA, top row first).
     unsafe fn read_eyes(&self, eyes: &[EyeSource]) -> Result<crate::shared::Image, String> {
         if eyes.is_empty() {
-            return Err("the frame has no projection layer".into());
+            return Err(crate::shared::NO_PROJECTION.into());
         }
         // Quad views: only the context views (the first two) are pictured.
         let eyes = &eyes[..eyes.len().min(2)];
-        if eyes.iter().any(|e| e.samples > 1) {
-            return Err("MSAA eyes are not resolved on Linux".into());
-        }
         let eye_w = eyes.iter().map(|e| e.rect.extent.width as usize).max().unwrap_or(1);
         let eye_h = eyes.iter().map(|e| e.rect.extent.height as usize).max().unwrap_or(1);
         let w = eye_w * 2;
         let mut px = vec![0u8; w * eye_h * 4];
         for (i, e) in eyes.iter().take(2).enumerate() {
             let data = self.read_region(
-                e.image,
-                e.layer,
-                e.rect,
+                e,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::ImageAspectFlags::COLOR,
                 vk::ImageAspectFlags::COLOR,
@@ -1342,9 +1424,10 @@ impl SessionGfx {
         depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
     ) -> Result<crate::shared::Image, String> {
         use xrmimic_core::math::{depth_distance, depth_shade};
-        let eyes: Vec<_> = depths.iter().filter(|(v, _, _)| *v < 2).collect();
+        // Resolving MSAA depth would need a shader.
+        let eyes: Vec<_> = depths.iter().filter(|(v, e, _)| *v < 2 && e.samples <= 1).collect();
         if eyes.is_empty() {
-            return Err("the frame has no depth (XR_KHR_composition_layer_depth)".into());
+            return Err("the frame has no single-sample depth (XR_KHR_composition_layer_depth)".into());
         }
         let eye_w = eyes.iter().map(|(_, e, _)| e.rect.extent.width as usize).max().unwrap_or(1);
         let eye_h = eyes.iter().map(|(_, e, _)| e.rect.extent.height as usize).max().unwrap_or(1);
@@ -1358,9 +1441,7 @@ impl SessionGfx {
                 vk::ImageAspectFlags::DEPTH
             };
             let data = self.read_region(
-                e.image,
-                e.layer,
-                e.rect,
+                e,
                 vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                 barrier_aspect,
                 vk::ImageAspectFlags::DEPTH,

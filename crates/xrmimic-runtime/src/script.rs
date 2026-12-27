@@ -553,13 +553,7 @@ fn picture(ctx: &Rc<RefCell<Ctx>>, window: bool) -> R<Arc<crate::shared::Image>>
     let timeout = Duration::from_secs(10);
     let what = if window { "capture_window" } else { "capture" };
     let take = || control::capture(window, timeout).map_err(|e| err(format!("{what}: {}", e.message())));
-    let mut img = take()?;
-    if held {
-        // The first answer may come from a window pass that began before the
-        // last frame ended; the second is from a later pass, so of that frame.
-        img = take()?;
-    }
-    let img = Arc::new(img);
+    let img = Arc::new(take()?);
     ctx.borrow_mut().capture[which] = Some((frame, img.clone()));
     Ok(img)
 }

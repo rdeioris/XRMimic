@@ -851,6 +851,9 @@ pub unsafe extern "system" fn create_action_space(
             Some(a) if a.ty != xr::ActionType::POSE_INPUT => return xr::Result::ERROR_ACTION_TYPE_MISMATCH,
             _ => {}
         }
+        if !crate::api::pose_ok(&info.pose_in_action_space) {
+            return xr::Result::ERROR_POSE_INVALID;
+        }
         let id = rt.new_handle();
         rt.spaces.insert(
             id,

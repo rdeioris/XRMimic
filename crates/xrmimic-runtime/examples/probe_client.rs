@@ -54,6 +54,8 @@
 //!
 //! Depth (XR_KHR_composition_layer_depth): each eye's top half at 1 m, its
 //! bottom half at 4 m (0.1..100 m, ordinary Z), for the Depth view.
+//!
+//! PROBE_NO_LAYER=<n>: from its n-th frame on it submits no layer.
 
 fn main() {
     let code = unsafe { run() };
@@ -142,6 +144,7 @@ unsafe fn run() -> i32 {
     use xrmimic_core::math::{depth_value, Pose, Quat, Vec3};
 
     let args: Vec<String> = std::env::args().collect();
+    let no_layer: u64 = std::env::var("PROBE_NO_LAYER").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
     let max_frames: Option<u64> = args.iter().position(|a| a == "frames").and_then(|i| args.get(i + 1)?.parse().ok());
 
     // ------------------------------------------------ loader negotiation
@@ -1035,7 +1038,7 @@ unsafe fn run() -> i32 {
             next: std::ptr::null(),
             display_time: time,
             environment_blend_mode: xr::EnvironmentBlendMode::OPAQUE,
-            layer_count: if fs.should_render.into() { 1 } else { 0 },
+            layer_count: if fs.should_render.into() && frames < no_layer { 1 } else { 0 },
             layers: layers.as_ptr(),
         };
         check!(end_frame(session, &fei));
