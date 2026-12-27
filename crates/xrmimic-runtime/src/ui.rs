@@ -9,9 +9,9 @@
 //! head and controllers; the test hooks (`XRMIMIC_TEST_*`) and the control
 //! API drive it.
 
-use crate::shared::Shared;
+use crate::shared::{Mutex, Shared};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use xrmimic_core::sim::SimState;
 
 enum Shown {

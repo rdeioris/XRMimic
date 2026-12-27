@@ -8,9 +8,10 @@
 //! XRMIMIC_PASSTHROUGH_VIDEO=<file> plays a video file instead, in a loop at
 //! its own speed (any format Media Foundation reads: MP4, MOV, WMV, ...).
 
+use crate::shared::Mutex;
 use crate::xlog;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 // Where pictures come from: Media Foundation on Windows; Linux has no
 // camera yet (the simulated room only).
@@ -21,8 +22,8 @@ use mf as platform;
 #[cfg(not(windows))]
 mod platform {
     use super::{Choice, State};
+    use crate::shared::Mutex;
     use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
 
     pub fn run(_choice: &Choice, _stop: &AtomicBool, _state: &Mutex<State>) -> Result<(), String> {
         Err("passthrough cameras are not supported on this platform".into())
