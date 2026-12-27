@@ -13,16 +13,17 @@
 //! read from those images here.
 
 use crate::control::{ControlledSession, SessionInfo};
-use crate::headset::{FrameGate, FrameTarget, Headset, HeadsetControl, HeadsetOptions, LocalHeadset};
+use crate::headset::{FrameGate, FrameTarget, Headset, HeadsetControl, HeadsetOptions, LastControl, LocalHeadset};
 #[cfg(windows)]
 use crate::pipe::server::{close, ClientProcess, Listener};
 #[cfg(unix)]
 use crate::pipe::unix::{FdStore, Listener};
 use crate::pipe::{recv, send, Hello, Push, Reply, Request, Role, Stream, UserState, PROTOCOL};
+use crate::shared::Mutex;
 use crate::xlog;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A session the server runs a headset for.
@@ -85,6 +86,8 @@ struct Client {
     #[cfg(windows)]
     process: ClientProcess,
     sessions: Mutex<HashMap<u64, Arc<ServerSession>>>,
+    /// Its newest session's control: the next one keeps its user.
+    last: LastControl,
     gone: AtomicBool,
 }
 
@@ -105,6 +108,7 @@ fn user_state(s: &ServerSession) -> UserState {
 
 /// Serve until the process is stopped. Returns a process exit code.
 pub fn run() -> i32 {
+    crate::log::panics();
     crate::remote::IS_SERVER.store(true, Ordering::SeqCst);
     let path = crate::pipe::pipe_path();
     xlog!("xrmimic-server on {path}");
@@ -150,6 +154,7 @@ fn serve(mut conn: Stream, pid: u32, clients: &Mutex<HashMap<u64, Arc<Client>>>)
                     #[cfg(windows)]
                     process: ClientProcess::open(pid)?,
                     sessions: Mutex::new(HashMap::new()),
+                    last: Mutex::new(None),
                     gone: AtomicBool::new(false),
                 });
                 c.insert(hello.client, new.clone());
@@ -161,18 +166,23 @@ fn serve(mut conn: Stream, pid: u32, clients: &Mutex<HashMap<u64, Arc<Client>>>)
         Role::Requests => {
             xlog!("server: app process {pid} connected");
             let r = requests(&mut conn, &client);
-            // The app is gone (or broke the protocol): end its sessions.
-            client.gone.store(true, Ordering::SeqCst);
-            let sessions: Vec<_> = client.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
-            for s in sessions {
-                end_session(&s);
-            }
+            disconnected(&client);
             clients.lock().unwrap().remove(&hello.client);
             xlog!("server: app process {pid} disconnected");
             r
         }
         Role::Pushes => pushes(&mut conn, &client),
     }
+}
+
+/// The app is gone (or broke the protocol): end its sessions, forget its user.
+fn disconnected(client: &Client) {
+    client.gone.store(true, Ordering::SeqCst);
+    let sessions: Vec<_> = client.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
+    for s in sessions {
+        end_session(&s);
+    }
+    crate::headset::forget_app(&client.last);
 }
 
 fn requests(conn: &mut Stream, client: &Client) -> std::io::Result<()> {
@@ -225,8 +235,13 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
             {
                 target.slot.lock().unwrap().uuid = uuid;
             }
-            let options = HeadsetOptions { app_name: app_name.clone(), hands, depth_flip, depth_flip_auto };
-            let headset = LocalHeadset::start(target.clone(), luid, options, crate::time::now_ns());
+            let options = HeadsetOptions {
+                app_name: app_name.clone(),
+                hands,
+                depth_flip,
+                depth_flip_auto,
+            };
+            let headset = LocalHeadset::start(target.clone(), luid, options, &client.last, crate::time::now_ns());
             let clock = (headset.stepped(), headset.period_ns());
             let s = Arc::new(ServerSession {
                 id,
@@ -267,12 +282,15 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
         Request::Frame { session: id, mut slot, frame, shown } => {
             let Some(s) = session(client, id) else { return no_session(id) };
             #[cfg(windows)]
-            if let Err(e) = take_handles(&s, client, &mut slot) {
-                return Reply::Error { message: format!("frame handles: {e}") };
-            }
+            let taken = take_handles(&s, client, &mut slot).map_err(|e| format!("frame handles: {e}"));
             #[cfg(unix)]
-            if let Err(e) = s.fds.lock().unwrap().take(&mut slot, fds) {
-                return Reply::Error { message: e };
+            let taken = s.fds.lock().unwrap().take(&mut slot, fds);
+            if let Err(message) = taken {
+                // Not shown: captures say so, instead of the frame before.
+                s.target.slot.lock().unwrap().blank(slot.started, &message);
+                #[cfg(target_os = "linux")]
+                answer_pictures(&s);
+                return Reply::Error { message };
             }
             *s.target.slot.lock().unwrap() = slot;
             #[cfg(target_os = "linux")]
@@ -332,7 +350,7 @@ fn no_session(id: u64) -> Reply {
 
 fn end_session(s: &ServerSession) {
     s.ended.store(true, Ordering::SeqCst);
-    crate::control::unregister(s.id);
+    crate::control::unregister(s.id, s.control.states());
     let stop = s.headset.lock().unwrap().shutdown();
     if let Some(stop) = stop {
         stop();
@@ -433,16 +451,20 @@ fn answer_pictures(s: &ServerSession) {
     *shared.window_request.lock().unwrap() = Default::default();
     *shared.window_state.lock().unwrap() =
         Some(crate::shared::WindowState { window: false, hidden: true, no_depth: true, ..Default::default() });
-    let eyes = std::mem::take(&mut *shared.eye_requests.lock().unwrap());
-    let window = std::mem::take(&mut *shared.window_requests.lock().unwrap());
-    // A script holding the frames asks for pictures between them: keep
-    // this frame's (crate::headset answers from them while frames wait).
-    let keep = crate::script::running();
-    if eyes.is_empty() && window.is_empty() && !keep {
+    // Captures while frames are held come between frames: keep this frame's
+    // pictures (crate::headset answers from them).
+    let keep = shared.may_hold();
+    let slot = shared.slot.lock().unwrap().clone();
+    let until = shared.answers_until(slot.started);
+    let due = shared.eye_requests.any(until) || shared.window_requests.any(until);
+    if !due && !keep {
+        shared.frame_ended(slot.started, None, true, true);
         return;
     }
-    let slot = shared.slot.lock().unwrap().clone();
-    let picture = (|| -> Result<crate::shared::Image, String> {
+    let picture = (|| -> crate::shared::Picture {
+        if let Some(why) = &slot.no_picture {
+            return Err(why.clone());
+        }
         if slot.generation == 0 {
             return Err("the app sends no frames to the server (no frame hub)".into());
         }
@@ -454,13 +476,128 @@ fn answer_pictures(s: &ServerSession) {
         }
         let r = reader.as_mut().unwrap();
         unsafe { r.canvas.open(&slot) };
-        r.canvas.wait_eyes(slot.latest_value, Duration::from_secs(2))?;
-        r.canvas.read_eyes(slot.latest)
+        // (The app waits for this frame's reply: it overwrites nothing.)
+        r.canvas.read_eyes(&slot, shared)?.ok_or_else(|| "the frame was overwritten".to_string())
     })();
-    if let (true, Ok(p)) = (keep, &picture) {
-        *shared.last_pictures.lock().unwrap() = Some((p.clone(), p.clone()));
+    shared.frame_ended(slot.started, Some((picture.clone(), picture)), true, true);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A session would open the headset window here: the test is skipped.
+    fn display() -> bool {
+        let found = ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()));
+        if found {
+            eprintln!("a display: skipped (it would open the headset window)");
+        }
+        found
     }
-    for tx in eyes.into_iter().chain(window) {
-        let _ = tx.send(picture.clone());
+
+    fn client() -> Client {
+        Client { sessions: Default::default(), last: Mutex::new(None), gone: AtomicBool::new(false) }
+    }
+
+    fn start(client: &Client) -> u64 {
+        let start = Request::StartSession {
+            app_name: "test".into(),
+            hands: false,
+            depth_flip: false,
+            depth_flip_auto: false,
+            luid: (0, 0),
+            uuid: [0; 16],
+            test_env: Vec::new(),
+        };
+        let Reply::Started { session, .. } = handle(start, client, Vec::new()) else { panic!("not started") };
+        session
+    }
+
+    fn end(client: &Client, session: u64) {
+        handle(Request::EndSession { session }, client, Vec::new());
+    }
+
+    /// Two apps on one server: each one's next session has its own user.
+    #[test]
+    fn an_app_starts_again_with_its_own_user() {
+        let _one = crate::session_tests::one();
+        if display() {
+            return;
+        }
+        let api = |op: &str, body| crate::control::call(op, &body).unwrap_or_else(|e| panic!("{op}: {}", e.message()));
+        let now = || {
+            let s = api("state", json!({}))["session"].take();
+            (s["user"]["head"]["position"][0].as_f64().unwrap(), s["presence"] == true, s["clock"]["paused"] == true)
+        };
+        let (a, b) = (client(), client());
+        let id = start(&a);
+        api("head", json!({ "position": [1.0, 1.6, 0.0] }));
+        end(&a, id);
+        let id_b = start(&b);
+        assert_eq!(now(), (0.0, true, false), "another app's first session");
+        api("head", json!({ "position": [5.0, 1.6, 0.0] }));
+        api("presence", json!({ "present": false }));
+        api("clock", json!({ "paused": true }));
+        api("keys", json!({ "down": "w" }));
+        let id = start(&a);
+        assert_eq!(now(), (1.0, true, false), "as this app left them");
+        assert_eq!(api("keys", json!({}))["held"], json!([]));
+        end(&a, id);
+        assert_eq!(api("keys", json!({}))["held"], json!(["w"]), "the running session keeps its keys");
+        end(&b, id_b);
+        let id_b = start(&b);
+        assert_eq!(now(), (5.0, false, true));
+        assert_eq!(api("keys", json!({}))["held"], json!(["w"]));
+        end(&b, id_b);
+    }
+
+    /// Requests between sessions change the user the app's next one starts
+    /// with: with the app gone there is none, and they say so.
+    #[test]
+    fn an_app_gone_leaves_no_user_to_change() {
+        let _one = crate::session_tests::one();
+        if display() {
+            return;
+        }
+        let presence = || crate::control::call("presence", &json!({ "present": false })).map_err(|e| e.status);
+        let clock = || crate::control::call("clock", &json!({ "paused": true })).map_err(|e| e.status);
+        let (a, b) = (client(), client());
+        let id = start(&a);
+        end(&a, id);
+        let id = start(&b);
+        end(&b, id);
+        disconnected(&a);
+        assert!(presence().is_ok() && clock().is_ok(), "the app with the newest session is still there");
+        disconnected(&b);
+        assert_eq!((presence().err(), clock().err()), (Some(409), Some(409)));
+    }
+
+    /// A frame whose descriptors do not come: a held capture gives the
+    /// reason, not the frame before.
+    #[test]
+    fn a_frame_not_taken_is_not_the_one_before() {
+        let _one = crate::session_tests::one();
+        if display() {
+            return;
+        }
+        let client = client();
+        let id = start(&client);
+        let s = session(&client, id).unwrap();
+        for _ in 0..5000 {
+            if !s.target.window_coming.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = Ok(crate::shared::Image { width: 1, height: 1, bgra: vec![0; 4] });
+        s.target.frame_ended(1, Some((before.clone(), before)), true, true);
+        s.gate.set_paused(true);
+        let slot = crate::gfx::Slot { generation: 1, started: 2, handles: vec![crate::vk::Handle { fd: 9, ..Default::default() }], ..Default::default() };
+        let reply = handle(Request::Frame { session: id, slot, frame: 1, shown: 1 }, &client, Vec::new());
+        assert!(matches!(reply, Reply::Error { .. }));
+        let eyes = s.control.capture_eyes(Duration::from_millis(1));
+        end(&client, id);
+        assert!(eyes.as_ref().is_err_and(|e| e.contains("missing")), "{:?}", eyes.err());
     }
 }

@@ -233,7 +233,7 @@ unsafe fn run() -> i32 {
     let end_frame = func!(inst, "xrEndFrame", xr::pfn::EndFrame);
     let locate_views = func!(inst, "xrLocateViews", xr::pfn::LocateViews);
     let enum_blend = func!(inst, "xrEnumerateEnvironmentBlendModes", xr::pfn::EnumerateEnvironmentBlendModes);
-    let get_mask = func!(inst, "xrGetVisibilityMaskKHR", xr::pfn::GetVisibilityMaskKHR);
+    let get_mask = mask_mode.then(|| func!(inst, "xrGetVisibilityMaskKHR", xr::pfn::GetVisibilityMaskKHR));
 
     let sgi = xr::SystemGetInfo {
         ty: xr::SystemGetInfo::TYPE,
@@ -323,7 +323,7 @@ unsafe fn run() -> i32 {
     check!(create_ref_space(session, &rsci, &mut local));
     // `mask`: each eye's visible outline, as the runtime gives it (tangents).
     let mut outlines: Vec<Vec<xr::Vector2f>> = Vec::new();
-    if mask_mode {
+    if let Some(get_mask) = get_mask {
         for e in 0..2u32 {
             let mut m: xr::VisibilityMaskKHR = std::mem::zeroed();
             m.ty = xr::VisibilityMaskKHR::TYPE;

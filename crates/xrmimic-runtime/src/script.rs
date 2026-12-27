@@ -16,6 +16,7 @@
 //! - the user: `head(#{position, yaw, pitch})`, `eyes(#{yaw, pitch})`,
 //!   `presence(bool)`, `controller("right", #{trigger: 0.7, a: true})`,
 //!   `release("right")`, `put("left", #{position, orientation} | ())`,
+//!   `session("IDLE")` (how far the session may go), `recenter()`,
 //!   `hands(bool)`, `device("index" | "ipd_mm=70" | #{...})`, `set_user(#{...})`
 //!   (exact values, as recordings write them); over frames: `turn(#{yaw,
 //!   pitch}, frames)`, `walk([dx, dy, dz], frames)`;
@@ -40,6 +41,7 @@
 //! with 0 (passed) or 1.
 
 use crate::control::{self, ApiError};
+use crate::shared::Mutex;
 use crate::xlog;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext, FLOAT, INT};
 use serde_json::{json, Value};
@@ -47,7 +49,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{LEFT, RIGHT};
 
@@ -57,6 +59,20 @@ type R<T> = Result<T, Box<EvalAltResult>>;
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 /// A script runs (one at a time).
 static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Held by the script's thread: however the thread ends, no script runs then,
+/// and one that panicked lets go of the clock (run() did not get to it).
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            release_clock();
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The running script is asked to stop (crate::script::cancel).
 static CANCEL: AtomicBool = AtomicBool::new(false);
 static LAST_REPORT: Mutex<Option<Value>> = Mutex::new(None);
@@ -86,6 +102,7 @@ pub fn session_started() {
         control::pin_module();
         let _ = std::thread::Builder::new().name("xrmimic-script".into()).spawn(move || {
             RUNNING.store(true, Ordering::SeqCst);
+            let running = Running;
             let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()));
             let report = run(&path.display().to_string(), source, path.parent().map(Path::to_path_buf));
             finish(&report);
@@ -95,7 +112,7 @@ pub fn session_started() {
                     xlog!("script: cannot write the report to {}: {e}", Path::new(&out).display());
                 }
             }
-            RUNNING.store(false, Ordering::SeqCst);
+            drop(running);
             if std::env::var("XRMIMIC_SCRIPT_EXIT").is_ok_and(|v| !v.is_empty() && v != "0") {
                 exit_after(report["passed"].as_bool().unwrap_or(false));
             }
@@ -154,9 +171,10 @@ pub fn run_request(body: &Value) -> Result<Value, ApiError> {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("xrmimic-script".into()).spawn(move || {
+        let running = Running;
         let report = run(&name, Ok(source), base);
         finish(&report);
-        RUNNING.store(false, Ordering::SeqCst);
+        drop(running);
         let _ = tx.send(report);
     });
     if let Err(e) = spawned {
@@ -308,13 +326,13 @@ fn settle() {
 }
 
 fn release_clock() {
-    if let Some(s) = control::current() {
-        if let Some(g) = s.gate() {
-            g.set_paused(false);
-        }
-        if let Some(c) = s.control() {
-            c.set_stepped(env_stepped());
-        }
+    let session = control::current();
+    // Between sessions: the clock the next one starts with.
+    if let Some(g) = session.as_ref().and_then(|s| s.gate()).or_else(crate::headset::last_gate) {
+        g.set_paused(false);
+    }
+    if let Some(c) = session.and_then(|s| s.control()).or_else(crate::headset::last_control) {
+        c.set_stepped(env_stepped());
     }
 }
 
@@ -536,9 +554,11 @@ fn near(a: &Dynamic, b: &Dynamic, tol: f64) -> R<bool> {
 /// the last frame it ended while the clock is held, else of the next frame.
 fn picture(ctx: &Rc<RefCell<Ctx>>, window: bool) -> R<Arc<crate::shared::Image>> {
     let held = ctx.borrow().held;
-    // No frame ended yet (a session just FOCUSED): with the clock held none
-    // ever would, so let the first one through.
-    if held && frame_now() == 0 && control::current().is_some() {
+    // No picture yet (a session's first frame is not shown): with the clock held
+    // none ever would come, so let its first two frames through. One in standby
+    // makes none, and an app that draws nothing is not stepped again and again.
+    let first = |i: control::SessionInfo| i.state != "IDLE" && i.shown == 0 && i.frame < 2;
+    while held && control::current().and_then(|s| s.info()).is_some_and(first) {
         step_held(1)?;
     }
     let frame = frame_now();
@@ -553,13 +573,7 @@ fn picture(ctx: &Rc<RefCell<Ctx>>, window: bool) -> R<Arc<crate::shared::Image>>
     let timeout = Duration::from_secs(10);
     let what = if window { "capture_window" } else { "capture" };
     let take = || control::capture(window, timeout).map_err(|e| err(format!("{what}: {}", e.message())));
-    let mut img = take()?;
-    if held {
-        // The first answer may come from a window pass that began before the
-        // last frame ended; the second is from a later pass, so of that frame.
-        img = take()?;
-    }
-    let img = Arc::new(img);
+    let img = Arc::new(take()?);
     ctx.borrow_mut().capture[which] = Some((frame, img.clone()));
     Ok(img)
 }
@@ -697,6 +711,9 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
     e.register_fn("head", |m: Map| -> R<()> { api("head", to_json(&Dynamic::from_map(m))?).map(|_| ()) });
     e.register_fn("eyes", |m: Map| -> R<()> { api("eyes", to_json(&Dynamic::from_map(m))?).map(|_| ()) });
     e.register_fn("presence", |on: bool| -> R<()> { api("presence", json!({ "present": on })).map(|_| ()) });
+    e.register_fn("session", |limit: &str| -> R<()> { api("session", json!({ "limit": limit })).map(|_| ()) });
+    e.register_fn("recenter", || -> R<()> { api("recenter", json!({})).map(|_| ()) });
+    e.register_fn("recenter", |m: Map| -> R<()> { api("recenter", to_json(&Dynamic::from_map(m))?).map(|_| ()) });
     e.register_fn("controller", |hand: &str, m: Map| -> R<()> {
         let input = to_json(&Dynamic::from_map(m))?;
         api(&format!("controller/{}", hand_name(hand)?), json!({ "input": input })).map(|_| ())

@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, CStr};
 use xr::Handle as _;
 use xrmimic_core::math::{Fov, Pose, Quat, Vec3};
+use xrmimic_core::sim::{SessionLimit, SimState};
 
 pub const SYSTEM_ID: u64 = 0x5153_494d; // "QSIM"
 
@@ -32,7 +33,7 @@ pub fn extensions() -> Vec<(&'static str, u32)> {
     // app may ask for what it read before at a later instance (Chrome on
     // Linux makes one per session and keeps its first list, so a switch to a
     // preset without hand tracking had the loader refuse its next session).
-    static OFFERED: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+    static OFFERED: crate::shared::Mutex<Vec<(&'static str, u32)>> = crate::shared::Mutex::new(Vec::new());
     let mut offered = OFFERED.lock().unwrap();
     for e in offered.iter() {
         if !v.iter().any(|(n, _)| n == &e.0) {
@@ -70,6 +71,7 @@ pub unsafe fn fill<T: Copy>(capacity: u32, count: *mut u32, out: *mut T, items: 
     if (capacity as usize) < items.len() {
         return xr::Result::ERROR_SIZE_INSUFFICIENT;
     }
+    crate::needs!(out);
     std::ptr::copy_nonoverlapping(items.as_ptr(), out, items.len());
     xr::Result::SUCCESS
 }
@@ -91,6 +93,26 @@ pub fn from_xr(p: &xr::Posef) -> Pose {
         Quat { x: p.orientation.x, y: p.orientation.y, z: p.orientation.z, w: p.orientation.w }.normalized(),
         Vec3::new(p.position.x, p.position.y, p.position.z),
     )
+}
+
+/// A pose xrEndFrame and the space functions may take: numbers, the
+/// orientation a unit quaternion within the 1% the specification allows.
+pub fn pose_ok(p: &xr::Posef) -> bool {
+    let (q, v) = (p.orientation, p.position);
+    let norm = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+    (norm - 1.0).abs() <= 0.01 && (v.x + v.y + v.z).is_finite()
+}
+
+/// What is wrong with a sub-image of a `width` x `height` swapchain of
+/// `layers` array layers (faces counted), if anything.
+fn sub_image_error(width: u32, height: u32, layers: u32, sub: &xr::SwapchainSubImage) -> Option<xr::Result> {
+    if sub.image_array_index >= layers {
+        return Some(xr::Result::ERROR_VALIDATION_FAILURE);
+    }
+    let r = sub.image_rect;
+    let inside = |at: i32, size: i32, whole: u32| at >= 0 && size >= 0 && at as u32 + size as u32 <= whole;
+    let ok = inside(r.offset.x, r.extent.width, width) && inside(r.offset.y, r.extent.height, height);
+    (!ok).then_some(xr::Result::ERROR_SWAPCHAIN_RECT_INVALID)
 }
 
 fn fov_xr(f: Fov) -> xr::Fovf {
@@ -124,6 +146,7 @@ pub unsafe extern "system" fn enumerate_api_layers(
     _props: *mut xr::ApiLayerProperties,
 ) -> xr::Result {
     crate::traced!("xrEnumerateApiLayerProperties", [_capacity, count, _props], || {
+        crate::needs!(count);
         *count = 0;
         xr::Result::SUCCESS
     })
@@ -136,6 +159,7 @@ pub unsafe extern "system" fn enumerate_extensions(
     props: *mut xr::ExtensionProperties,
 ) -> xr::Result {
     crate::traced!("xrEnumerateInstanceExtensionProperties", [layer, capacity, count, props], || {
+        crate::needs!(count);
         let exts = extensions();
         if !layer.is_null() {
             return xr::Result::ERROR_API_LAYER_NOT_PRESENT;
@@ -147,6 +171,7 @@ pub unsafe extern "system" fn enumerate_extensions(
         if (capacity as usize) < exts.len() {
             return xr::Result::ERROR_SIZE_INSUFFICIENT;
         }
+        crate::needs!(props);
         for (i, (name, ver)) in exts.iter().enumerate() {
             let p = &mut *props.add(i);
             write_str(&mut p.extension_name, name);
@@ -161,6 +186,8 @@ pub unsafe extern "system" fn create_instance(
     out: *mut xr::Instance,
 ) -> xr::Result {
     crate::traced!("xrCreateInstance", [info, out], || {
+        crate::needs!(info, out);
+        crate::log::panics();
         // The control API runs where the headset does (xrmimic-server's, with XRMIMIC_SERVER).
         if !crate::remote::wanted() {
             crate::control::start_once();
@@ -171,6 +198,7 @@ pub unsafe extern "system" fn create_instance(
         let supported = extensions();
         let mut exts = Vec::new();
         for i in 0..info.enabled_extension_count as usize {
+            crate::needs!(info.enabled_extension_names, *info.enabled_extension_names.add(i));
             let e = CStr::from_ptr(*info.enabled_extension_names.add(i)).to_string_lossy().into_owned();
             if !supported.iter().any(|(n, _)| *n == e) {
                 xlog!("xrCreateInstance: app wants unsupported extension {e}");
@@ -193,8 +221,10 @@ pub unsafe extern "system" fn create_instance(
             InstanceData {
                 events: VecDeque::new(),
                 app_name: app,
+                api_version: api,
                 engine,
                 extensions: exts,
+                requirements_asked: false,
                 suggested: HashMap::new(),
                 dpad: HashMap::new(),
             },
@@ -210,7 +240,9 @@ pub unsafe extern "system" fn destroy_instance(instance: xr::Instance) -> xr::Re
         if !rt.instances.contains_key(&instance.into_raw()) {
             return xr::Result::ERROR_HANDLE_INVALID;
         }
-        rt.drop_instance(instance.into_raw());
+        let stops = rt.drop_instance(instance.into_raw());
+        drop(rt);
+        stop_headsets(stops);
         for (name, n) in crate::log::counts() {
             xlog!("  calls {name}: {n}");
         }
@@ -218,11 +250,21 @@ pub unsafe extern "system" fn destroy_instance(instance: xr::Instance) -> xr::Re
     })
 }
 
+/// The rest of ending sessions, outside the runtime lock.
+fn stop_headsets(stops: impl IntoIterator<Item = Stop>) {
+    for stop in stops {
+        stop();
+        // A script sees its session end and writes its report before the app goes on (and exits).
+        crate::script::session_destroyed();
+    }
+}
+
 pub unsafe extern "system" fn instance_properties(
     instance: xr::Instance,
     props: *mut xr::InstanceProperties,
 ) -> xr::Result {
     crate::traced!("xrGetInstanceProperties", [instance, props], || {
+        crate::needs!(props);
         if !rt().instances.contains_key(&instance.into_raw()) {
             return xr::Result::ERROR_HANDLE_INVALID;
         }
@@ -234,14 +276,15 @@ pub unsafe extern "system" fn instance_properties(
 
 pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::EventDataBuffer) -> xr::Result {
     crate::traced!("xrPollEvent", [instance, buf], || {
+        crate::needs!(buf);
         let mut rt = rt();
-        // A closed window asks the running session to stop.
+        // A closed window asks the running session to stop, and ends one in standby.
         let closing: Vec<u64> = rt
             .sessions
             .iter()
             .filter(|(_, s)| {
                 s.instance == instance.into_raw()
-                    && s.running
+                    && (s.running || s.state == xr::SessionState::IDLE)
                     && !s.exit_requested
                     && s.headset.close_requested()
             })
@@ -249,8 +292,13 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
             .collect();
         for s in closing {
             xlog!("window closed: stopping session {s}");
-            rt.sessions.get_mut(&s).unwrap().exit_requested = true;
-            rt.set_state(s, xr::SessionState::STOPPING);
+            let sd = rt.sessions.get_mut(&s).unwrap();
+            sd.exit_requested = true;
+            if sd.running {
+                walk_to(&mut rt, s, xr::SessionState::STOPPING);
+            } else {
+                rt.set_state(s, xr::SessionState::EXITING);
+            }
         }
         // Controllers put down or picked up: the interaction profile follows.
         let mine: Vec<u64> =
@@ -259,7 +307,13 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
         let play_area = device.play_area;
         for s in mine {
             crate::input::refresh_profile(&mut rt, s, false);
-            refresh_presence(&mut rt, s);
+            refresh_state(&mut rt, s);
+            // The next frame handed out is the first one located from where a
+            // recenter put the spaces (one xrWaitFrame may be asleep for it).
+            let sd = &rt.sessions[&s];
+            let (user, period) = (sd.headset.user(), sd.headset.period_ns());
+            let last = sd.users.back().map_or(sd.last_wake + period, |(time, _)| *time);
+            tell_origins(&mut rt, s, &user, last + period);
             // The Device tab changed the field of view: so did the visibility mask.
             let masks = session_has_extension(&rt, s, "XR_KHR_visibility_mask");
             let sd = rt.sessions.get_mut(&s).unwrap();
@@ -277,7 +331,8 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
             if sd.stage_bounds != play_area {
                 sd.stage_bounds = play_area;
                 let (instance, time) = (sd.instance, crate::time::now_ns());
-                rt.push_event(instance, Event::StageChanged { session: s, time });
+                let space = xr::ReferenceSpaceType::STAGE;
+                rt.push_event(instance, Event::SpaceChanged { session: s, space, time, previous: Pose::IDENTITY });
             }
         }
         let Some(inst) = rt.instances.get_mut(&instance.into_raw()) else {
@@ -307,17 +362,17 @@ pub unsafe extern "system" fn poll_event(instance: xr::Instance, buf: *mut xr::E
                 );
                 xlog!("event: interaction profile changed");
             }
-            Event::StageChanged { session, time } => {
+            Event::SpaceChanged { session, space, time, previous } => {
                 (buf as *mut xr::EventDataReferenceSpaceChangePending).write(xr::EventDataReferenceSpaceChangePending {
                     ty: xr::EventDataReferenceSpaceChangePending::TYPE,
                     next: std::ptr::null(),
                     session: xr::Session::from_raw(session),
-                    reference_space_type: xr::ReferenceSpaceType::STAGE,
+                    reference_space_type: space,
                     change_time: xr::Time::from_nanos(time),
                     pose_valid: xr::TRUE,
-                    pose_in_previous_space: to_xr(&Pose::IDENTITY),
+                    pose_in_previous_space: to_xr(&previous),
                 });
-                xlog!("event: STAGE bounds changed");
+                xlog!("event: reference space {space:?} changes");
             }
             Event::UserPresence { session, present } => {
                 (buf as *mut xr::EventDataUserPresenceChangedEXT).write(xr::EventDataUserPresenceChangedEXT {
@@ -348,27 +403,91 @@ fn has_user_presence(rt: &Runtime, instance: u64) -> bool {
     rt.instances.get(&instance).is_some_and(|i| i.extensions.iter().any(|e| e == "XR_EXT_user_presence"))
 }
 
-/// The user took the headset off or put it back on: a running session hears
-/// of it (XrEventDataUserPresenceChangedEXT, if the app enabled
+/// Take a running session to state `to` through the states between, each with
+/// its event (a session is stopped from SYNCHRONIZED).
+fn walk_to(rt: &mut Runtime, h: u64, to: xr::SessionState) {
+    use xr::SessionState as S;
+    let Some(s) = rt.sessions.get(&h) else { return };
+    if !matches!(s.state, S::READY | S::SYNCHRONIZED | S::VISIBLE | S::FOCUSED) {
+        return;
+    }
+    // READY, SYNCHRONIZED, VISIBLE and FOCUSED are 2, 3, 4 and 5.
+    let mut at = s.state.into_raw();
+    let last = if to == S::STOPPING { S::SYNCHRONIZED } else { to }.into_raw();
+    while at != last {
+        at += (last - at).signum();
+        rt.set_state(h, S::from_raw(at));
+    }
+    rt.set_state(h, to);
+}
+
+/// The state follows the user and the headset. The user took the headset off
+/// or put it back on: a running session hears of it
+/// (XrEventDataUserPresenceChangedEXT, if the app enabled
 /// XR_EXT_user_presence), and loses focus while the headset is off (FOCUSED
 /// to VISIBLE: the app still renders, as when a real headset's proximity
-/// sensor sees no face), regaining it when it is back on.
-fn refresh_presence(rt: &mut Runtime, h: u64) {
+/// sensor sees no face), regaining it when it is back on. The control API may
+/// hold the session further back (SessionLimit), down to standby: stopped,
+/// and READY again only once that is lifted.
+fn refresh_state(rt: &mut Runtime, h: u64) {
+    use xr::SessionState as S;
     let Some(s) = rt.sessions.get(&h) else { return };
-    if !s.running || s.exit_requested || !matches!(s.state, xr::SessionState::VISIBLE | xr::SessionState::FOCUSED) {
+    if s.exit_requested || matches!(s.state, S::STOPPING | S::EXITING | S::LOSS_PENDING) {
         return;
     }
-    let present = s.headset.user().user_present;
-    if s.presence == Some(present) {
+    let (instance, user) = (s.instance, s.headset.user());
+    if user.session_limit == SessionLimit::LossPending {
+        rt.set_state(h, S::LOSS_PENDING);
         return;
     }
+    if !s.running {
+        if user.session_limit != SessionLimit::Idle {
+            rt.set_state(h, S::READY);
+        }
+        return;
+    }
+    // Its first frame has not ended yet (xrEndFrame).
+    if s.state == S::READY {
+        return;
+    }
+    let present = user.user_present;
+    if s.presence != Some(present) {
+        rt.sessions.get_mut(&h).unwrap().presence = Some(present);
+        xlog!("the user {} the headset", if present { "put on" } else { "took off" });
+        if has_user_presence(rt, instance) {
+            rt.push_event(instance, Event::UserPresence { session: h, present });
+        }
+    }
+    let to = match user.session_limit {
+        SessionLimit::Focused if present => S::FOCUSED,
+        SessionLimit::Focused | SessionLimit::Visible => S::VISIBLE,
+        SessionLimit::Synchronized => S::SYNCHRONIZED,
+        SessionLimit::Idle | SessionLimit::LossPending => S::STOPPING,
+    };
+    walk_to(rt, h, to);
+}
+
+/// The user recentered: the app hears that LOCAL, LOCAL_FLOOR or STAGE start
+/// elsewhere from display time `time` on. Returns the user from before that,
+/// for a frame shown earlier.
+fn tell_origins(rt: &mut Runtime, h: u64, user: &SimState, time: i64) -> Option<SimState> {
+    let floor = session_has_local_floor(rt, h);
+    let s = rt.sessions.get_mut(&h)?;
     let instance = s.instance;
-    rt.sessions.get_mut(&h).unwrap().presence = Some(present);
-    xlog!("the user {} the headset", if present { "put on" } else { "took off" });
-    if has_user_presence(rt, instance) {
-        rt.push_event(instance, Event::UserPresence { session: h, present });
+    let before = std::mem::replace(&mut s.told, user.clone());
+    let spaces = [
+        (xr::ReferenceSpaceType::LOCAL, before.local, user.local, true),
+        (xr::ReferenceSpaceType::LOCAL_FLOOR, before.local, user.local, floor),
+        (xr::ReferenceSpaceType::STAGE, before.stage, user.stage, true),
+    ];
+    for (space, was, now, known) in spaces {
+        if known && was != now {
+            let previous = Pose::relative(&was.pose, &now.pose);
+            rt.push_event(instance, Event::SpaceChanged { session: h, space, time, previous });
+        }
     }
-    rt.set_state(h, if present { xr::SessionState::FOCUSED } else { xr::SessionState::VISIBLE });
+    // A recenter always moves LOCAL, with or without STAGE.
+    (before.local != user.local).then_some(before)
 }
 
 pub unsafe extern "system" fn result_to_string(
@@ -377,6 +496,7 @@ pub unsafe extern "system" fn result_to_string(
     buffer: *mut c_char,
 ) -> xr::Result {
     crate::traced!("xrResultToString", [_instance, value, buffer], || {
+        crate::needs!(buffer);
         let s = format!("{value:?}");
         let s = if s.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
             format!("XR_UNKNOWN_{}_{s}", if value.into_raw() < 0 { "FAILURE" } else { "SUCCESS" })
@@ -394,6 +514,7 @@ pub unsafe extern "system" fn structure_type_to_string(
     buffer: *mut c_char,
 ) -> xr::Result {
     crate::traced!("xrStructureTypeToString", [_instance, value, buffer], || {
+        crate::needs!(buffer);
         let s = format!("XR_TYPE_{value:?}");
         write_str(&mut *(buffer as *mut [c_char; xr::MAX_STRUCTURE_NAME_SIZE]), &s);
         xr::Result::SUCCESS
@@ -408,6 +529,7 @@ pub unsafe extern "system" fn get_system(
     out: *mut xr::SystemId,
 ) -> xr::Result {
     crate::traced!("xrGetSystem", [instance, info, out], || {
+        crate::needs!(info, out);
         if !rt().instances.contains_key(&instance.into_raw()) {
             return xr::Result::ERROR_HANDLE_INVALID;
         }
@@ -429,12 +551,28 @@ pub fn check_system(instance: xr::Instance, system: xr::SystemId) -> Option<xr::
     None
 }
 
+/// [`check_system`] for the calls that tell an app what its graphics API
+/// needs: xrCreateSession wants one made first.
+pub fn check_requirements(instance: xr::Instance, system: xr::SystemId) -> Option<xr::Result> {
+    let e = check_system(instance, system);
+    if e.is_none() {
+        if let Some(i) = rt().instances.get_mut(&instance.into_raw()) {
+            i.requirements_asked = true;
+        }
+    }
+    e
+}
+
+/// Composition layers a frame may have.
+const MAX_LAYERS: u32 = 16;
+
 pub unsafe extern "system" fn system_properties(
     instance: xr::Instance,
     system: xr::SystemId,
     props: *mut xr::SystemProperties,
 ) -> xr::Result {
     crate::traced!("xrGetSystemProperties", [instance, system, props], || {
+        crate::needs!(props);
         if let Some(e) = check_system(instance, system) {
             return e;
         }
@@ -446,7 +584,7 @@ pub unsafe extern "system" fn system_properties(
         p.graphics_properties = xr::SystemGraphicsProperties {
             max_swapchain_image_width: d.max_eye_width * 2,
             max_swapchain_image_height: d.max_eye_height,
-            max_layer_count: 16,
+            max_layer_count: MAX_LAYERS,
         };
         p.tracking_properties =
             xr::SystemTrackingProperties { orientation_tracking: xr::TRUE, position_tracking: xr::TRUE };
@@ -526,6 +664,7 @@ pub unsafe extern "system" fn view_configuration_properties(
     props: *mut xr::ViewConfigurationProperties,
 ) -> xr::Result {
     crate::traced!("xrGetViewConfigurationProperties", [instance, system, ty, props], || {
+        crate::needs!(props);
         if let Some(e) = check_system(instance, system) {
             return e;
         }
@@ -547,6 +686,7 @@ pub unsafe extern "system" fn enumerate_views(
     out: *mut xr::ViewConfigurationView,
 ) -> xr::Result {
     crate::traced!("xrEnumerateViewConfigurationViews", [instance, system, ty, capacity, count, out], || {
+        crate::needs!(count);
         if let Some(e) = check_system(instance, system) {
             return e;
         }
@@ -560,6 +700,7 @@ pub unsafe extern "system" fn enumerate_views(
         if (capacity as usize) < n {
             return xr::Result::ERROR_SIZE_INSUFFICIENT;
         }
+        crate::needs!(out);
         let d = headset::device();
         let epic = rt()
             .instances
@@ -631,8 +772,12 @@ pub unsafe extern "system" fn create_session(
     out: *mut xr::Session,
 ) -> xr::Result {
     crate::traced!("xrCreateSession", [instance, info, out], || {
+        crate::needs!(info, out);
         if let Some(e) = check_system(instance, (*info).system_id) {
             return e;
+        }
+        if !rt().instances.get(&instance.into_raw()).is_some_and(|i| i.requirements_asked) {
+            return xr::Result::ERROR_GRAPHICS_REQUIREMENTS_CALL_MISSING;
         }
         let target = LocalHeadset::frame_target();
         #[allow(unused_mut)] // changed below on Windows only
@@ -688,9 +833,10 @@ pub unsafe extern "system" fn create_session(
                     return xr::Result::ERROR_RUNTIME_FAILURE;
                 }
             },
-            None => Box::new(LocalHeadset::start(target, gfx.adapter(), options, now)),
+            None => Box::new(LocalHeadset::start(target, gfx.adapter(), options, &headset::OWN_APP, now)),
         };
         let hz = 1e9 / headset.period_ns() as f64;
+        let user = headset.user();
         let h = rt.new_handle();
         rt.sessions.insert(
             h,
@@ -703,7 +849,10 @@ pub unsafe extern "system" fn create_session(
                 headset,
                 last_wake: now,
                 frame_begun: false,
-                frames_waited: 0,
+                waits: VecDeque::new(),
+                frame_started: 0,
+                users: VecDeque::new(),
+                told: user,
                 stats: Default::default(),
                 frames_ended: 0,
                 frames_shown: 0,
@@ -729,7 +878,7 @@ pub unsafe extern "system" fn create_session(
         }
         xlog!("session {h} created ({hz:.0} Hz)");
         rt.set_state(h, xr::SessionState::IDLE);
-        rt.set_state(h, xr::SessionState::READY);
+        refresh_state(&mut rt, h);
         *out = xr::Session::from_raw(h);
         xr::Result::SUCCESS
     })
@@ -737,27 +886,19 @@ pub unsafe extern "system" fn create_session(
 
 pub unsafe extern "system" fn destroy_session(session: xr::Session) -> xr::Result {
     crate::traced!("xrDestroySession", [session], || {
-        let stop = {
-            let mut rt = rt();
-            let Some(s) = rt.sessions.get_mut(&session.into_raw()) else {
-                return xr::Result::ERROR_HANDLE_INVALID;
-            };
-            let stop = s.headset.shutdown();
-            rt.drop_session(session.into_raw());
-            stop
+        // (The runtime is let go of at the end of this statement.)
+        let stop = rt().drop_session(session.into_raw());
+        let Some(stop) = stop else {
+            return xr::Result::ERROR_HANDLE_INVALID;
         };
-        // Join the headset's threads outside the runtime lock.
-        if let Some(stop) = stop {
-            stop();
-        }
-        // A script sees its session end and writes its report before the app goes on (and exits).
-        crate::script::session_destroyed();
+        stop_headsets([stop]);
         xr::Result::SUCCESS
     })
 }
 
 pub unsafe extern "system" fn begin_session(session: xr::Session, info: *const xr::SessionBeginInfo) -> xr::Result {
     crate::traced!("xrBeginSession", [session, info], || {
+        crate::needs!(info);
         let mut rt = rt();
         let h = session.into_raw();
         let Some(s) = rt.sessions.get_mut(&h) else {
@@ -778,16 +919,14 @@ pub unsafe extern "system" fn begin_session(session: xr::Session, info: *const x
         if n == 4 {
             xlog!("session {h} begins with quad views (XR_VARJO_quad_views)");
         }
+        // SYNCHRONIZED and what follows come with the first frame (xrEndFrame).
         s.running = true;
-        // A headset nobody wears shows the app but does not give it focus.
+        s.waits.clear();
+        s.frame_begun = false;
+        s.headset.report_state(crate::control::state_name(s.state), true);
         let present = s.headset.user().user_present;
         s.presence = Some(present);
         let instance = s.instance;
-        rt.set_state(h, xr::SessionState::SYNCHRONIZED);
-        rt.set_state(h, xr::SessionState::VISIBLE);
-        if present {
-            rt.set_state(h, xr::SessionState::FOCUSED);
-        }
         // XR_EXT_user_presence: queued at every xrBeginSession, present or not.
         if has_user_presence(&rt, instance) {
             rt.push_event(instance, Event::UserPresence { session: h, present });
@@ -811,12 +950,15 @@ pub unsafe extern "system" fn end_session(session: xr::Session) -> xr::Result {
         }
         s.running = false;
         s.presence = None;
+        s.users.clear();
         let exit = s.exit_requested;
+        FRAME_BEGUN.notify_all();
         rt.set_state(h, xr::SessionState::IDLE);
         if exit {
             rt.set_state(h, xr::SessionState::EXITING);
         } else {
-            rt.set_state(h, xr::SessionState::READY);
+            // READY again, unless the headset is in standby.
+            refresh_state(&mut rt, h);
         }
         xr::Result::SUCCESS
     })
@@ -833,7 +975,7 @@ pub unsafe extern "system" fn request_exit_session(session: xr::Session) -> xr::
             return xr::Result::ERROR_SESSION_NOT_RUNNING;
         }
         s.exit_requested = true;
-        rt.set_state(h, xr::SessionState::STOPPING);
+        walk_to(&mut rt, h, xr::SessionState::STOPPING);
         xr::Result::SUCCESS
     })
 }
@@ -847,14 +989,16 @@ fn session_has_extension(rt: &Runtime, session: u64, name: &str) -> bool {
         .is_some_and(|i| i.extensions.iter().any(|e| e == name))
 }
 
+/// LOCAL_FLOOR: XR_EXT_local_floor, core since OpenXR 1.1.
 fn session_has_local_floor(rt: &Runtime, session: u64) -> bool {
-    session_has_extension(rt, session, "XR_EXT_local_floor")
+    let core = rt.sessions.get(&session).and_then(|s| rt.instances.get(&s.instance)).is_some_and(|i| i.api_version.minor() >= 1);
+    core || session_has_extension(rt, session, "XR_EXT_local_floor")
 }
 
 /// XR_MSFT_unbounded_reference_space: UNBOUNDED_MSFT, world-locked and
-/// gravity-aligned, with its origin where the head started (as LOCAL, which in
-/// the simulated room never moves either; Windows Mixed Reality and Unity's
-/// XROrigin place it at head height too). No bounds.
+/// gravity-aligned, with its origin where the head started, whatever is
+/// recentered (Windows Mixed Reality and Unity's XROrigin place it at head
+/// height too). No bounds.
 fn session_has_unbounded(rt: &Runtime, session: u64) -> bool {
     session_has_extension(rt, session, "XR_MSFT_unbounded_reference_space")
 }
@@ -892,6 +1036,7 @@ pub unsafe extern "system" fn create_reference_space(
     out: *mut xr::Space,
 ) -> xr::Result {
     crate::traced!("xrCreateReferenceSpace", [session, info, out], || {
+        crate::needs!(info, out);
         let mut rt = rt();
         let h = session.into_raw();
         if !rt.sessions.contains_key(&h) {
@@ -906,6 +1051,9 @@ pub unsafe extern "system" fn create_reference_space(
         xlog!("xrCreateReferenceSpace {ty:?}{}", if ok { "" } else { " (unsupported)" });
         if !ok {
             return xr::Result::ERROR_REFERENCE_SPACE_UNSUPPORTED;
+        }
+        if !pose_ok(&(*info).pose_in_reference_space) {
+            return xr::Result::ERROR_POSE_INVALID;
         }
         let id = rt.new_handle();
         rt.spaces.insert(
@@ -927,6 +1075,7 @@ pub unsafe extern "system" fn reference_space_bounds(
     bounds: *mut xr::Extent2Df,
 ) -> xr::Result {
     crate::traced!("xrGetReferenceSpaceBoundsRect", [session, ty, bounds], || {
+        crate::needs!(bounds);
         // The play area as the session was last told it: a change reaches it
         // with a reference space change event, polled with the others.
         let Some([w, d]) = rt().sessions.get(&session.into_raw()).map(|s| s.stage_bounds) else {
@@ -942,22 +1091,68 @@ pub unsafe extern "system" fn reference_space_bounds(
     })
 }
 
-/// Pose of a space's origin in STAGE space, or None if it is not tracked now.
-pub fn space_pose(rt: &Runtime, space: u64) -> Option<Pose> {
+/// Pose of a space's origin in STAGE space at `time`, or None if it is not
+/// tracked then.
+pub fn space_pose(rt: &Runtime, space: u64, time: xr::Time) -> Option<Pose> {
+    let session = rt.sessions.get(&rt.spaces.get(&space)?.session)?;
+    space_pose_of(rt, space, &session.user_at(time.as_nanos()))
+}
+
+/// The same with the user as `sim`.
+fn space_pose_of(rt: &Runtime, space: u64, sim: &SimState) -> Option<Pose> {
     let sp = rt.spaces.get(&space)?;
     let session = rt.sessions.get(&sp.session)?;
-    let sim = session.headset.user();
     let base = match sp.kind {
         SpaceKind::Reference(xr::ReferenceSpaceType::VIEW) => sim.head_pose(),
-        SpaceKind::Reference(xr::ReferenceSpaceType::LOCAL | xr::ReferenceSpaceType::UNBOUNDED_MSFT) => {
-            sim.local_space_pose(sim.eye_height_m)
-        }
-        SpaceKind::Reference(_) => Pose::IDENTITY, // STAGE and LOCAL_FLOOR: the floor under the start point
+        SpaceKind::Reference(xr::ReferenceSpaceType::LOCAL) => sim.local_space_pose(sim.eye_height_m),
+        SpaceKind::Reference(xr::ReferenceSpaceType::LOCAL_FLOOR) => sim.local_floor_pose(),
+        SpaceKind::Reference(xr::ReferenceSpaceType::UNBOUNDED_MSFT) => sim.unbounded_space_pose(),
+        SpaceKind::Reference(_) => Pose::IDENTITY, // STAGE: the floor
         SpaceKind::Action { action, subaction } => {
-            crate::input::action_pose(rt, session, &sim, action, subaction)?
+            crate::input::action_pose(rt, session, sim, action, subaction)?
         }
     };
     Some(base.compose(&sp.offset))
+}
+
+/// Where `space` is in `base` at `time`: tracked, or no flags and the identity.
+fn locate(rt: &Runtime, space: u64, base: u64, time: xr::Time) -> (xr::SpaceLocationFlags, xr::Posef) {
+    let poses = || {
+        // One user for both: as of now, they move between two looks.
+        let user = rt.sessions.get(&rt.spaces.get(&space)?.session)?.user_at(time.as_nanos());
+        Some((space_pose_of(rt, space, &user)?, space_pose_of(rt, base, &user)?))
+    };
+    match poses() {
+        Some((s, b)) => (tracked_flags(), to_xr(&Pose::relative(&b, &s))),
+        _ => (xr::SpaceLocationFlags::EMPTY, to_xr(&Pose::IDENTITY)),
+    }
+}
+
+/// How fast `space` moves in `base`: what it moved between the frame at `time`
+/// and the one before it. Unknown (no flags) without two frames, while either
+/// is not tracked, and across a recenter, which moves the spaces, not the user.
+fn velocity(rt: &Runtime, space: u64, base: u64, time: xr::Time) -> xr::SpaceVelocityData {
+    let known = || {
+        let s = rt.sessions.get(&rt.spaces.get(&space)?.session)?;
+        let i = s.frame_at(time.as_nanos()).unwrap_or(s.users.len().saturating_sub(1));
+        let ((t0, before), (t1, now)) = (s.users.get(i.checked_sub(1)?)?, s.users.get(i)?);
+        if (before.local, before.stage) != (now.local, now.stage) || t1 <= t0 {
+            return None;
+        }
+        let at = |sim: &SimState| Some(Pose::relative(&space_pose_of(rt, base, sim)?, &space_pose_of(rt, space, sim)?));
+        Some(at(before)?.velocity(&at(now)?, (t1 - t0) as f32 / 1e9))
+    };
+    let v = known();
+    let vec = |v: Vec3| xr::Vector3f { x: v.x, y: v.y, z: v.z };
+    let (linear, angular) = v.unwrap_or_default();
+    xr::SpaceVelocityData {
+        velocity_flags: match v {
+            Some(_) => xr::SpaceVelocityFlags::LINEAR_VALID | xr::SpaceVelocityFlags::ANGULAR_VALID,
+            None => xr::SpaceVelocityFlags::EMPTY,
+        },
+        linear_velocity: vec(linear),
+        angular_velocity: vec(angular),
+    }
 }
 
 /// The space follows the eye gaze (XR_EXT_eye_gaze_interaction) right now.
@@ -968,41 +1163,6 @@ fn is_gaze_space(rt: &Runtime, space: u64) -> bool {
         == Some(crate::input::PoseSource::Gaze)
 }
 
-unsafe fn write_location(rt: &Runtime, space: u64, base: u64, when: xr::Time, loc: &mut xr::SpaceLocation) -> xr::Result {
-    if !rt.spaces.contains_key(&space) || !rt.spaces.contains_key(&base) {
-        return xr::Result::ERROR_HANDLE_INVALID;
-    }
-    let located = match (space_pose(rt, space), space_pose(rt, base)) {
-        (Some(s), Some(b)) => {
-            loc.location_flags = tracked_flags();
-            loc.pose = to_xr(&Pose::relative(&b, &s));
-            true
-        }
-        _ => {
-            loc.location_flags = xr::SpaceLocationFlags::EMPTY;
-            loc.pose = to_xr(&Pose::IDENTITY);
-            false
-        }
-    };
-    // XR_EXT_eye_gaze_interaction: when the gaze was sampled; the simulated
-    // eyes are where they are at the time asked for.
-    let g = find_in_chain(loc.next as *const _, xr::StructureType::EYE_GAZE_SAMPLE_TIME_EXT);
-    if !g.is_null() {
-        let sample = &mut *(g as *mut xr::EyeGazeSampleTimeEXT);
-        sample.time = if located && is_gaze_space(rt, space) {
-            if when.as_nanos() > 0 { when } else { xr::Time::from_nanos(time::now_ns()) }
-        } else {
-            xr::Time::from_nanos(0)
-        };
-    }
-    // Velocities, if asked for, are reported as unknown.
-    let v = find_in_chain(loc.next as *const _, xr::StructureType::SPACE_VELOCITY);
-    if !v.is_null() {
-        (*(v as *mut xr::SpaceVelocity)).velocity_flags = xr::SpaceVelocityFlags::EMPTY;
-    }
-    xr::Result::SUCCESS
-}
-
 pub unsafe extern "system" fn locate_space(
     space: xr::Space,
     base: xr::Space,
@@ -1010,7 +1170,32 @@ pub unsafe extern "system" fn locate_space(
     loc: *mut xr::SpaceLocation,
 ) -> xr::Result {
     crate::traced!("xrLocateSpace", [space, base, time, loc], || {
-        write_location(&rt(), space.into_raw(), base.into_raw(), time, &mut *loc)
+        crate::needs!(loc);
+        let rt = rt();
+        let (space, base) = (space.into_raw(), base.into_raw());
+        if !rt.spaces.contains_key(&space) || !rt.spaces.contains_key(&base) {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        }
+        if time.as_nanos() <= 0 {
+            return xr::Result::ERROR_TIME_INVALID;
+        }
+        let loc = &mut *loc;
+        (loc.location_flags, loc.pose) = locate(&rt, space, base, time);
+        // XR_EXT_eye_gaze_interaction: when the gaze was sampled; the simulated
+        // eyes are where they are at the time asked for.
+        let g = find_in_chain(loc.next as *const _, xr::StructureType::EYE_GAZE_SAMPLE_TIME_EXT);
+        if !g.is_null() {
+            let located = loc.location_flags != xr::SpaceLocationFlags::EMPTY;
+            (*(g as *mut xr::EyeGazeSampleTimeEXT)).time =
+                if located && is_gaze_space(&rt, space) { time } else { xr::Time::from_nanos(0) };
+        }
+        let v = find_in_chain(loc.next as *const _, xr::StructureType::SPACE_VELOCITY) as *mut xr::SpaceVelocity;
+        if !v.is_null() {
+            let d = velocity(&rt, space, base, time);
+            ((*v).velocity_flags, (*v).linear_velocity, (*v).angular_velocity) =
+                (d.velocity_flags, d.linear_velocity, d.angular_velocity);
+        }
+        xr::Result::SUCCESS
     })
 }
 
@@ -1020,29 +1205,34 @@ pub unsafe extern "system" fn locate_spaces(
     out: *mut xr::SpaceLocations,
 ) -> xr::Result {
     crate::traced!("xrLocateSpaces", [session, info, out], || {
+        crate::needs!(info, out);
         let rt = rt();
         if !rt.sessions.contains_key(&session.into_raw()) {
             return xr::Result::ERROR_HANDLE_INVALID;
         }
         let info = &*info;
         let out = &mut *out;
-        if out.location_count != info.space_count {
+        let n = info.space_count as usize;
+        if n == 0 || out.location_count != info.space_count || info.spaces.is_null() || out.locations.is_null() {
+            return xr::Result::ERROR_VALIDATION_FAILURE;
+        }
+        let v = find_in_chain(out.next as *const _, xr::StructureType::SPACE_VELOCITIES) as *mut xr::SpaceVelocities;
+        if !v.is_null() && ((*v).velocity_count != info.space_count || (*v).velocities.is_null()) {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
         let base = info.base_space.into_raw();
-        let base_pose = space_pose(&rt, base);
-        for i in 0..info.space_count as usize {
-            let s = (*info.spaces.add(i)).into_raw();
+        let spaces = std::slice::from_raw_parts(info.spaces, n);
+        if !rt.spaces.contains_key(&base) || spaces.iter().any(|s| !rt.spaces.contains_key(&s.into_raw())) {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        }
+        if info.time.as_nanos() <= 0 {
+            return xr::Result::ERROR_TIME_INVALID;
+        }
+        for (i, s) in spaces.iter().enumerate() {
             let d = &mut *out.locations.add(i);
-            match (space_pose(&rt, s), base_pose) {
-                (Some(p), Some(b)) => {
-                    d.location_flags = tracked_flags();
-                    d.pose = to_xr(&Pose::relative(&b, &p));
-                }
-                _ => {
-                    d.location_flags = xr::SpaceLocationFlags::EMPTY;
-                    d.pose = to_xr(&Pose::IDENTITY);
-                }
+            (d.location_flags, d.pose) = locate(&rt, s.into_raw(), base, info.time);
+            if !v.is_null() {
+                *(*v).velocities.add(i) = velocity(&rt, s.into_raw(), base, info.time);
             }
         }
         xr::Result::SUCCESS
@@ -1082,6 +1272,7 @@ pub unsafe extern "system" fn create_swapchain(
     out: *mut xr::Swapchain,
 ) -> xr::Result {
     crate::traced!("xrCreateSwapchain", [session, info, out], || {
+        crate::needs!(info, out);
         let mut rt = rt();
         let h = session.into_raw();
         let Some(s) = rt.sessions.get(&h) else {
@@ -1101,11 +1292,14 @@ pub unsafe extern "system" fn create_swapchain(
 
 pub unsafe extern "system" fn destroy_swapchain(swapchain: xr::Swapchain) -> xr::Result {
     crate::traced!("xrDestroySwapchain", [swapchain], || {
-        if rt().swapchains.remove(&swapchain.into_raw()).is_some() {
-            xr::Result::SUCCESS
-        } else {
-            xr::Result::ERROR_HANDLE_INVALID
+        let mut rt = rt();
+        let Some(sc) = rt.swapchains.remove(&swapchain.into_raw()) else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        if let Some(s) = rt.sessions.get(&sc.session) {
+            s.gfx.finish();
         }
+        xr::Result::SUCCESS
     })
 }
 
@@ -1116,6 +1310,7 @@ pub unsafe extern "system" fn enumerate_swapchain_images(
     out: *mut xr::SwapchainImageBaseHeader,
 ) -> xr::Result {
     crate::traced!("xrEnumerateSwapchainImages", [swapchain, capacity, count, out], || {
+        crate::needs!(count);
         let rt = rt();
         let Some(sc) = rt.swapchains.get(&swapchain.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
@@ -1127,6 +1322,7 @@ pub unsafe extern "system" fn enumerate_swapchain_images(
         if (capacity as usize) < sc.images.len() {
             return xr::Result::ERROR_SIZE_INSUFFICIENT;
         }
+        crate::needs!(out);
         gfx::write_images(sc, out)
     })
 }
@@ -1137,12 +1333,17 @@ pub unsafe extern "system" fn acquire_image(
     index: *mut u32,
 ) -> xr::Result {
     crate::traced!("xrAcquireSwapchainImage", [swapchain, _info, index], || {
+        crate::needs!(index);
         let mut rt = rt();
+        let rt = &mut *rt;
         let Some(sc) = rt.swapchains.get_mut(&swapchain.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
         if sc.acquired.len() >= sc.images.len() {
             return xr::Result::ERROR_CALL_ORDER_INVALID;
+        }
+        if let Some(Err(e)) = rt.sessions.get(&sc.session).map(|s| s.gfx.first_use(sc)) {
+            return e;
         }
         let i = sc.next_index;
         sc.next_index = (i + 1) % sc.images.len() as u32;
@@ -1193,8 +1394,9 @@ pub unsafe extern "system" fn wait_frame(
     state: *mut xr::FrameState,
 ) -> xr::Result {
     crate::traced!("xrWaitFrame", [session, _info, state], || {
+        crate::needs!(state);
         // Frames the control API holds back wait here, outside the runtime lock.
-        let gate = match rt().sessions.get(&session.into_raw()) {
+        let gate = match frame_turn(session.into_raw()).sessions.get(&session.into_raw()) {
             Some(s) if s.running => s.headset.frame_gate(),
             Some(_) => return xr::Result::ERROR_SESSION_NOT_RUNNING,
             None => return xr::Result::ERROR_HANDLE_INVALID,
@@ -1222,18 +1424,26 @@ pub unsafe extern "system" fn wait_frame(
                 xlog!("trace wait-call (wake in {:.2} ms)", (wake - now) as f64 / 1e6);
             }
             s.last_wake = wake;
-            s.frames_waited += 1;
+            s.waits.push_back(now);
             let render = matches!(s.state, xr::SessionState::VISIBLE | xr::SessionState::FOCUSED);
             (wake, period, render)
         };
         time::sleep_until(wake);
-        if let Some(s) = rt().sessions.get_mut(&session.into_raw()) {
+        let mut rt = rt();
+        if let Some(s) = rt.sessions.get_mut(&session.into_raw()) {
             let now = time::now_ns();
             s.stats.blocked += now - s.stats.wait_called;
             if std::env::var_os("XRMIMIC_TRACE_FRAMES").is_some() {
                 xlog!("trace wait-return");
             }
             s.stats.wait_returned = now;
+            // The user of this frame, whenever the app asks. A recenter first seen
+            // here is for the next frame: its event comes before what shows it.
+            let user = s.headset.user();
+            let before = tell_origins(&mut rt, session.into_raw(), &user, wake + 2 * period);
+            if let Some(s) = rt.sessions.get_mut(&session.into_raw()) {
+                s.keep_user(wake + period, before.unwrap_or(user));
+            }
         }
         let st = &mut *state;
         st.predicted_display_time = xr::Time::from_nanos(wake + period);
@@ -1252,6 +1462,11 @@ pub unsafe extern "system" fn begin_frame(session: xr::Session, _info: *const xr
         if !s.running {
             return xr::Result::ERROR_SESSION_NOT_RUNNING;
         }
+        let Some(started) = s.waits.pop_front() else {
+            return xr::Result::ERROR_CALL_ORDER_INVALID;
+        };
+        s.frame_started = started;
+        FRAME_BEGUN.notify_all();
         if s.frame_begun {
             // The previous frame was never ended: it is discarded.
             return xr::Result::FRAME_DISCARDED;
@@ -1279,6 +1494,7 @@ fn layer_dropped(kind: &str, why: &str) {
 
 pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::FrameEndInfo) -> xr::Result {
     crate::traced!("xrEndFrame", [session, info], || {
+        crate::needs!(info);
         let mut rt = rt();
         let h = session.into_raw();
         let Some(s) = rt.sessions.get(&h) else {
@@ -1294,6 +1510,17 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
         if !BLEND_MODES.contains(&info.environment_blend_mode) {
             return xr::Result::ERROR_ENVIRONMENT_BLEND_MODE_UNSUPPORTED;
         }
+        if info.display_time.as_nanos() <= 0 {
+            return xr::Result::ERROR_TIME_INVALID;
+        }
+        if info.layer_count > MAX_LAYERS {
+            return xr::Result::ERROR_LAYER_LIMIT_EXCEEDED;
+        }
+        // What every layer's space, pose and images must be.
+        let space_ok = |space: xr::Space| rt.spaces.get(&space.into_raw()).is_some_and(|sp| sp.session == h);
+        let bad_image = |sc: &gfx::SwapchainData, sub: &xr::SwapchainSubImage| {
+            sub_image_error(sc.width, sc.height, sc.array_size * sc.faces, sub)
+        };
         let inverted_ok = session_has_extension(&rt, h, "XR_EXT_composition_layer_inverted_alpha");
         let inverted = |f: xr::CompositionLayerFlags| inverted_ok && f.contains(xr::CompositionLayerFlags::INVERTED_ALPHA);
         // XR_KHR_composition_layer_color_scale_bias, chained on any layer.
@@ -1319,6 +1546,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
         let mut depths: Vec<(usize, gfx::EyeSource, crate::shared::DepthInfo)> = Vec::new();
         let mut layer_types = Vec::new();
         for i in 0..info.layer_count as usize {
+            crate::needs!(info.layers);
             let l = *info.layers.add(i);
             if l.is_null() {
                 return xr::Result::ERROR_LAYER_INVALID;
@@ -1403,6 +1631,9 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                     // v1: scale and bias in texture space, drawn as the
                     // equirect2 band they amount to (math::equirect1_band).
                     let e = &*(l as *const xr::CompositionLayerEquirectKHR);
+                    if !pose_ok(&e.pose) {
+                        return xr::Result::ERROR_POSE_INVALID;
+                    }
                     let band = xrmimic_core::math::equirect1_band([e.scale.x, e.scale.y], [e.bias.x, e.bias.y]);
                     let ok = !e.radius.is_nan() && e.radius >= 0.0 && band.is_some();
                     if !ok {
@@ -1449,7 +1680,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                                     extent: xr::Extent2Di { width: sc.width as i32, height: sc.height as i32 },
                                 },
                                 // The first face of the cube at that array index.
-                                image_array_index: c.image_array_index * 6,
+                                image_array_index: c.image_array_index.saturating_mul(6),
                             },
                             xr::Posef { orientation: c.orientation, position: xr::Vector3f { x: 0.0, y: 0.0, z: 0.0 } },
                             crate::shared::Shape::Cube,
@@ -1469,16 +1700,16 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 let Some(idx) = sc.last_released else {
                     return xr::Result::ERROR_LAYER_INVALID;
                 };
-                let Some(base) = space_pose(&rt, space.into_raw()) else {
-                    if !rt.spaces.contains_key(&space.into_raw()) {
-                        let kind = match shape {
-                            crate::shared::Shape::Quad { .. } => "quad",
-                            crate::shared::Shape::Cylinder { .. } => "cylinder",
-                            crate::shared::Shape::Cube => "cube",
-                            _ => "equirect",
-                        };
-                        layer_dropped(kind, &format!("its space {space:?} is not a space of this session"));
-                    }
+                if let Some(e) = bad_image(sc, &sub_image) {
+                    return e;
+                }
+                if !space_ok(space) {
+                    return xr::Result::ERROR_HANDLE_INVALID;
+                }
+                if !pose_ok(&pose) {
+                    return xr::Result::ERROR_POSE_INVALID;
+                }
+                let Some(base) = space_pose(&rt, space.into_raw(), info.display_time) else {
                     continue; // its space is not located right now: not shown
                 };
                 use crate::shared::Blend;
@@ -1518,6 +1749,10 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
             if n != 2 && n != s.view_count {
                 return xr::Result::ERROR_VALIDATION_FAILURE;
             }
+            crate::needs!(p.views);
+            if !space_ok(p.space) {
+                return xr::Result::ERROR_HANDLE_INVALID;
+            }
             {
                 use crate::shared::Blend;
                 let f = p.layer_flags;
@@ -1540,6 +1775,12 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 let Some(idx) = sc.last_released else {
                     return xr::Result::ERROR_LAYER_INVALID;
                 };
+                if let Some(e) = bad_image(sc, sub) {
+                    return e;
+                }
+                if !pose_ok(&view.pose) {
+                    return xr::Result::ERROR_POSE_INVALID;
+                }
                 // A view whose field of view points up below its bottom
                 // (angleUp < angleDown) says its image is upside down (Chrome
                 // on Linux draws WebGL's bottom-up rows so): read it turned
@@ -1564,6 +1805,9 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                     let Some(dsc) = rt.swapchains.get(&d.sub_image.swapchain.into_raw()) else {
                         return xr::Result::ERROR_HANDLE_INVALID;
                     };
+                    if let Some(e) = bad_image(dsc, &d.sub_image) {
+                        return e;
+                    }
                     if let Some(didx) = dsc.last_released {
                         let info =
                             crate::shared::DepthInfo { min: d.min_depth, max: d.max_depth, near: d.near_z, far: d.far_z };
@@ -1573,7 +1817,7 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                         depths.push((v, depth, info));
                     }
                 }
-                if let Some(base) = space_pose(&rt, p.space.into_raw()) {
+                if let Some(base) = space_pose(&rt, p.space.into_raw(), info.display_time) {
                     let f = view.fov;
                     let (up, down) = if f.angle_up < f.angle_down { (f.angle_down, f.angle_up) } else { (f.angle_up, f.angle_down) };
                     views.push((base.compose(&from_xr(&view.pose)), Fov { left: f.angle_left, right: f.angle_right, up, down }));
@@ -1581,6 +1825,13 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
             }
         }
         let s = rt.sessions.get_mut(&h).unwrap();
+        // No projection layer: the other layers are seen from where the eyes
+        // are, over nothing (black, or the real world).
+        if eyes.is_empty() {
+            let device = headset::device();
+            views = s.eyes_at(info.display_time.as_nanos()).into_iter().enumerate().map(|(i, p)| (p, view_fov(&device, i))).collect();
+            blend.layer = crate::shared::Blend::Premultiplied;
+        }
         s.frame_begun = false;
         s.frames_ended += 1;
         {
@@ -1619,11 +1870,16 @@ pub unsafe extern "system" fn end_frame(session: xr::Session, info: *const xr::F
                 xlog!("first frame with a projection layer: #{n}");
             }
         }
-        s.gfx.submit(&eyes, &views, &quads, &depths, blend, s.frames_shown);
+        s.gfx.submit(&eyes, &views, &quads, &depths, blend, s.frames_shown, s.frame_started);
         s.headset.frame_submitted(n, s.frames_shown);
         // Tests only: behave as if the user closed the headset window after N frames.
         if std::env::var("XRMIMIC_TEST_CLOSE_AFTER").ok().and_then(|v| v.parse::<u64>().ok()) == Some(n) {
             s.headset.request_close();
+        }
+        // The session's first frame: it is in step with the headset now.
+        if s.state == xr::SessionState::READY {
+            rt.set_state(h, xr::SessionState::SYNCHRONIZED);
+            refresh_state(&mut rt, h);
         }
         xr::Result::SUCCESS
     })
@@ -1638,6 +1894,7 @@ pub unsafe extern "system" fn locate_views(
     views: *mut xr::View,
 ) -> xr::Result {
     crate::traced!("xrLocateViews", [session, info, state, capacity, count, views], || {
+        crate::needs!(info, count);
         let rt = rt();
         let h = session.into_raw();
         let Some(s) = rt.sessions.get(&h) else {
@@ -1654,12 +1911,16 @@ pub unsafe extern "system" fn locate_views(
         if (capacity as usize) < n {
             return xr::Result::ERROR_SIZE_INSUFFICIENT;
         }
-        let Some(base) = space_pose(&rt, info.space.into_raw()) else {
+        crate::needs!(state, views);
+        if info.display_time.as_nanos() <= 0 {
+            return xr::Result::ERROR_TIME_INVALID;
+        }
+        let Some(base) = space_pose(&rt, info.space.into_raw(), info.display_time) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        // IPD and field of view follow the Device tab at once.
+        // The field of view follows the Device tab at once, IPD with the next frame.
         let device = headset::device();
-        let eyes = s.headset.eye_poses();
+        let eyes = s.eyes_at(info.display_time.as_nanos());
         // Quad views: the focus views (2, 3) look from the eyes (0, 1).
         for i in 0..n {
             let v = &mut *views.add(i);
@@ -1738,4 +1999,38 @@ pub unsafe extern "system" fn get_visibility_mask(
             xr::Result::SUCCESS
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sub(x: i32, y: i32, width: i32, height: i32, image_array_index: u32) -> xr::SwapchainSubImage {
+        let image_rect = xr::Rect2Di { offset: xr::Offset2Di { x, y }, extent: xr::Extent2Di { width, height } };
+        xr::SwapchainSubImage { swapchain: xr::Swapchain::NULL, image_rect, image_array_index }
+    }
+
+    /// A 100 x 50 swapchain of two layers.
+    #[test]
+    fn sub_images_stay_inside_their_swapchain() {
+        let error = |s| sub_image_error(100, 50, 2, &s);
+        assert_eq!(error(sub(0, 0, 100, 50, 1)), None);
+        assert_eq!(error(sub(60, 10, 40, 40, 0)), None);
+        assert_eq!(error(sub(0, 0, 100, 50, 2)), Some(xr::Result::ERROR_VALIDATION_FAILURE));
+        for s in [sub(0, 0, 101, 50, 0), sub(1, 0, 100, 50, 0), sub(0, 1, 100, 50, 0), sub(-1, 0, 10, 10, 0), sub(0, 0, -1, 10, 0), sub(i32::MAX, 0, i32::MAX, 1, 0)] {
+            assert_eq!(error(s), Some(xr::Result::ERROR_SWAPCHAIN_RECT_INVALID), "{:?}", s.image_rect);
+        }
+    }
+
+    #[test]
+    fn poses_need_a_unit_quaternion() {
+        let pose = |w: f32, x: f32| {
+            let mut p = to_xr(&Pose::IDENTITY);
+            (p.orientation.w, p.position.x) = (w, x);
+            p
+        };
+        assert!(pose_ok(&pose(1.0, 2.0)) && pose_ok(&pose(1.009, 0.0)));
+        assert!(!pose_ok(&pose(0.0, 0.0)), "no rotation at all: it would become NaN");
+        assert!(!pose_ok(&pose(1.02, 0.0)) && !pose_ok(&pose(f32::NAN, 0.0)) && !pose_ok(&pose(1.0, f32::INFINITY)));
+    }
 }

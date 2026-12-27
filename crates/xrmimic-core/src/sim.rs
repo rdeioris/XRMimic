@@ -120,6 +120,31 @@ pub struct InputFrame {
     pub hand_reset: bool,
 }
 
+/// Where a reference space starts in the room (on the floor), and how often
+/// the user recentered it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Origin {
+    pub pose: Pose,
+    pub recenters: u32,
+}
+
+/// The furthest the headset lets the app's session go.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SessionLimit {
+    #[default]
+    Focused,
+    /// Seen behind the headset's own menu.
+    Visible,
+    /// Running, but not shown.
+    Synchronized,
+    /// Standby: the session stops, and is not ready again until this is lifted.
+    Idle,
+    /// The session is about to be lost (this session's end, not a limit).
+    LossPending,
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SimState {
@@ -158,6 +183,13 @@ pub struct SimState {
     /// session loses focus until it is put back on.
     #[cfg_attr(feature = "serde", serde(default = "worn"))]
     pub user_present: bool,
+    /// Where LOCAL (at eye height) and LOCAL_FLOOR start, and STAGE.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub local: Origin,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub stage: Origin,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub session_limit: SessionLimit,
 }
 
 #[cfg(feature = "serde")]
@@ -187,6 +219,9 @@ impl SimState {
             gaze_yaw: 0.0,
             gaze_pitch: 0.0,
             user_present: true,
+            local: Origin::default(),
+            stage: Origin::default(),
+            session_limit: SessionLimit::Focused,
         }
     }
 
@@ -328,9 +363,37 @@ impl SimState {
         Pose::new((grip.orientation * untilt).normalized(), at)
     }
 
-    /// LOCAL space: where the head started, at eye height, facing -Z.
+    /// LOCAL_FLOOR space: where the head started or was last recentered, on
+    /// the floor.
+    pub fn local_floor_pose(&self) -> Pose {
+        Pose::relative(&self.stage.pose, &self.local.pose)
+    }
+
+    /// LOCAL space: the same spot at eye height.
     pub fn local_space_pose(&self, eye_height: f32) -> Pose {
-        Pose::new(Quat::IDENTITY, Vec3::new(0.0, eye_height, 0.0))
+        self.local_floor_pose().compose(&Pose::new(Quat::IDENTITY, Vec3::new(0.0, eye_height, 0.0)))
+    }
+
+    /// UNBOUNDED_MSFT space: where the head started, whatever is recentered.
+    pub fn unbounded_space_pose(&self) -> Pose {
+        self.stage.pose.inverse().compose(&Pose::new(Quat::IDENTITY, Vec3::new(0.0, self.eye_height_m, 0.0)))
+    }
+
+    /// The user recenters: LOCAL and LOCAL_FLOOR start on the spot under the
+    /// head from now on, facing where it faces; with `stage`, STAGE too (the
+    /// user stays where they are in the room, so their poses in STAGE change).
+    pub fn recenter(&mut self, stage: bool) {
+        let here = Pose::new(self.yaw_orientation(), Vec3::new(self.head_position.x, 0.0, self.head_position.z));
+        self.local = Origin { pose: self.stage.pose.compose(&here), recenters: self.local.recenters + 1 };
+        if stage {
+            self.stage = Origin { pose: self.local.pose, recenters: self.stage.recenters + 1 };
+            let back = here.inverse();
+            self.head_position = back.transform_point(self.head_position);
+            self.yaw = 0.0;
+            for p in self.placed.iter_mut().flatten() {
+                *p = back.compose(p);
+            }
+        }
     }
 }
 
@@ -489,6 +552,40 @@ mod tests {
         assert!(l.position.x < s.grip_pose(LEFT).position.x);
         assert!(s.palm_pose(RIGHT).position.x > s.grip_pose(RIGHT).position.x);
         assert!(s.user_present, "worn at first");
+    }
+
+    #[test]
+    fn recentering_puts_local_under_the_head() {
+        let mut s = sim();
+        s.head_position = Vec3::new(1.0, 1.7, -2.0);
+        s.yaw = 0.5;
+        s.pitch = -0.4;
+        s.recenter(false);
+        let head = Pose::relative(&s.local_floor_pose(), &s.head_pose());
+        assert!(close(head.position, Vec3::new(0.0, 1.7, 0.0)), "{head:?}");
+        assert!(close(s.head_position, Vec3::new(1.0, 1.7, -2.0)), "STAGE stays");
+        assert!(close(s.local_space_pose(1.6).position, Vec3::new(1.0, 1.6, -2.0)));
+        assert!(close(s.unbounded_space_pose().position, Vec3::new(0.0, 1.6, 0.0)));
+        assert_eq!((s.local.recenters, s.stage.recenters), (1, 0));
+    }
+
+    #[test]
+    fn recentering_stage_leaves_the_user_where_they_are_in_the_room() {
+        let mut s = sim();
+        s.head_position = Vec3::new(1.0, 1.6, -2.0);
+        s.yaw = 0.5;
+        s.placed[RIGHT] = Some(Pose::new(Quat::IDENTITY, Vec3::new(1.2, 1.0, -2.4)));
+        let hand = Pose::relative(&s.head_pose(), &s.aim_pose(RIGHT));
+        s.recenter(true);
+        assert!(close(s.head_position, Vec3::new(0.0, 1.6, 0.0)) && s.yaw == 0.0);
+        let after = Pose::relative(&s.head_pose(), &s.aim_pose(RIGHT));
+        assert!(close(after.position, hand.position));
+        let ahead = Vec3::new(0.0, 0.0, -1.0);
+        assert!(close(after.orientation.rotate(ahead), hand.orientation.rotate(ahead)));
+        assert!(close(s.local_floor_pose().position, Vec3::ZERO));
+        // The room's first origin, seen from the new one.
+        assert!(close(s.stage.pose.transform_point(s.unbounded_space_pose().position), Vec3::new(0.0, 1.6, 0.0)));
+        assert_eq!((s.local.recenters, s.stage.recenters), (1, 1));
     }
 
     #[test]

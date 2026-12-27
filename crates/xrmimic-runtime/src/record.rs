@@ -12,11 +12,11 @@
 //! same frames every time.
 
 use crate::control::{input_json, pose_json, ApiError, ApiResult};
+use crate::shared::Mutex;
 use crate::xlog;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{SimState, LEFT, RIGHT};
 

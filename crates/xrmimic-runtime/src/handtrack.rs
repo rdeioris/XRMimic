@@ -4,9 +4,10 @@
 //! not out of view.
 
 use crate::api::{find_in_chain, space_pose};
+use crate::shared::Mutex;
 use crate::state::rt;
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use xr::Handle as _;
 use xrmimic_core::hands::{hand_joints, pinch_point, wrist_pose, JOINT_COUNT};
 use xrmimic_core::math::Pose;
@@ -48,6 +49,7 @@ pub unsafe extern "system" fn create_hand_tracker(
     out: *mut xr::HandTrackerEXT,
 ) -> xr::Result {
     crate::traced!("xrCreateHandTrackerEXT", [session, info, out], || {
+        crate::needs!(info, out);
         let s = session.into_raw();
         let Some(instance) = rt().sessions.get(&s).map(|d| d.instance) else {
             return xr::Result::ERROR_HANDLE_INVALID;
@@ -87,6 +89,7 @@ pub unsafe extern "system" fn locate_hand_joints(
     out: *mut xr::HandJointLocationsEXT,
 ) -> xr::Result {
     crate::traced!("xrLocateHandJointsEXT", [tracker, info, out], || {
+        crate::needs!(info, out);
         let Some((session, hand)) = TRACKERS.lock().unwrap().get(&tracker.into_raw()).copied() else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
@@ -98,9 +101,13 @@ pub unsafe extern "system" fn locate_hand_joints(
         let Some(s) = rt.sessions.get(&session) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        let base = space_pose(&rt, (*info).base_space.into_raw());
+        let info = &*info;
+        if info.time.as_nanos() <= 0 {
+            return xr::Result::ERROR_TIME_INVALID;
+        }
+        let base = space_pose(&rt, info.base_space.into_raw(), info.time);
         let hands = s.headset.hands();
-        let joints = stage_joints(&s.headset.user(), hands, hand);
+        let joints = stage_joints(&s.user_at(info.time.as_nanos()), hands, hand);
         let locations = std::slice::from_raw_parts_mut(out.joint_locations, JOINT_COUNT);
         let tracked = xr::SpaceLocationFlags::ORIENTATION_VALID
             | xr::SpaceLocationFlags::POSITION_VALID

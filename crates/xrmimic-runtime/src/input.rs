@@ -81,6 +81,7 @@ pub unsafe extern "system" fn string_to_path(
     out: *mut xr::Path,
 ) -> xr::Result {
     crate::traced!("xrStringToPath", [instance, s, out], || {
+        crate::needs!(s, out);
         let mut rt = rt();
         if !rt.instances.contains_key(&instance.into_raw()) {
             return xr::Result::ERROR_HANDLE_INVALID;
@@ -121,6 +122,7 @@ pub unsafe extern "system" fn create_action_set(
     out: *mut xr::ActionSet,
 ) -> xr::Result {
     crate::traced!("xrCreateActionSet", [instance, info, out], || {
+        crate::needs!(info, out);
         let mut rt = rt();
         if !rt.instances.contains_key(&instance.into_raw()) {
             return xr::Result::ERROR_HANDLE_INVALID;
@@ -152,6 +154,7 @@ pub unsafe extern "system" fn create_action(
     out: *mut xr::Action,
 ) -> xr::Result {
     crate::traced!("xrCreateAction", [set, info, out], || {
+        crate::needs!(info, out);
         let mut rt = rt();
         let Some(s) = rt.action_sets.get(&set.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
@@ -160,6 +163,9 @@ pub unsafe extern "system" fn create_action(
             return xr::Result::ERROR_ACTIONSETS_ALREADY_ATTACHED;
         }
         let info = &*info;
+        if info.count_subaction_paths > 0 {
+            crate::needs!(info.subaction_paths);
+        }
         let name = read_str(&info.action_name);
         let subactions: Vec<u64> =
             (0..info.count_subaction_paths as usize).map(|i| (*info.subaction_paths.add(i)).into_raw()).collect();
@@ -187,6 +193,7 @@ pub unsafe extern "system" fn suggest_bindings(
     info: *const xr::InteractionProfileSuggestedBinding,
 ) -> xr::Result {
     crate::traced!("xrSuggestInteractionProfileBindings", [instance, info], || {
+        crate::needs!(info);
         let mut rt = rt();
         let info = &*info;
         let profile = info.interaction_profile.into_raw();
@@ -199,6 +206,7 @@ pub unsafe extern "system" fn suggest_bindings(
         let mut list = Vec::new();
         let mut names = Vec::new();
         for i in 0..info.count_suggested_bindings as usize {
+            crate::needs!(info.suggested_bindings);
             let b = &*info.suggested_bindings.add(i);
             let path = rt.path_str(b.binding.into_raw()).unwrap_or("?").to_string();
             let aname = rt.actions.get(&b.action.into_raw()).map(|a| a.name.clone()).unwrap_or_default();
@@ -324,9 +332,13 @@ pub unsafe extern "system" fn attach_action_sets(
     info: *const xr::SessionActionSetsAttachInfo,
 ) -> xr::Result {
     crate::traced!("xrAttachSessionActionSets", [session, info], || {
+        crate::needs!(info);
         let mut rt = rt();
         let h = session.into_raw();
         let info = &*info;
+        if info.count_action_sets > 0 {
+            crate::needs!(info.action_sets);
+        }
         let sets: Vec<u64> = (0..info.count_action_sets as usize).map(|i| (*info.action_sets.add(i)).into_raw()).collect();
         let Some(s) = rt.sessions.get(&h) else {
             return xr::Result::ERROR_HANDLE_INVALID;
@@ -417,6 +429,7 @@ pub unsafe extern "system" fn current_interaction_profile(
     out: *mut xr::InteractionProfileState,
 ) -> xr::Result {
     crate::traced!("xrGetCurrentInteractionProfile", [session, top, out], || {
+        crate::needs!(out);
         let rt = rt();
         let Some(s) = rt.sessions.get(&session.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
@@ -439,6 +452,7 @@ pub unsafe extern "system" fn current_interaction_profile(
 
 pub unsafe extern "system" fn sync_actions(session: xr::Session, info: *const xr::ActionsSyncInfo) -> xr::Result {
     crate::traced!("xrSyncActions", [session, info], || {
+        crate::needs!(info);
         let mut rt = rt();
         refresh_profile(&mut rt, session.into_raw(), false);
         let Some(s) = rt.sessions.get_mut(&session.into_raw()) else {
@@ -448,6 +462,9 @@ pub unsafe extern "system" fn sync_actions(session: xr::Session, info: *const xr
             return xr::Result::ERROR_ACTIONSET_NOT_ATTACHED;
         }
         let info = &*info;
+        if info.count_active_action_sets > 0 {
+            crate::needs!(info.active_action_sets);
+        }
         let active: Vec<u64> =
             (0..info.count_active_action_sets as usize).map(|i| (*info.active_action_sets.add(i)).action_set.into_raw()).collect();
         let instance = s.instance;
@@ -661,6 +678,7 @@ fn change_time(s: &mut SessionData, l: &Lookup, changed: bool) -> xr::Time {
 macro_rules! state_query {
     ($name:literal, $session:ident, $info:ident, $out:ident, $types:expr, |$rt:ident, $s:ident, $l:ident| $body:block) => {
         crate::traced!($name, [$session, $info, $out], || {
+            crate::needs!($info, $out);
             let mut guard_rt = rt();
             let h = $session.into_raw();
             let Some(sess) = guard_rt.sessions.get(&h) else {
@@ -805,6 +823,10 @@ pub enum PoseSource {
 /// What a pose action follows for its subaction path (0: a hand's pose
 /// first, else the gaze), if bound and its set is active.
 pub fn pose_source(rt: &Runtime, s: &SessionData, action: u64, subaction: u64) -> Option<PoseSource> {
+    // Without focus the app gets no input, poses included.
+    if s.state != xr::SessionState::FOCUSED {
+        return None;
+    }
     if !s.active_sets.iter().any(|set| rt.actions.get(&action).is_some_and(|a| a.set == *set)) {
         return None;
     }
@@ -839,6 +861,7 @@ pub unsafe extern "system" fn create_action_space(
     out: *mut xr::Space,
 ) -> xr::Result {
     crate::traced!("xrCreateActionSpace", [session, info, out], || {
+        crate::needs!(info, out);
         let mut rt = rt();
         let h = session.into_raw();
         if !rt.sessions.contains_key(&h) {
@@ -850,6 +873,9 @@ pub unsafe extern "system" fn create_action_space(
             None => return xr::Result::ERROR_HANDLE_INVALID,
             Some(a) if a.ty != xr::ActionType::POSE_INPUT => return xr::Result::ERROR_ACTION_TYPE_MISMATCH,
             _ => {}
+        }
+        if !crate::api::pose_ok(&info.pose_in_action_space) {
+            return xr::Result::ERROR_POSE_INVALID;
         }
         let id = rt.new_handle();
         rt.spaces.insert(
@@ -873,6 +899,7 @@ pub unsafe extern "system" fn enumerate_bound_sources(
     out: *mut xr::Path,
 ) -> xr::Result {
     crate::traced!("xrEnumerateBoundSourcesForAction", [session, info, capacity, count, out], || {
+        crate::needs!(info);
         let rt = rt();
         let Some(s) = rt.sessions.get(&session.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
@@ -904,6 +931,7 @@ pub unsafe extern "system" fn input_source_name(
     buf: *mut c_char,
 ) -> xr::Result {
     crate::traced!("xrGetInputSourceLocalizedName", [session, info, capacity, count, buf], || {
+        crate::needs!(info);
         let rt = rt();
         if !rt.sessions.contains_key(&session.into_raw()) {
             return xr::Result::ERROR_HANDLE_INVALID;
@@ -953,6 +981,7 @@ pub unsafe extern "system" fn apply_haptic(
     haptic: *const xr::HapticBaseHeader,
 ) -> xr::Result {
     crate::traced!("xrApplyHapticFeedback", [session, info, haptic], || {
+        crate::needs!(info, haptic);
         let rt = rt();
         let h = session.into_raw();
         let hands = match haptic_hands(&rt, h, &*info) {
@@ -979,6 +1008,7 @@ pub unsafe extern "system" fn apply_haptic(
 
 pub unsafe extern "system" fn stop_haptic(session: xr::Session, info: *const xr::HapticActionInfo) -> xr::Result {
     crate::traced!("xrStopHapticFeedback", [session, info], || {
+        crate::needs!(info);
         let rt = rt();
         let h = session.into_raw();
         let hands = match haptic_hands(&rt, h, &*info) {

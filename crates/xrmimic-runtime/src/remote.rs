@@ -12,16 +12,16 @@
 
 use crate::headset::{FrameGate, FrameTarget, Headset, HeadsetControl, HeadsetOptions};
 use crate::pipe::{connect, recv, send, Hello, Push, Reply, Request, Role, Stream, UserState, PROTOCOL};
-use crate::shared::Image;
+use crate::shared::{Image, Mutex};
 use crate::xlog;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, OnceLock};
 use std::time::Duration;
 use xrmimic_core::device::DeviceProfile;
 use xrmimic_core::haptics::{HapticState, Vibration};
 use xrmimic_core::math::Pose;
-use xrmimic_core::sim::{ControllerInput, SimState};
+use xrmimic_core::sim::{ControllerInput, SessionLimit, SimState};
 
 /// What the server sent last for a session.
 type SessionMirror = UserState;
@@ -143,7 +143,9 @@ impl Connection {
     fn session(&self, id: u64) -> Option<SessionMirror> {
         let (lock, cond) = &*self.mirror;
         let g = lock.lock().unwrap();
-        let (g, _) = cond.wait_timeout_while(g, Duration::from_secs(1), |m| !m.sessions.contains_key(&id)).unwrap();
+        let (g, _) = cond
+            .wait_timeout_while(g, Duration::from_secs(1), |m| !m.sessions.contains_key(&id))
+            .unwrap_or_else(|e| e.into_inner());
         g.sessions.get(&id).cloned()
     }
 }
@@ -209,12 +211,6 @@ impl RemoteHeadset {
 impl Headset for RemoteHeadset {
     fn user(&self) -> SimState {
         self.mirror().map(|m| m.user).unwrap_or_else(|| SimState::new(&crate::headset::device()))
-    }
-
-    fn eye_poses(&self) -> [Pose; 2] {
-        let mut user = self.user();
-        user.ipd = crate::headset::device().ipd;
-        [user.eye_pose(0), user.eye_pose(1)]
     }
 
     fn hands(&self) -> bool {
@@ -329,6 +325,8 @@ impl HeadsetControl for NoControl {
     fn set_head(&self, _: Option<[f32; 3]>, _: Option<f32>, _: Option<f32>) {}
     fn set_gaze(&self, _: Option<f32>, _: Option<f32>) {}
     fn set_present(&self, _: bool) {}
+    fn limit_session(&self, _: SessionLimit) {}
+    fn recenter(&self, _: bool) {}
     fn held_by_control(&self, _: usize) -> ControllerInput {
         ControllerInput::default()
     }
@@ -366,6 +364,9 @@ impl HeadsetControl for NoControl {
     }
     fn capture_window(&self, _: Duration) -> Result<Image, String> {
         Err("the headset runs in xrmimic-server: use its control API".into())
+    }
+    fn depth_flip(&self) -> (bool, bool) {
+        (false, false)
     }
     fn set_stepped(&self, _: bool) {}
     fn stepped(&self) -> bool {

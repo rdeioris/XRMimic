@@ -3,9 +3,9 @@
 //! depends on the headset window (its start-up, its vsync'd presents, or a
 //! snapshot). The window, where there is one, only feeds it input.
 
-use crate::shared::Shared;
+use crate::shared::{Mutex, Shared};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{ControllerInput, InputFrame, SimState, LEFT, RIGHT};
@@ -176,8 +176,8 @@ pub fn spawn(sim: Arc<Mutex<SimState>>, shared: Arc<Shared>, driver: Arc<Driver>
 /// pair of Touch controllers. On Windows a pad's input arrives only while a
 /// window of this process has focus (the headset window counts).
 mod gamepad {
+    use crate::shared::Mutex;
     use compushady::utils::gamepad::{GamepadAxis as A, GamepadButton as B, GamepadState, Gamepads};
-    use std::sync::Mutex;
     use std::time::Duration;
     use xrmimic_core::sim::{ControllerInput, InputFrame, LEFT, RIGHT};
 

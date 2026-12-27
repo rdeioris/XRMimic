@@ -16,10 +16,11 @@
 //! copy. Without timeline semaphores (a v1 app's own device) the copies are
 //! waited for on the CPU before the slot moves on.
 
-use super::{has_stencil, EyeSource, Handle};
-use crate::shared::{DepthInfo, FrameBlend, QuadMeta, Shared, Shape};
+use super::{has_stencil, EyeSource, Fence, Handle, FRAME_TIMEOUT};
+use crate::shared::{turned_rect, DepthInfo, FrameBlend, QuadMeta, Shared, Shape, NO_PROJECTION};
 use crate::xlog;
 use ash::vk;
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::sync::Arc;
 use xrmimic_core::math::{Fov, Pose};
@@ -70,7 +71,7 @@ struct Ring {
     format: vk::Format,
     generation: u64,
     /// Written before (else its contents are undefined, UNDEFINED layout).
-    used: [bool; RING],
+    used: [Cell<bool>; RING],
 }
 
 impl Drop for Ring {
@@ -99,7 +100,7 @@ pub struct Hub {
     mem_fd: ash::khr::external_memory_fd::Device,
     pool: vk::CommandPool,
     cmds: Vec<vk::CommandBuffer>,
-    done: Vec<vk::Fence>,
+    done: Vec<Fence>,
     /// The shared timeline semaphore and its descriptor (null and -1: the
     /// copies are waited for on the CPU).
     semaphore: vk::Semaphore,
@@ -130,9 +131,8 @@ impl Drop for Hub {
     fn drop(&mut self) {
         unsafe {
             let d = &self.device;
-            let _ = d.wait_for_fences(&self.done, true, u64::MAX);
             for f in &self.done {
-                d.destroy_fence(*f, None);
+                f.destroy(d);
             }
             d.destroy_command_pool(self.pool, None);
             if let Some((b, m, _)) = self.staging.take() {
@@ -351,10 +351,7 @@ impl Hub {
             )
             .map_err(|e| format!("command buffers: {e}"))?;
         for _ in 0..RING {
-            let f = device
-                .create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)
-                .map_err(|e| format!("fence: {e}"))?;
-            hub.done.push(f);
+            hub.done.push(Fence::new(device).map_err(|e| format!("fence: {e}"))?);
         }
         xlog!(
             "headset window frames: exportable images on the app's device (families {:?}; {})",
@@ -368,6 +365,13 @@ impl Hub {
             slot.families = hub.families.clone();
         }
         Ok(hub)
+    }
+
+    /// Wait until no copy of ours reads the app's images any more.
+    pub fn finish(&self) {
+        for f in &self.done {
+            let _ = unsafe { f.wait(&self.device, u64::MAX) };
+        }
     }
 
     /// The copies are signalled on a shared timeline semaphore.
@@ -407,7 +411,7 @@ impl Hub {
             h,
             format,
             generation: 0,
-            used: [false; RING],
+            used: Default::default(),
         };
         let sharing = if self.families.is_empty() { vk::SharingMode::EXCLUSIVE } else { vk::SharingMode::CONCURRENT };
         for _ in 0..RING {
@@ -475,7 +479,9 @@ impl Hub {
             }
         }
         let d = &self.device;
-        d.wait_for_fences(&self.done, true, u64::MAX)?;
+        for f in &self.done {
+            f.wait(d, FRAME_TIMEOUT)?;
+        }
         if let Some((b, m, _)) = self.staging.take() {
             d.destroy_buffer(b, None);
             d.free_memory(m, None);
@@ -487,18 +493,14 @@ impl Hub {
                 .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST),
             None,
         )?;
+        // Kept from here on (room for nothing yet), so a failure leaks nothing.
+        self.staging = Some((buf, vk::DeviceMemory::null(), 0));
         let req = d.get_buffer_memory_requirements(buf);
-        let Some(ty) = self.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL) else {
-            d.destroy_buffer(buf, None);
-            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-        };
-        let mem = match d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None) {
-            Ok(m) => m,
-            Err(e) => {
-                d.destroy_buffer(buf, None);
-                return Err(e);
-            }
-        };
+        let ty = self
+            .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+        let mem = d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
+        self.staging = Some((buf, mem, 0));
         d.bind_buffer_memory(buf, mem, 0)?;
         self.staging = Some((buf, mem, size));
         Ok(buf)
@@ -508,6 +510,9 @@ impl Hub {
     /// semaphore and tell the window where things are. `eyes` and `views`:
     /// the projection layer's, 2, or 4 with quad views (the context views,
     /// then the focus views). `flipped`: depth is read upside down.
+    /// `started`: when the frame did. Without eyes the window shows the
+    /// other layers over nothing.
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &mut self,
         eyes: &[EyeSource],
@@ -516,18 +521,22 @@ impl Hub {
         depths: &[(usize, EyeSource, DepthInfo)],
         blend: FrameBlend,
         flipped: bool,
+        started: i64,
     ) {
         self.frames += 1;
         let frames = self.frames;
         self.retired.retain(|(at, _)| frames - at < LINGER);
-        if eyes.is_empty() {
-            return;
-        }
-        if let Err(e) = unsafe { self.submit_frame(eyes, views, quads, depths, blend, flipped) } {
-            xlog!("headset window frame copy failed: {e}");
+        let done = if eyes.is_empty() && quads.is_empty() && self.eyes.is_none() {
+            Err(NO_PROJECTION.into())
+        } else {
+            unsafe { self.submit_frame(eyes, views, quads, depths, blend, flipped, started) }
+        };
+        if let Err(e) = done {
+            self.shared.slot.lock().unwrap().blank(started, &e);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn submit_frame(
         &mut self,
         eyes: &[EyeSource],
@@ -536,6 +545,7 @@ impl Hub {
         depths: &[(usize, EyeSource, DepthInfo)],
         blend: FrameBlend,
         flipped: bool,
+        started: i64,
     ) -> Result<(), String> {
         let (eyes, focus) = eyes.split_at(eyes.len().min(2));
         let (views, focus_views) = views.split_at(views.len().min(2));
@@ -589,9 +599,21 @@ impl Hub {
             }
         }
         // The eyes' ring, side by side.
-        let eye_w = eyes.iter().map(|e| e.rect.extent.width.max(1) as u32).max().unwrap();
-        let eye_h = eyes.iter().map(|e| e.rect.extent.height.max(1) as u32).max().unwrap();
-        let format = eyes[0].format;
+        let (eye_w, eye_h, format) = match (eyes.first(), &self.eyes) {
+            (Some(first), _) => (
+                eyes.iter().map(|e| e.rect.extent.width.max(1) as u32).max().unwrap(),
+                eyes.iter().map(|e| e.rect.extent.height.max(1) as u32).max().unwrap(),
+                first.format,
+            ),
+            (None, Some(r)) => (r.w / 2, r.h, r.format),
+            (None, None) => {
+                let d = crate::headset::device();
+                (d.eye_width, d.eye_height, vk::Format::R8G8B8A8_SRGB)
+            }
+        };
+        // What the copies below do not cover is empty, not an older frame's.
+        let covered = |e: &EyeSource| (e.rect.extent.width, e.rect.extent.height, e.format) == (eye_w as i32, eye_h as i32, format);
+        let clear = eyes.len() < 2 || !eyes.iter().all(covered);
         if !self.eyes.as_ref().is_some_and(|r| r.w == eye_w * 2 && r.h == eye_h && r.format == format) {
             let ring = self.make_ring(eye_w * 2, eye_h, format).map_err(|e| format!("eyes ring: {e}"))?;
             {
@@ -627,8 +649,7 @@ impl Hub {
             }
         }
         let staging = if depth_bytes > 0 { Some(self.staging(depth_bytes).map_err(|e| format!("depth staging: {e}"))?) } else { None };
-        d.wait_for_fences(&[self.done[k]], true, u64::MAX).map_err(|e| e.to_string())?;
-        d.reset_fences(&[self.done[k]]).map_err(|e| e.to_string())?;
+        self.done[k].wait(&d, FRAME_TIMEOUT).map_err(|e| format!("the copy {RING} frames ago: {e}"))?;
         let cmd = self.cmds[k];
         d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).map_err(|e| e.to_string())?;
         d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
@@ -647,7 +668,7 @@ impl Hub {
         }
         for (e, m) in quads {
             let n = faces(m);
-            add(colour(e, if n == 6 { e.layer * 6 } else { e.layer }, n));
+            add(colour(e, e.layer, n));
         }
         for ((_, e, _), at) in depths.iter().zip(&depth_at) {
             if at.is_some() {
@@ -656,15 +677,15 @@ impl Hub {
         }
         // What is written: this frame's image of each ring.
         let own = self.own_family();
-        let mut rings: Vec<&mut Ring> = Vec::new();
-        rings.extend(self.eyes.as_mut());
+        let mut rings: Vec<&Ring> = Vec::new();
+        rings.extend(&self.eyes);
         if focus_size.is_some() {
-            rings.extend(self.focus.as_mut());
+            rings.extend(&self.focus);
         }
-        rings.extend(self.quads.iter_mut().take(quads.len()));
-        for (r, at) in self.depth.iter_mut().zip(&depth_at) {
+        rings.extend(self.quads.iter().take(quads.len()));
+        for (r, at) in self.depth.iter().zip(&depth_at) {
             if at.is_some() {
-                rings.extend(r.as_mut());
+                rings.extend(r);
             }
         }
         let src_range = |s: &Src| vk::ImageSubresourceRange {
@@ -723,7 +744,7 @@ impl Hub {
         for r in &rings {
             let image = r.images[k];
             // Back from the window (its contents kept), or new.
-            before.push(if r.used[k] {
+            before.push(if r.used[k].get() {
                 barrier(image, whole, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, vk::QUEUE_FAMILY_EXTERNAL, own)
             } else {
                 barrier(image, whole, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE, ignored, ignored)
@@ -731,10 +752,6 @@ impl Hub {
             // To the window, in GENERAL, where compushady's images rest.
             after.push(barrier(image, whole, vk::ImageLayout::GENERAL, vk::ImageLayout::GENERAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::empty(), own, vk::QUEUE_FAMILY_EXTERNAL));
         }
-        for r in rings.iter_mut() {
-            r.used[k] = true;
-        }
-        drop(rings);
         // Everything earlier on the queue (the app's drawing, the last
         // frames' use of the staging buffer) before these copies.
         let all = [vk::MemoryBarrier::default()
@@ -798,6 +815,13 @@ impl Hub {
             }
         };
         if let Some(ring) = &self.eyes {
+            if clear {
+                let written = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+                d.cmd_clear_color_image(cmd, ring.images[k], vk::ImageLayout::GENERAL, &vk::ClearColorValue::default(), &[whole]);
+                d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &written, &[], &[]);
+            }
             for (i, e) in eyes.iter().enumerate() {
                 if e.format == ring.format {
                     put(e, e.layer, ring.images[k], i as u32 * eye_w);
@@ -815,8 +839,7 @@ impl Hub {
             let ring = &self.quads[i];
             let n = faces(m);
             for f in 0..n {
-                let layer = if n == 6 { e.layer * 6 + f } else { e.layer };
-                put(e, layer, ring.images[k], f * e.rect.extent.width.max(0) as u32);
+                put(e, e.layer + f, ring.images[k], f * e.rect.extent.width.max(0) as u32);
             }
         }
         if let Some(staging) = staging {
@@ -867,22 +890,28 @@ impl Hub {
 
         self.value += 1;
         let cmds = [cmd];
+        // Only once submitted: a failed submit leaves the images as they were.
+        let written = || rings.iter().for_each(|r| r.used[k].set(true));
         if self.timeline() {
             let signals = [self.value];
             let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&signals);
             let sems = [self.semaphore];
             let submit = vk::SubmitInfo::default().push_next(&mut timeline).command_buffers(&cmds).signal_semaphores(&sems);
-            d.queue_submit(self.queue, &[submit], self.done[k]).map_err(|e| format!("vkQueueSubmit: {e}"))?;
+            self.done[k].submit(&d, self.queue, submit).map_err(|e| format!("vkQueueSubmit: {e}"))?;
+            written();
         } else {
-            d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.done[k])
-                .map_err(|e| format!("vkQueueSubmit: {e}"))?;
-            d.wait_for_fences(&[self.done[k]], true, u64::MAX).map_err(|e| e.to_string())?;
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            self.done[k].submit(&d, self.queue, submit).map_err(|e| format!("vkQueueSubmit: {e}"))?;
+            written();
+            self.done[k].wait(&d, FRAME_TIMEOUT).map_err(|e| format!("the copy: {e}"))?;
         }
         self.next = (k + 1) % RING;
 
         let mut slot = self.shared.slot.lock().unwrap();
         slot.latest = k;
         slot.latest_value = self.value;
+        slot.started = started;
+        slot.no_picture = eyes.is_empty().then(|| NO_PROJECTION.into());
         slot.views = views.to_vec();
         slot.blend = blend;
         slot.focus = match (&self.focus, focus_size) {
@@ -912,7 +941,11 @@ impl Hub {
                     handles: r.handles.clone(),
                     generation: r.generation,
                     srv_format: r.format.as_raw(),
-                    rect: [src.rect.offset.x, src.rect.offset.y, src.rect.extent.width, src.rect.extent.height],
+                    rect: turned_rect(
+                        [src.rect.offset.x, src.rect.offset.y, src.rect.extent.width, src.rect.extent.height],
+                        r.h as i32,
+                        flipped ^ src.flip,
+                    ),
                     info: *info,
                 })
             })
@@ -1110,7 +1143,7 @@ mod tests {
             for (n, (cs, z)) in frames.iter().enumerate() {
                 app.clear(colour, cs, None);
                 app.clear(depth, &[], Some(*z));
-                hub.submit(&eyes, &[], &[], &depths, FrameBlend::default(), false);
+                hub.submit(&eyes, &[], &[], &depths, FrameBlend::default(), false, n as i64);
                 let slot = shared.slot.lock().unwrap().clone();
                 assert_eq!(slot.handles.len(), RING);
                 assert_eq!((slot.eye_w, slot.eye_h, slot.format), (w, h, rgba.as_raw()));
@@ -1146,7 +1179,7 @@ mod tests {
                 }
                 // The canvas opens the same frame.
                 canvas.open(&slot);
-                let seen = canvas.read_eyes(slot.latest).unwrap();
+                let seen = canvas.read_eyes(&slot, &shared).unwrap().unwrap();
                 assert_eq!((seen.width, seen.height), (w * 2, h));
                 let b = byte(cs[1]);
                 assert_eq!(&seen.bgra[((w + 1) * 4) as usize..((w + 1) * 4 + 4) as usize], [b[2], b[1], b[0], 255], "frame {n}: the canvas's right eye");
@@ -1155,6 +1188,18 @@ mod tests {
                 let last = f32::from_le_bytes(d[d.len() - 4..].try_into().unwrap());
                 assert_eq!((v, last), (*z, *z), "frame {n}: depth");
             }
+            // A frame without a projection layer: nothing of the last one stays.
+            let last = shared.slot.lock().unwrap().clone();
+            hub.submit(&[], &[], &[], &[], FrameBlend::default(), false, 9);
+            let slot = shared.slot.lock().unwrap().clone();
+            assert_eq!((slot.no_picture.as_deref(), slot.started, slot.depth.len()), (Some(NO_PROJECTION), 9, 0));
+            canvas.open(&slot);
+            assert!(canvas.read_eyes(&slot, &shared).unwrap().unwrap().bgra.chunks(4).all(|p| p == [0, 0, 0, 255]), "cleared");
+            assert!(canvas.read_eyes(&last, &shared).unwrap().is_some(), "the frame before is still whole");
+            hub.submit(&[], &[], &[], &[], FrameBlend::default(), false, 10);
+            hub.submit(&[], &[], &[], &[], FrameBlend::default(), false, 11);
+            app.device.device_wait_idle().unwrap();
+            assert!(canvas.read_eyes(&last, &shared).unwrap().is_none(), "its image may be written again");
             // The canvas draws (no swapchain: nothing to show it in).
             assert!(canvas.ensure((40, 30)).unwrap());
             let mut list = canvas.begin().unwrap();
