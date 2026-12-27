@@ -177,6 +177,14 @@ impl Canvas {
     }
 }
 
+/// A GPU test on a machine without one: skipped, or failed where
+/// XRMIMIC_REQUIRE_GPU=1 says it must run (cargo counts a skip as a pass).
+#[cfg(test)]
+pub(crate) fn no_gpu() {
+    assert!(!std::env::var("XRMIMIC_REQUIRE_GPU").is_ok_and(|v| v == "1"), "no Vulkan GPU");
+    eprintln!("no Vulkan GPU: skipped");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,13 +204,11 @@ mod tests {
     #[test]
     fn the_device_is_on_the_gpu_asked_for() {
         let Ok((_entry, instance)) = (unsafe { instance() }) else {
-            eprintln!("no Vulkan: skipped");
-            return;
+            return no_gpu();
         };
         let gpus = unsafe { instance.enumerate_physical_devices() }.unwrap_or_default();
         let Some(&gpu) = gpus.iter().find(|&&p| unsafe { instance.get_physical_device_properties(p) }.device_type != vk::PhysicalDeviceType::CPU) else {
-            eprintln!("no Vulkan GPU: skipped");
-            return;
+            return no_gpu();
         };
         let uuid = unsafe { uuid_of(&instance, gpu) };
         let device = device_on(uuid).unwrap();

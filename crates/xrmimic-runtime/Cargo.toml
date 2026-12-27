@@ -68,18 +68,18 @@ features = [
 # windows (winit) and clipboard.
 [target.'cfg(windows)'.dependencies.compushady]
 git = "https://github.com/rdeioris/compushady"
-branch = "main"
+rev = "3beafec16205e4703700a9c7a6ef8eff34fc3c5c"
 default-features = false
 features = ["d3d12", "utils-window", "utils-gamepad"]
 
 # Vulkan on Linux, with its windows (winit) and clipboard.
 [target.'cfg(target_os = "linux")'.dependencies.compushady]
 git = "https://github.com/rdeioris/compushady"
-branch = "main"
+rev = "3beafec16205e4703700a9c7a6ef8eff34fc3c5c"
 default-features = false
 features = ["vulkan", "utils-window", "utils-gamepad"]
 
 # Its shaders are compiled here, at build time, and embedded (DXIL and
 # SPIR-V): the runtime runs inside browser sandboxes, where no compiler loads.
 [build-dependencies]
-compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["dxc", "dxc-download"] }
+compushady = { git = "https://github.com/rdeioris/compushady", rev = "3beafec16205e4703700a9c7a6ef8eff34fc3c5c", default-features = false, features = ["dxc", "dxc-download"] }

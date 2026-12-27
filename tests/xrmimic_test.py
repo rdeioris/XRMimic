@@ -23,14 +23,15 @@ configurations, blend modes, strings and paths, D3D11 requirements, the
 session lifecycle and its events, reference spaces (VIEW, LOCAL, STAGE,
 LOCAL_FLOOR) and STAGE bounds, swapchain formats and their errors, MSAA
 colour and depth, frame pacing, time conversion, actions (Touch bindings,
-state, poses, bound sources, names), haptics, the simulated head motion, a
+state, poses, bound sources, names, suggestions refused), haptics, the simulated head motion, a
 controller put down apart from the head, the Input tab, hands
 (XR_EXT_hand_tracking, XR_EXT_hand_interaction), device presets, a play-area
 change event, and in the window: the projection layer, quad (both eyes and
 one eye), cylinder, equirect and cube layers, the Depth view, the Centre
 view, reprojection with and without depth, depth-tested layers, the
-play-area boundary and the haptics bar; and through the API the visibility
-mask (XR_KHR_visibility_mask) and the view configuration's field of view
+play-area boundary and the haptics bar; a headset without a window
+(XRMIMIC_WINDOW=off); and through the API the visibility mask
+(XR_KHR_visibility_mask) and the view configuration's field of view
 (XR_EPIC_view_configuration_fov). Not covered here: Chrome (see
 tools/smoke/smoke.mjs), the runtime switch, the Linux/Vulkan backend.
 """
@@ -39,6 +40,7 @@ import ctypes
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -58,11 +60,13 @@ SERVER_EXE = os.path.join(os.path.dirname(DLL), 'xrmimic-server.exe')
 
 XR = dict(
     SUCCESS=0, TIMEOUT_EXPIRED=1, EVENT_UNAVAILABLE=4, SPACE_BOUNDS_UNAVAILABLE=7, SESSION_NOT_FOCUSED=8,
-    ERROR_VALIDATION_FAILURE=-1, ERROR_FEATURE_UNSUPPORTED=-8, ERROR_EXTENSION_NOT_PRESENT=-9,
+    ERROR_VALIDATION_FAILURE=-1, ERROR_RUNTIME_FAILURE=-2, ERROR_FEATURE_UNSUPPORTED=-8, ERROR_EXTENSION_NOT_PRESENT=-9,
     ERROR_SIZE_INSUFFICIENT=-11, ERROR_HANDLE_INVALID=-12, ERROR_SESSION_NOT_RUNNING=-16,
-    ERROR_PATH_FORMAT_INVALID=-21, ERROR_PATH_UNSUPPORTED=-22, ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED=-26,
+    ERROR_PATH_FORMAT_INVALID=-21, ERROR_PATH_UNSUPPORTED=-22, ERROR_LAYER_INVALID=-23, ERROR_LAYER_LIMIT_EXCEEDED=-24,
+    ERROR_SWAPCHAIN_RECT_INVALID=-25, ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED=-26, ERROR_TIME_INVALID=-30, ERROR_POSE_INVALID=-39,
     ERROR_ACTION_TYPE_MISMATCH=-27, ERROR_SESSION_NOT_STOPPING=-29, ERROR_REFERENCE_SPACE_UNSUPPORTED=-31,
-    ERROR_CALL_ORDER_INVALID=-37, ERROR_ACTIONSET_NOT_ATTACHED=-46, ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED=-41,
+    ERROR_FORM_FACTOR_UNAVAILABLE=-35, ERROR_CALL_ORDER_INVALID=-37, ERROR_ACTIONSET_NOT_ATTACHED=-46, ERROR_ACTIONSETS_ALREADY_ATTACHED=-47,
+    ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED=-41,
 )
 RESULT_NAME = {v: k for k, v in XR.items()}
 
@@ -454,10 +458,10 @@ def check(r, what=''):
 
 
 class Swapchain:
-    def __init__(self, app, width, height, fmt=RGBA8, samples=1, faces=1, depth=False):
+    def __init__(self, app, width, height, fmt=RGBA8, samples=1, faces=1, depth=False, layers=1):
         self.app, self.width, self.height, self.fmt, self.faces = app, width, height, fmt, faces
         ci = SwapchainCreateInfo(usageFlags=USAGE_DEPTH if depth else USAGE_COLOR, format=fmt, sampleCount=samples,
-                                 width=width, height=height, faceCount=faces, arraySize=1, mipCount=1)
+                                 width=width, height=height, faceCount=faces, arraySize=layers, mipCount=1)
         self.handle = c_uint64()
         check(app.f('xrCreateSwapchain')(app.session, byref(ci), byref(self.handle)), 'xrCreateSwapchain')
         n = c_uint32()
@@ -470,6 +474,8 @@ class Swapchain:
             self.views = [d3d.dsv(t) for t in self.textures]
         elif faces == 6:
             self.views = [[d3d.rtv(t, f) for f in range(6)] for t in self.textures]
+        elif layers > 1:
+            self.views = [[d3d.rtv(t, l) for l in range(layers)] for t in self.textures]
         else:
             self.views = [d3d.rtv(t) for t in self.textures]
 
@@ -481,8 +487,8 @@ class Swapchain:
         fn(self.views[idx.value], self.textures[idx.value])
         check(self.app.f('xrReleaseSwapchainImage')(self.handle, None), 'release')
 
-    def sub(self, x=0, y=0, w=None, h=None):
-        return SwapchainSubImage(self.handle.value, Rect2Di(x, y, w or self.width, h or self.height), 0)
+    def sub(self, x=0, y=0, w=None, h=None, layer=0):
+        return SwapchainSubImage(self.handle.value, Rect2Di(x, y, w or self.width, h or self.height), layer)
 
 
 DEFAULT_EXTENSIONS = [
@@ -509,6 +515,7 @@ class App:
         self.events = []
         self.state = 0
         self.session = None
+        self.display_time = 0
         self.d3d = None
         self.extensions = extensions
 
@@ -542,6 +549,7 @@ class App:
         r = self.f('xrCreateInstance')(byref(ci), byref(inst))
         if r == 0:
             self.instance = inst
+            self.enabled = set(extensions)
             self.funcs = {k: v for k, v in self.funcs.items() if k in ('xrCreateInstance',)}
         return r
 
@@ -617,7 +625,10 @@ class App:
             time.sleep(0.005)
         raise RuntimeError(f'no {name} state (now {STATE_NAMES[self.state]})')
 
-    def locate(self, space, base, t=0):
+    def locate(self, space, base, t=None):
+        """`space` in `base` at time `t`; by default as of now (any time past the last frame's)."""
+        if t is None:
+            t = self.display_time + 10**9
         loc = SpaceLocation()
         check(self.f('xrLocateSpace')(space, base, c_int64(t), byref(loc)), 'xrLocateSpace')
         return loc
@@ -638,6 +649,7 @@ class App:
         returns the layers (structures, kept alive here), end."""
         fs = FrameState()
         check(self.f('xrWaitFrame')(self.session, None, byref(fs)), 'xrWaitFrame')
+        self.display_time = fs.predictedDisplayTime
         check(self.f('xrBeginFrame')(self.session, None), 'xrBeginFrame')
         vli = ViewLocateInfo(viewConfigurationType=2, displayTime=fs.predictedDisplayTime, space=self.local.value)
         vs = ViewState()
@@ -681,14 +693,15 @@ class App:
         self.f('xrDestroyInstance')(self.instance)
 
     # -- layers
-    def projection(self, swapchains, views, depth=None, stale=0.0):
+    def projection(self, swapchains, views, depth=None, stale=0.0, layers=(0, 0)):
         """A projection layer: per eye, its own swapchain (list of 2) and, if
-        given, depth info (list of 2 CompositionLayerDepthInfo)."""
+        given, depth info (list of 2 CompositionLayerDepthInfo) and the array
+        layer it is in."""
         pv = (CompositionLayerProjectionView * 2)()
         for e in range(2):
             p = Posef.from_buffer_copy(views[e].pose)
             p.position.x -= stale
-            pv[e] = CompositionLayerProjectionView(pose=p, fov=views[e].fov, subImage=swapchains[e].sub())
+            pv[e] = CompositionLayerProjectionView(pose=p, fov=views[e].fov, subImage=swapchains[e].sub(layer=layers[e]))
             if depth:
                 pv[e].next = ctypes.addressof(depth[e])
         layer = CompositionLayerProjection(space=self.local.value, viewCount=2, views=pv)
@@ -835,6 +848,9 @@ def s_audio():
     check(app.create_instance(), 'xrCreateInstance')
     out = ctypes.create_unicode_buffer(128)
     r = app.f('xrGetAudioOutputDeviceGuidOculus')(app.instance, out)
+    if ctypes.windll.winmm.waveOutGetNumDevs() == 0:  # as on a hosted CI runner
+        c.eq('no speakers here: a runtime failure', RESULT_NAME.get(r, r), 'ERROR_RUNTIME_FAILURE')
+        return c
     c.eq('output device found', RESULT_NAME.get(r, r), 'SUCCESS')
     # A Windows endpoint id: {0.0.0.00000000}.{guid} for render devices.
     c.ok('output is a render endpoint id', out.value.startswith('{0.0.0.'), out.value)
@@ -887,8 +903,10 @@ def s_api():
     bad = c_uint64()
     c.eq('malformed path refused', RESULT_NAME.get(app.f('xrStringToPath')(app.instance, c_char_p(b'no/leading/slash'), byref(bad))),
          'ERROR_PATH_FORMAT_INVALID')
-    # The session got to FOCUSED through its states.
+    # The session gets to FOCUSED through its states with its first frame.
     app.poll()
+    c.eq('no focus before a frame', STATE_NAMES[app.state], 'READY')
+    app.frame(lambda views, fs: [])
     c.eq('session states', [e[1] for e in app.events if e[0] == 'state'][:5], ['IDLE', 'READY', 'SYNCHRONIZED', 'VISIBLE', 'FOCUSED'])
     # Reference spaces.
     spaces = (c_int32 * 8)()
@@ -926,7 +944,8 @@ def s_api():
     c.eq('4x MSAA colour swapchain', make(sampleCount=4), 'SUCCESS')
     c.eq('4x MSAA depth swapchain', make(sampleCount=4, format=D32_FLOAT, usageFlags=USAGE_DEPTH), 'SUCCESS')
     c.eq('cube swapchain', make(faceCount=6), 'SUCCESS')
-    c.eq('16x MSAA refused', make(sampleCount=16), 'ERROR_FEATURE_UNSUPPORTED')
+    # (D3D11 has no more than 32; 16 is up to the adapter, and Windows' software one has it.)
+    c.eq('64x MSAA refused', make(sampleCount=64), 'ERROR_FEATURE_UNSUPPORTED')
     c.eq('MSAA cube refused', make(sampleCount=4, faceCount=6), 'ERROR_FEATURE_UNSUPPORTED')
     c.eq('unknown format refused', make(format=2), 'ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED')
     sc = Swapchain(app, 64, 64)
@@ -1037,7 +1056,8 @@ class Actions:
             hand += [(self.trigger, f'/user/hand/{side}/input/pinch_ext/value'),
                      (self.squeeze, f'/user/hand/{side}/input/grasp_ext/value'),
                      (self.grip, f'/user/hand/{side}/input/grip/pose')]
-        suggest('/interaction_profiles/ext/hand_interaction_ext', hand)
+        if 'XR_EXT_hand_interaction' in app.enabled:
+            suggest('/interaction_profiles/ext/hand_interaction_ext', hand)
         sets = (c_uint64 * 1)(self.set.value)
         check(f('xrAttachSessionActionSets')(app.session, byref(SessionActionSetsAttachInfo(countActionSets=1, actionSets=sets))))
 
@@ -1449,6 +1469,28 @@ def s_layers():
 
 
 @scenario
+def s_array():
+    """Both eyes in one two-layer swapchain (single-pass stereo): each eye shows
+    its own layer, in the window and in the frame capture."""
+    c = Checks()
+    app = App()
+    app.start()
+    eyes = Swapchain(app, app.eye_w, app.eye_h, layers=2)
+
+    def render(i, views, fs):
+        eyes.paint(lambda vs, t: [app.d3d.clear(v, colour) for v, colour in zip(vs, (RED, GREEN))])
+        return [app.projection([eyes, eyes], views, layers=(0, 1))]
+    app.run(render, snapshot=snapshot_path())
+    app.stop()
+    win = Window(snapshot_path(), app.eye_w, app.eye_h)
+    cw, ch, cpx = read_bmp(os.environ['XRMIMIC_CAPTURE'])
+    for e, (name, colour) in enumerate((('left', RED), ('right', GREEN))):
+        c.colour(f'window: {name} eye is layer {e}', win.px(win.x0 + (2 * e + 1) * win.vw / 4, win.y0 + win.vh / 2), rgb(colour))
+        c.colour(f'capture: {name} eye is layer {e}', cpx((2 * e + 1) * cw // 4, ch // 2), rgb(colour))
+    return c
+
+
+@scenario
 def s_cube():
     """An opaque cube layer at infinity: straight ahead is its -Z face."""
     c = Checks()
@@ -1840,6 +1882,7 @@ def s_control():
     # The device: a preset; the play area changes, the app is told.
     st, d = ctl.post('/v1/device', {'preset': 'index'})
     c.ok('device preset', st == 200 and d['device'] == 'Valve Index', (st, d))
+    c.eq('the controllers wait for the next session', d.get('next_session'), ['controllers'])
     run(10)
     c.ok('play-area change event', any(e[0] == 'space_change' for e in app.events), app.events[-4:])
     st, d = ctl.post('/v1/device', {'settings': 'play_area_m=banana'})
@@ -1983,14 +2026,15 @@ def s_stepped():
     n = 180
     app.run(render, frames=n)
     wall = time.perf_counter() - t0
-    period = round(1e9 / 90)
+    period = round(1e9 / 30)
     steps = {b - a for a, b in zip(times, times[1:])}
     c.ok('display times exactly one period apart', steps == {period} or steps == {period - 1, period, period + 1}, sorted(steps)[:5])
     end = app.locate(view, app.stage).pose.position
     walked = start.z - end.z
     # Walking starts with the first frame; xrWaitFrame steps the user before each frame.
     c.near('walked exactly frames x period x 1.4 m/s (m)', walked, n * period / 1e9 * 1.4, 0.001)
-    c.ok('frames do not wait for real time (this Python app is the limit)', True, f'{n} frames in {wall:.2f} s')
+    c.ok('frames do not wait for real time (30 Hz; this Python app is the limit)', wall < 0.8 * n * period / 1e9,
+         f'{n} frames in {wall:.2f} s')
     _, state = ctl.get('/v1/state')
     c.ok('state: stepped clock', state['session']['clock']['stepped'], state['session']['clock'])
     # Pause, step, resume: the frame loop runs on another thread now.
@@ -2006,7 +2050,9 @@ def s_stepped():
             i += 1
     t = threading.Thread(target=loop)
     t.start()
-    time.sleep(0.2)
+    f = ctl.get('/v1/state')[1]['session']['frame']
+    st, _ = ctl.get(f'/v1/wait?frame={f + 5}&timeout_ms=10000')
+    c.ok('the frame loop runs', st == 200, st)
     ctl.post('/v1/clock', {'paused': True})
     time.sleep(0.2)
     f0 = ctl.get('/v1/state')[1]['session']['frame']
@@ -2014,14 +2060,102 @@ def s_stepped():
     f1 = ctl.get('/v1/state')[1]['session']['frame']
     c.ok('paused: no frames', f1 - f0 <= 1, (f0, f1))
     st, r = ctl.post('/v1/clock', {'step': 10, 'wait': True})
-    c.ok('step 10: exactly ten more frames', st == 200 and r['frame'] - f1 in (10, 11), (f1, r))
+    c.ok('step 10: exactly ten more frames', st == 200 and r['frame'] - f1 == 10, (f1, r))
     time.sleep(0.2)
     f2 = ctl.get('/v1/state')[1]['session']['frame']
     c.ok('still paused after the steps', f2 - r['frame'] <= 1, (r['frame'], f2))
     ctl.post('/v1/clock', {'paused': False})
-    time.sleep(0.3)
+    ctl.get(f'/v1/wait?frame={f2 + 11}&timeout_ms=10000')
     f3 = ctl.get('/v1/state')[1]['session']['frame']
     c.ok('resumed: frames run again', f3 - f2 > 10, (f2, f3))
+    stop.set()
+    t.join(10)
+    app.stop()
+    return c
+
+@scenario
+def s_frames():
+    """What xrEndFrame refuses, and captures: always of a frame that came after
+    they were asked for, never an old picture of an app that shows nothing."""
+    import types
+    c = Checks()
+    app = App()
+    app.start()
+    ctl = Control()
+    eyes = eye_swapchains(app)
+    colours = [RED, GREEN]
+
+    def render(i, views, fs):
+        paint_eyes(app, eyes, colours)
+        return [app.projection(eyes, views)]
+
+    def end(change=lambda layer: None, layers=1, when=None):
+        """A frame whose projection layer `change` altered; xrEndFrame's result."""
+        fs = FrameState()
+        check(app.f('xrWaitFrame')(app.session, None, byref(fs)), 'xrWaitFrame')
+        check(app.f('xrBeginFrame')(app.session, None), 'xrBeginFrame')
+        paint_eyes(app, eyes, colours)
+        layer = app.projection(eyes, [types.SimpleNamespace(pose=p, fov=f) for p, f in app.last_views])
+        change(layer)
+        ptrs = (c_void_p * layers)(*[ctypes.addressof(layer)] * layers)
+        fei = FrameEndInfo(displayTime=fs.predictedDisplayTime if when is None else when, environmentBlendMode=1, layerCount=layers, layers=ptrs)
+        r = app.f('xrEndFrame')(app.session, byref(fei))
+        return RESULT_NAME.get(r, r)
+
+    def sub(**kw):
+        return lambda layer: [setattr(layer._keep[0][1], 'subImage', SwapchainSubImage(eyes[1].handle.value, Rect2Di(kw.get('x', 0), 0, eyes[1].width, eyes[1].height), kw.get('index', 0)))]
+
+    def turned(layer):
+        layer._keep[0][0].pose = pose(q=(0, 0, 0, 0))
+
+    app.run(render, frames=20)
+    c.eq('a good frame', end(), 'SUCCESS')
+    c.eq('a rectangle outside the image', end(sub(x=1)), 'ERROR_SWAPCHAIN_RECT_INVALID')
+    c.eq('an array index past the image', end(sub(index=1)), 'ERROR_VALIDATION_FAILURE')
+    c.eq('no rotation', end(turned), 'ERROR_POSE_INVALID')
+    c.eq('no space', end(lambda layer: setattr(layer, 'space', 0)), 'ERROR_HANDLE_INVALID')
+    c.eq('17 layers', end(layers=17), 'ERROR_LAYER_LIMIT_EXCEEDED')
+    c.eq('no display time', end(when=0), 'ERROR_TIME_INVALID')
+    # Stepped by hand: a capture after the step shows that step's frame.
+    import threading
+    stop = threading.Event()
+    blank = []
+
+    def loop():
+        while not stop.is_set():
+            app.frame(lambda v, fs: [] if blank else render(0, v, fs))
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    ctl.post('/v1/clock', {'paused': True})
+    st, _ = ctl.get('/v1/capture/eyes?format=bmp', raw=True)
+    c.eq('paused and captured at once', st, 200)
+    time.sleep(0.1)
+    ctl.post('/v1/clock', {'step': 1, 'wait': True})
+    path = os.path.join(os.getcwd(), 'step.bmp')
+    wrong = []
+    for i in range(20):
+        colours[0] = [BLUE, RED][i % 2]
+        ctl.post('/v1/clock', {'step': 1, 'wait': True})
+        for what in ('eyes', 'window'):
+            st, bmp = ctl.get(f'/v1/capture/{what}?format=bmp', raw=True)
+            if what == 'eyes' and st == 200:
+                open(path, 'wb').write(bmp)
+                w, h, px = read_bmp(path)
+                if max(abs(a - b) for a, b in zip(px(w // 4, h // 2), rgb(colours[0]))) > 3:
+                    wrong.append(i)
+            elif st != 200:
+                wrong.append((i, what, st))
+    c.eq('each stepped frame captured as itself', wrong, [])
+    blank.append(1)
+    ctl.post('/v1/clock', {'step': 1, 'wait': True})
+    st, r = ctl.get('/v1/capture/eyes?format=bmp')
+    c.ok('no projection layer: said so', st == 504 and 'no projection layer' in str(r), (st, r))
+    ctl.post('/v1/clock', {'paused': False})
+    st, r = ctl.get('/v1/capture/eyes?format=bmp')
+    c.ok('the same while frames run', st == 504 and 'no projection layer' in str(r), (st, r))
+    blank.clear()
+    st, _ = ctl.get('/v1/capture/eyes?format=bmp', raw=True)
+    c.eq('it draws again', st, 200)
     stop.set()
     t.join(10)
     app.stop()
@@ -2103,6 +2237,28 @@ def blank_frames(app, n, each=None):
 
 
 @scenario
+def s_binding_paths():
+    """Suggested bindings are checked against the profile's paths: one it lacks refuses
+    the whole suggestion; none are taken once the action sets are attached."""
+    c = Checks()
+    app = App()
+    app.start()
+    io = InputApp(app)
+    aset = io.set('game')
+    fire, press = io.action(aset, 'fire', FLOAT_INPUT), io.action(aset, 'press', BOOLEAN_INPUT)
+    trigger = (fire, '/user/hand/right/input/trigger/value')
+    c.eq('an Index trackpad has no click', io.suggest([trigger, (press, '/user/hand/right/input/trackpad/click')],
+                                                      '/interaction_profiles/valve/index_controller'), 'ERROR_PATH_UNSUPPORTED')
+    c.eq('a Touch trigger accepted', io.suggest([trigger]), 'SUCCESS')
+    io.attach(aset)
+    c.eq('refused after the attach', io.suggest([trigger]), 'ERROR_ACTIONSETS_ALREADY_ATTACHED')
+    blank_frames(app, 5, lambda: io.sync(aset))
+    c.eq('the accepted binding is active', io.state(fire, FLOAT_INPUT), (True, 0.0))
+    app.stop()
+    return c
+
+
+@scenario
 def s_palm_pose():
     """XR_EXT_palm_pose: palm_ext/pose and grip_surface/pose beside the grip, turned
     to point along the fingers; /v1/state reports it."""
@@ -2118,6 +2274,7 @@ def s_palm_pose():
     c.eq('palm_ext refused without the extension', io.suggest([(a0, '/user/hand/left/input/palm_ext/pose')]),
          'ERROR_PATH_UNSUPPORTED')
     check(app.f('xrDestroyInstance')(app.instance))
+    app.instance = c_uint64(0)
     app.start()
     ctl = Control()
     io = InputApp(app)
@@ -2207,6 +2364,85 @@ def s_user_presence():
     c.eq('xrSyncActions focused again', results[-1], 'SUCCESS')
     c.eq('bad body refused', ctl.post('/v1/presence', {'present': 'yes'})[0], 400)
     app.stop()
+    return c
+
+
+@scenario
+def s_restart():
+    """VR started again in the same process (a new instance, device and session): the user is
+    as the first session left them, and can be changed in between; its states stay readable."""
+    c = Checks()
+    app = App()
+    app.start()
+    ctl = Control()
+    blank_frames(app, 5)
+    ctl.post('/v1/head', {'position': [1.0, 1.6, 0.0]})
+    app.stop()
+    _, state = ctl.get('/v1/state')
+    c.eq('no session', state['session'], None)
+    c.eq("the last session's states", state['last_session']['states'][-3:], ['STOPPING', 'IDLE', 'EXITING'])
+    c.eq('a late wait for its end', ctl.get('/v1/wait?state=EXITING&timeout_ms=0')[0], 200)
+    c.eq('the headset taken off in between', ctl.post('/v1/presence', {'present': False})[0], 200)
+    app = App()
+    app.start()
+    blank_frames(app, 5)
+    c.eq('second session: the headset is still off', STATE_NAMES[app.state], 'VISIBLE')
+    head = app.locate(app.space(SPACE_VIEW), app.stage).pose.position
+    c.near('the head where it was', head.x, 1.0, 0.01)
+    app.stop()
+    return c
+
+
+@scenario
+def s_no_window():
+    """XRMIMIC_WINDOW=off, as on a machine without a GPU: no window, and the eye captures, a device
+    file with two unlike eyes, a restart and a missing headset work."""
+    c = Checks()
+    app = App()
+    app.start()
+    ctl = Control()
+    eyes = eye_swapchains(app)
+
+    def render(i, views, fs):
+        paint_eyes(app, eyes, [RED, GREEN])
+        return [app.projection(eyes, views)]
+    app.run(render, frames=20)
+    sess = ctl.get('/v1/state')[1]['session']
+    c.eq('focused', sess['state'], 'FOCUSED')
+    window = sess['window'] or {}
+    c.ok('no window', window.get('window') is False and 'XRMIMIC_WINDOW=off' in (window.get('error') or ''), window)
+    w = Background(lambda: ctl.get('/v1/capture/eyes?format=bmp', raw=True))
+    frames_until(app, render, w.done)
+    w.thread.join()
+    st, bmp = w.result
+    c.eq('eye capture: 200', st, 200)
+    if st == 200:
+        path = os.path.join(os.getcwd(), 'eyes.bmp')
+        with open(path, 'wb') as fh:
+            fh.write(bmp)
+        ew, eh, epx = read_bmp(path)
+        c.colour('eye capture: left eye', epx(ew // 4, eh // 2), rgb(RED))
+        c.colour('eye capture: right eye', epx(3 * ew // 4, eh // 2), rgb(GREEN))
+    c.eq('no window to capture', ctl.get('/v1/capture/window')[0], 504)
+    # The device file: each eye turned 5 degrees outwards, one angle of the right eye its own.
+    for e, turn in ((0, 5.0), (1, -5.0)):
+        for what, y in (('xrLocateViews', app.last_views[e][0].orientation.y), ('state', sess['user']['eyes'][e]['orientation'][1])):
+            c.near(f'eye {e} turned ({what})', math.degrees(2 * math.asin(y)), turn, 0.01)
+    fov = app.last_views[1][1]
+    c.near('right eye: its own left angle', math.degrees(fov.left), -44.0, 0.01)
+    c.near('right eye: the rest mirrors the left', math.degrees(fov.right), 52.0, 0.01)
+    # A restart: stopped before the app calls anything, ready with xrEndSession.
+    c.eq('restart', ctl.post('/v1/session', {'limit': 'RESTART'})[0], 200)
+    c.eq('stopping at once', ctl.get('/v1/state')[1]['session']['state'], 'STOPPING')
+    check(app.f('xrEndSession')(app.session), 'xrEndSession')
+    c.eq('ready with xrEndSession', ctl.get('/v1/state')[1]['session']['state'], 'READY')
+    app.poll()
+    c.eq('the events', [e[1] for e in app.events if e[0] == 'state'][-5:], ['VISIBLE', 'SYNCHRONIZED', 'STOPPING', 'IDLE', 'READY'])
+    c.eq('the headset unplugged', ctl.post('/v1/device', {'settings': 'headset=0'})[0], 200)
+    r = app.f('xrGetSystem')(app.instance, byref(SystemGetInfo(formFactor=1)), byref(c_uint64()))
+    c.eq('no system without it', RESULT_NAME.get(r, r), 'ERROR_FORM_FACTOR_UNAVAILABLE')
+    app.f('xrDestroySession')(app.session)
+    app.f('xrDestroyInstance')(app.instance)
     return c
 
 
@@ -2373,8 +2609,10 @@ def s_script_api():
     ctl = Control()
     acts = Actions(app)
     eyes = eye_swapchains(app)
+    times = []
 
     def render(i, views, fs):
+        times.append(fs.predictedDisplayTime)
         acts.sync()
         paint_eyes(app, eyes, [RED, GREEN])
         return [app.projection(eyes, views)]
@@ -2477,6 +2715,8 @@ def s_script_api():
              (u['yaw'], u['controllers'][0]['input']['trigger']))
     finally:
         end()
+    c.ok('display times never go back, also as scripts take the clock and hand it back',
+         all(b > a for a, b in zip(times, times[1:])), min((b - a for a, b in zip(times, times[1:])), default=0))
     app.stop()
     return c
 
@@ -2511,6 +2751,7 @@ TESTS = {
     'view_fov_epic': ('view_fov', {}, False),
     'layers': ('layers', {'XRMIMIC_CAPTURE_FRAME': '60'}, True),
     'layers_msaa': ('layers', {'XRMIMIC_PY_MSAA': '1', 'XRMIMIC_CAPTURE_FRAME': '60'}, True),
+    'array_eyes': ('array', {'XRMIMIC_CAPTURE_FRAME': '60'}, True),
     'cube_layer': ('cube', {}, True),
     'depth_view': ('depth_view', {'XRMIMIC_TEST_DEPTH_VIEW': '1'}, True),
     'depth_view_msaa': ('depth_view', {'XRMIMIC_TEST_DEPTH_VIEW': '1', 'XRMIMIC_PY_MSAA': '1'}, True),
@@ -2522,15 +2763,24 @@ TESTS = {
     'boundary_without_play_area': ('boundary', {'XRMIMIC_PY_PLAY_AREA': '0', 'XRMIMIC_PY_NO_PLAY_AREA': '1'}, True),
     'haptics_bar': ('haptics_bar', {}, True),
     'control': ('control', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, True),
+    'frames': ('frames', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'eye_gaze': ('eye_gaze', {'XRMIMIC_DEVICE': 'questpro', 'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'control_token': ('control_token', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CONTROL_TOKEN': 's3cret'}, False),
-    'stepped_clock': ('stepped', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CLOCK': 'step', 'XRMIMIC_TEST_MOVE': '1'}, False),
+    # 30 Hz: slow enough that even this app's frames come faster when none of them waits.
+    'stepped_clock': ('stepped', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CLOCK': 'step', 'XRMIMIC_TEST_MOVE': '1',
+                                  'XRMIMIC_REFRESH': '30'}, False),
+    'binding_paths': ('binding_paths', {}, False),
     'palm_pose': ('palm_pose', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'user_presence': ('user_presence', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
+    'restart': ('restart', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
+    'no_window': ('no_window', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_WINDOW': 'off',
+                                'XRMIMIC_PY_DEVICE': 'left_eye_yaw=5 right_eye_yaw=-5 right_fov_left=-44'}, False),
     'dpad': ('dpad', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'action_set_priority': ('action_set_priority', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'script_api': ('script_api', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
 }
+if SERVER_MODE:
+    del TESTS['no_window']  # xrmimic-server on Windows always has its window, and RESTART is not for it
 
 
 def child(test):
@@ -2549,11 +2799,14 @@ def child(test):
         env['XRMIMIC_TEST_SNAPSHOT'] = os.path.join(work, 'window.bmp')
     else:
         env['XRMIMIC_HIDDEN'] = '1'
+    settings = env.get('XRMIMIC_PY_DEVICE', '').split()
     if env.get('XRMIMIC_PY_PLAY_AREA'):
-        # The device's play area through a settings file (as the Device tab saves it).
+        settings.append(f'play_area_m={env["XRMIMIC_PY_PLAY_AREA"]}')
+    if settings:
+        # The device through a settings file (as the Device tab saves it).
         dev = os.path.join(work, 'device.ini')
         with open(dev, 'w') as fh:
-            fh.write(f'play_area_m={env["XRMIMIC_PY_PLAY_AREA"]}\n')
+            fh.write('\n'.join(settings) + '\n')
         env['XRMIMIC_DEVICE_FILE'] = dev
     server = None
     if SERVER_MODE:
@@ -2581,9 +2834,9 @@ class XRMimicTest(unittest.TestCase):
         if sys.platform != 'win32':
             raise unittest.SkipTest('XRMimic\'s D3D11 runtime: Windows only')
         if not os.path.exists(DLL):
-            raise unittest.SkipTest(f'{DLL} not built (cargo build --release)')
+            raise FileNotFoundError(f'{DLL} not built (cargo build --release)')
         if SERVER_MODE and not os.path.exists(SERVER_EXE):
-            raise unittest.SkipTest(f'{SERVER_EXE} not built (cargo build --release -p xrmimic-server)')
+            raise FileNotFoundError(f'{SERVER_EXE} not built (cargo build --release -p xrmimic-server)')
 
 
 def _make(test):
@@ -2597,6 +2850,7 @@ def _make(test):
                 print(f'  {"ok  " if good else "FAIL"} {what}: {got} (want {want})')
         self.assertTrue(out['checks'], f'{test}: no checks ran')
         self.assertFalse(failed, f'{test}: ' + '; '.join(f'{w}: got {g}, want {x}' for w, _, g, x in failed) + f' (work folder {work})')
+        shutil.rmtree(work, ignore_errors=True)
     t.__doc__ = (SCENARIOS[TESTS[test][0]].__doc__ or '').strip().splitlines()[0]
     return t
 
@@ -2655,10 +2909,19 @@ class DemoScriptTest(unittest.TestCase):
         if sys.platform != 'win32':
             raise unittest.SkipTest('the demo is D3D11: Windows only')
         if not os.path.exists(DEMO):
-            raise unittest.SkipTest(f'{DEMO} not built (cargo build --release --examples)')
+            raise FileNotFoundError(f'{DEMO} not built (cargo build --release --examples)')
+
+    def setUp(self):
+        self.made = []
 
     def work(self, tag):
-        return tempfile.mkdtemp(prefix=f'xrmimic-demo-{tag}-')
+        self.made.append(tempfile.mkdtemp(prefix=f'xrmimic-demo-{tag}-'))
+        return self.made[-1]
+
+    def clean(self):
+        """The last line of a test: a failed one keeps its folders."""
+        for d in self.made:
+            shutil.rmtree(d, ignore_errors=True)
 
     def test_script_passes(self):
         """A script turns the head and pulls the trigger on the demo; the report passes, exit code 0."""
@@ -2666,9 +2929,10 @@ class DemoScriptTest(unittest.TestCase):
         code, r = run_demo_script(work, DEMO_SCRIPT)
         self.assertTrue(r.get('passed'), json.dumps(r, indent=1))
         self.assertEqual(r['checks'], 5)
-        self.assertEqual(r['frames'], 38, 'every frame the script stepped, and no other')
+        self.assertEqual(r['frames'], 39, 'the frame that brings FOCUSED, then every frame the script stepped, and no other')
         self.assertTrue(os.path.getsize(os.path.join(work, 'eyes.png')) > 1000)
         self.assertEqual(code, 0)
+        self.clean()
 
     def test_script_fails(self):
         """A failing check gives a failing report (with its frame) and exit code 1."""
@@ -2682,6 +2946,7 @@ class DemoScriptTest(unittest.TestCase):
         self.assertIs(r.get('passed'), False, r)
         self.assertIn('line 2', r.get('error') or '')
         self.assertEqual(code, 1)
+        self.clean()
 
     def test_record_replay(self):
         """The demo recorded while it runs freely, then replayed twice: identical eye captures."""
@@ -2737,6 +3002,7 @@ class DemoScriptTest(unittest.TestCase):
         self.assertNotEqual(shots[0][0], shots[0][1], 'the head moved between the two captures')
         self.assertEqual(shots[0][0], shots[1][0], 'the middle captures of both replays are identical')
         self.assertEqual(shots[0][1], shots[1][1], 'the end captures of both replays are identical')
+        self.clean()
 
 
 if __name__ == '__main__':

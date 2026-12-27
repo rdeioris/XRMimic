@@ -113,6 +113,34 @@ fn set_list_restore_round_trip() {
     assert!(same(&f.value("", "PreviousActiveRuntime").unwrap(), &xr));
 }
 
+/// Nothing was active before XRMimic: Restore takes it off again, its listing
+/// and its grant too. `--unset` leaves another runtime active.
+#[test]
+fn restore_to_none_and_unset() {
+    let f = Fixture::new("none");
+    let (xr, other) = (f.manifest("xr"), f.manifest("other"));
+    assert!(f.run(&["--set", &xr]).status.success());
+    let o = f.run(&["--restore"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(f.value("", "ActiveRuntime"), None);
+    assert_eq!(f.value("AvailableRuntimes", &xr), None);
+    let acl = Command::new("icacls").arg(f.dir.join("xr")).output().unwrap();
+    assert!(!String::from_utf8_lossy(&acl.stdout).contains("ALL APPLICATION PACKAGES:(OI)(CI)(RX)"));
+
+    // --unset with XRMimic active, and after the user went back by hand: the
+    // other runtime is active, and Restore no longer names XRMimic.
+    for sets in [&[&other, &xr][..], &[&other, &xr, &other]] {
+        for m in sets {
+            assert!(f.run(&["--set", m]).status.success());
+        }
+        let o = f.run(&["--unset"]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(same(&f.value("", "ActiveRuntime").unwrap(), &other));
+        assert_eq!(f.value("AvailableRuntimes", &xr), None);
+    }
+    assert_eq!(f.run(&["--restore"]).status.code(), Some(1));
+}
+
 #[test]
 fn refuses_a_missing_runtime_dll() {
     let f = Fixture::new("broken");

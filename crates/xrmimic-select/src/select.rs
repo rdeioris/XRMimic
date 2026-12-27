@@ -42,12 +42,13 @@ impl Item {
     }
 }
 
-/// `xrmimic.json` beside this exe, or the checkout's it was built in: listed,
-/// registered or not.
+/// `xrmimic.json` beside this exe, or the checkout's it was built in
+/// (`xrmimic-linux.json` on Linux): listed, registered or not.
 pub fn own_manifest() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
-    let built = || dir.ends_with(Path::new("target").join("release")).then(|| dir.join(r"..\..\xrmimic.json"));
+    let checkout = if cfg!(windows) { "xrmimic.json" } else { "xrmimic-linux.json" };
+    let built = || dir.ends_with(Path::new("target").join("release")).then(|| dir.join("..").join("..").join(checkout));
     let m = Some(dir.join("xrmimic.json")).filter(|m| m.exists()).or_else(built).filter(|m| m.exists())?;
     Some(absolute(&m.display().to_string()))
 }
@@ -69,9 +70,12 @@ pub fn items() -> Vec<Item> {
 }
 
 /// An absolute manifest path (relative ones are taken from the current folder).
+/// Linux: links resolved, as `runtimes` shows the active runtime.
 pub fn absolute(manifest: &str) -> String {
     let p = Path::new(manifest.trim().trim_matches('"'));
     let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    #[cfg(not(windows))]
+    let abs = std::fs::canonicalize(&abs).unwrap_or(abs);
     abs.display().to_string()
 }
 
@@ -83,7 +87,8 @@ fn grant_dirs(manifest: &str) -> Vec<PathBuf> {
     let Some(dir) = m.parent().map(Path::to_path_buf) else { return Vec::new() };
     let mut out = vec![dir.clone()];
     let lib = std::fs::read_to_string(m).ok().and_then(|j| runtimes::library_path(m, &j));
-    if let Some(lib_dir) = lib.and_then(|l| l.parent().map(Path::to_path_buf)) {
+    // (A bare file name, on the system's path, has the empty folder.)
+    if let Some(lib_dir) = lib.and_then(|l| l.parent().map(Path::to_path_buf)).filter(|d| !d.as_os_str().is_empty()) {
         let inside = std::path::absolute(&lib_dir).is_ok_and(|l| l.starts_with(&dir));
         if !inside {
             out.push(lib_dir);
@@ -96,11 +101,14 @@ fn grant_dirs(manifest: &str) -> Vec<PathBuf> {
 /// `icacls <dir> /grant *S-1-15-2-1:(OI)(CI)(RX)`: ALL APPLICATION PACKAGES
 /// (Chrome's sandboxed XR process) may read and run what is in `dir`.
 fn grant(dir: &Path) -> Result<(), String> {
-    #[cfg(windows)]
+    icacls(dir, "/grant", &format!("{}:(OI)(CI)(RX)", runtimes::ALL_APP_PACKAGES))
+}
+
+#[cfg(windows)]
+fn icacls(dir: &Path, action: &str, who: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("icacls");
-    cmd.arg(dir).arg("/grant").arg(format!("{}:(OI)(CI)(RX)", runtimes::ALL_APP_PACKAGES)).arg("/Q");
-    #[cfg(windows)]
+    cmd.arg(dir).arg(action).arg(who).arg("/Q");
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let out = cmd.output().map_err(|e| format!("cannot run icacls: {e}"))?;
     if out.status.success() {
@@ -148,21 +156,28 @@ pub fn set(manifest: &str) -> Result<Outcome, (i32, String)> {
         return Err((code::BAD_MANIFEST, format!("{manifest}: {p}; not made active")));
     }
     let root = Root::from_env();
+    // The manifest may be active_runtime.json itself: a link from here on, so followed again.
+    #[cfg(not(windows))]
+    let manifest = {
+        runtimes::keep_active_file(&root).map_err(|e| (code::REGISTRY, format!("{e:?}")))?;
+        absolute(&manifest)
+    };
     let previous = runtimes::active_runtime_in(&root);
     let mut log = Vec::new();
     let result = match apply(&root, &manifest, &mut log) {
-        Err((code::REGISTRY, _)) if root == Root::Machine && !elevated() => set_elevated(&manifest).map(|l| log.extend(l)),
+        Err((code::REGISTRY, _)) if root == Root::Machine && !elevated() => {
+            run_self_elevated(&format!(r#"--set "{manifest}""#)).map(|l| log.extend(l))
+        }
         r => r,
     };
     let now = runtimes::active_runtime_in(&root);
     let changed = now.as_deref().is_some_and(|n| runtimes::same_path(n, &manifest));
     // Keep what it replaced, even when a later step (the grant) failed.
     if changed {
-        if let Some(prev) = previous.as_deref().filter(|p| !runtimes::same_path(p, &manifest)) {
-            match runtimes::save_previous(&root, prev) {
-                Ok(()) => log.push(format!("previous runtime saved: {prev}")),
-                Err(e) => log.push(format!("warning: {e}")),
-            }
+        match runtimes::remember(&root, previous.as_deref(), &manifest) {
+            Ok(true) => log.push(format!("previous runtime saved: {}", previous.unwrap_or_default())),
+            Ok(false) => {}
+            Err(e) => log.push(format!("warning: {e}")),
         }
     }
     result?;
@@ -172,14 +187,99 @@ pub fn set(manifest: &str) -> Result<Outcome, (i32, String)> {
     Ok(Outcome { log })
 }
 
-/// Run `<this exe> --set <manifest> --elevated --log <file>` elevated and
-/// return the lines it logged.
+/// XRMimic's manifests on the system: the active runtime, the listed ones.
+fn registered(root: &Root) -> Vec<String> {
+    let mut all = runtimes::available_runtimes(root);
+    all.extend(runtimes::active_runtime_in(root).filter(|a| !all.iter().any(|m| runtimes::same_path(m, a))));
+    all.retain(|m| runtimes::is_ours(m));
+    all
+}
+
+/// Make `back` active, then take each XRMimic in `root` off it and out of
+/// Chrome's sandbox's reach.
+fn withdraw(root: &Root, back: Option<&str>, log: &mut Vec<String>) -> Result<(), (i32, String)> {
+    if let Some(b) = back {
+        apply(root, b, log)?;
+    }
+    for manifest in registered(root) {
+        match runtimes::remove(root, &manifest) {
+            Ok(true) => log.push(format!("removed from {}: {manifest}", root.describe())),
+            Ok(false) => {} // Linux: only listed
+            Err(WriteError::Denied) => return Err((code::REGISTRY, format!("not allowed to write {}", root.describe()))),
+            Err(WriteError::Other(e)) => return Err((code::REGISTRY, e)),
+        }
+        #[cfg(windows)]
+        for dir in grant_dirs(&manifest).into_iter().filter(|d| d.is_dir()) {
+            icacls(&dir, "/remove:g", runtimes::ALL_APP_PACKAGES).map_err(|e| (code::GRANT, e))?;
+            log.push(format!("took ALL APPLICATION PACKAGES' access to {} back", dir.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Undo what `set` left for XRMimic: its `AvailableRuntimes` values, the
+/// grants, its place as the runtime to restore, and `ActiveRuntime` when it is
+/// XRMimic's. That goes back to the runtime saved, or to none without one.
+pub fn unset() -> Result<Outcome, (i32, String)> {
+    let root = Root::from_env();
+    let mut log = Vec::new();
+    let active = || runtimes::active_runtime_in(&root).filter(|a| runtimes::is_ours(a));
+    // A file with XRMimic's manifest becomes a link to a copy: `withdraw` drops links only.
+    #[cfg(not(windows))]
+    if active().is_some() {
+        runtimes::keep_active_file(&root).map_err(|e| (code::REGISTRY, format!("{e:?}")))?;
+    }
+    let (ours, other) = match runtimes::previous_runtime(&root) {
+        Some(p) if runtimes::is_ours(&p) => (true, None),
+        p => (false, p.filter(|_| active().is_some())),
+    };
+    let problem = other.as_deref().and_then(runtimes::manifest_problem);
+    if let Some(p) = &problem {
+        log.push(format!("warning: no runtime is active now, the one before cannot be used: {p}"));
+    }
+    let back = other.as_deref().filter(|_| problem.is_none());
+    match withdraw(&root, back, &mut log) {
+        Err((code::REGISTRY, _)) if root == Root::Machine && !elevated() => {
+            let back = back.map(|b| format!(r#" --back "{b}""#)).unwrap_or_default();
+            log.extend(run_self_elevated(&format!("--unset{back}"))?);
+        }
+        r => r?,
+    }
+    if ours {
+        runtimes::save_previous(&root, "").unwrap_or_else(|e| log.push(format!("warning: {e}")));
+    }
+    // Linux: set for the whole system (/etc), which `set` never writes.
+    if let Some(a) = active() {
+        return Err((code::REGISTRY, format!("XRMimic is still the active runtime: {a}")));
+    }
+    Ok(Outcome { log })
+}
+
+/// What Restore goes back to: the runtime saved, or "" (none) when XRMimic
+/// is active and none was before it.
+pub fn previous() -> Option<String> {
+    let root = Root::from_env();
+    let none = || runtimes::active_runtime_in(&root).filter(|a| runtimes::is_ours(a)).map(|_| String::new());
+    runtimes::previous_runtime(&root).or_else(none)
+}
+
+/// Make `previous()` active again.
+pub fn restore(previous: &str) -> Result<Outcome, (i32, String)> {
+    if previous.is_empty() {
+        unset()
+    } else {
+        set(previous)
+    }
+}
+
+/// Run `<this exe> <args> --elevated --log <file>` elevated and return the
+/// lines it logged.
 #[cfg(windows)]
-fn set_elevated(manifest: &str) -> Result<Vec<String>, (i32, String)> {
+fn run_self_elevated(args: &str) -> Result<Vec<String>, (i32, String)> {
     let exe = std::env::current_exe().map_err(|e| (code::NOT_ELEVATED, e.to_string()))?;
     let log_file = std::env::temp_dir().join(format!("xrmimic-select-{}.log", std::process::id()));
     let _ = std::fs::remove_file(&log_file);
-    let params = format!(r#"--set "{manifest}" --elevated --log "{}""#, log_file.display());
+    let params = format!(r#"{args} --elevated --log "{}""#, log_file.display());
     let exe_w = windows::core::HSTRING::from(exe.as_os_str());
     let result = runtimes::run_elevated(&exe_w, &params, true).map_err(|e| (code::NOT_ELEVATED, e));
     let lines: Vec<String> = std::fs::read_to_string(&log_file)
@@ -195,7 +295,7 @@ fn set_elevated(manifest: &str) -> Result<Vec<String>, (i32, String)> {
 }
 
 #[cfg(not(windows))]
-fn set_elevated(_: &str) -> Result<Vec<String>, (i32, String)> {
+fn run_self_elevated(_: &str) -> Result<Vec<String>, (i32, String)> {
     Err((code::NOT_ELEVATED, "Windows only".into()))
 }
 
@@ -211,11 +311,20 @@ pub fn elevated() -> bool {
     false
 }
 
-/// The elevated half of `--set`: apply, write the log for the caller, exit.
+/// The elevated half of `--set`.
 pub fn run_elevated_set(manifest: &str, log_file: Option<&Path>) -> i32 {
-    let root = Root::from_env();
+    run_elevated_half(log_file, |root, log| apply(root, manifest, log))
+}
+
+/// The elevated half of `--unset`; `back` is the runtime to make active.
+pub fn run_elevated_unset(back: Option<&str>, log_file: Option<&Path>) -> i32 {
+    run_elevated_half(log_file, |root, log| withdraw(root, back, log))
+}
+
+/// Do `work`, write its log for the caller, return the exit code.
+fn run_elevated_half(log_file: Option<&Path>, work: impl FnOnce(&Root, &mut Vec<String>) -> Result<(), (i32, String)>) -> i32 {
     let mut log = Vec::new();
-    let code = match apply(&root, manifest, &mut log) {
+    let code = match work(&Root::from_env(), &mut log) {
         Ok(()) => code::OK,
         Err((c, e)) => {
             log.push(format!("error: {e}"));

@@ -58,27 +58,35 @@ fn read(path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
     std::fs::read(path).ok().map(Arc::new)
 }
 
+/// The first of `pairs` (regular, strong) in `dir`; without its strong file
+/// the regular one is both.
+#[cfg(any(windows, test))]
+fn pair_in(dir: &std::path::Path, pairs: &[(&str, &str)]) -> Option<[std::path::PathBuf; 2]> {
+    let (regular, strong) = pairs.iter().map(|(r, s)| (dir.join(r), dir.join(s))).find(|(r, _)| r.exists())?;
+    Some([regular.clone(), if strong.exists() { strong } else { regular }])
+}
+
 impl Faces {
     #[cfg(windows)]
     fn find() -> Faces {
         let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
         let mut list = Vec::new();
-        let pair = |variable: &str, regular: &str, strong: &str, list: &mut Vec<Face>| -> Option<[usize; 2]> {
+        let mut pair = |variable: &str, pairs: &[(&str, &str)]| -> Option<[usize; 2]> {
             if let Some(d) = read(&dir.join(variable)) {
                 let a = Face::load(d.clone(), 0, Some(400.0))?;
                 let b = Face::load(d, 0, Some(600.0))?;
-                list.push(a);
-                list.push(b);
+                list.extend([a, b]);
             } else {
-                let a = Face::load(read(&dir.join(regular))?, 0, None)?;
-                let b = Face::load(read(&dir.join(strong))?, 0, None)?;
-                list.push(a);
-                list.push(b);
+                let [regular, strong] = pair_in(&dir, pairs)?;
+                let a = Face::load(read(&regular)?, 0, None)?;
+                let b = Face::load(read(&strong)?, 0, None)?;
+                list.extend([a, b]);
             }
             Some([list.len() - 2, list.len() - 1])
         };
-        let sans = pair("SegUIVar.ttf", "segoeui.ttf", "seguisb.ttf", &mut list);
-        let mono = pair("CascadiaMono.ttf", "consola.ttf", "consolab.ttf", &mut list);
+        // Windows' own, then what Proton and Wine ship.
+        let sans = pair("SegUIVar.ttf", &[("segoeui.ttf", "seguisb.ttf"), ("arial.ttf", "arialbd.ttf"), ("tahoma.ttf", "tahomabd.ttf")]);
+        let mono = pair("CascadiaMono.ttf", &[("consola.ttf", "consolab.ttf"), ("cour.ttf", "courbd.ttf"), ("lucon.ttf", "lucon.ttf")]);
         let fallback = read(&dir.join("seguisym.ttf")).and_then(|d| Face::load(d, 0, None)).map(|f| {
             list.push(f);
             list.len() - 1
@@ -452,6 +460,19 @@ impl Measure for Type {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faces_fall_back_to_what_proton_ships() {
+        let dir = std::env::temp_dir().join(format!("xrmimic-fonts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pairs = [("segoeui.ttf", "seguisb.ttf"), ("arial.ttf", "arialbd.ttf")];
+        assert_eq!(pair_in(&dir, &pairs), None);
+        std::fs::write(dir.join("arial.ttf"), "").unwrap();
+        assert_eq!(pair_in(&dir, &pairs), Some([dir.join("arial.ttf"), dir.join("arial.ttf")]));
+        std::fs::write(dir.join("arialbd.ttf"), "").unwrap();
+        assert_eq!(pair_in(&dir, &pairs), Some([dir.join("arial.ttf"), dir.join("arialbd.ttf")]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn breaks_at_spaces_then_inside_words() {

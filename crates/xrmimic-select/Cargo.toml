@@ -12,7 +12,7 @@ png = "0.17"
 
 # The window is compushady's (winit), on Windows and Linux.
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["utils-window"] }
+compushady = { git = "https://github.com/rdeioris/compushady", rev = "3beafec16205e4703700a9c7a6ef8eff34fc3c5c", default-features = false, features = ["utils-window"] }
 xrmimic-ui = { path = "../xrmimic-ui", features = ["app"] }
 
 [build-dependencies]

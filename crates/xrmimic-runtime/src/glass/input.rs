@@ -95,7 +95,7 @@ impl Panel {
         };
         let haptics = *shared.haptics.lock().unwrap();
         let dpads = shared.dpad.lock().unwrap().clone();
-        let time = crate::time::now_ns();
+        let time = shared.now();
 
         let id = Id::of("input");
         let top = ui.scroll(id, view);
@@ -374,6 +374,7 @@ fn name(row: &InputRow, hands: bool) -> String {
         TriggerValue => "Trigger".into(),
         TriggerTouch => "Trigger touch".into(),
         SqueezeValue => "Grip".into(),
+        SqueezeForce => "Grip force".into(),
         Thumbstick if pad => "Trackpad".into(),
         Thumbstick => "Thumbstick".into(),
         ThumbstickClick if pad => "Pad click".into(),
@@ -382,6 +383,7 @@ fn name(row: &InputRow, hands: bool) -> String {
         ThumbstickTouch => "Stick touch".into(),
         Trackpad => "Trackpad".into(),
         TrackpadClick => "Pad click".into(),
+        TrackpadForce => "Pad force".into(),
         TrackpadTouch => "Pad touch".into(),
         ButtonLowerClick | ButtonUpperClick => letter,
         ButtonLowerTouch | ButtonUpperTouch => format!("{letter} touch"),

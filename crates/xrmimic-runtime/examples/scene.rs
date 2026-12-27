@@ -1116,15 +1116,15 @@ unsafe fn run() -> i32 {
             let o = 54 + ((y * w + x) * 4) as usize;
             b[o + 1] as f32
         };
-        // Both eyes side by side under the 34 px toolbar, letterboxed.
+        // Both eyes side by side, letterboxed in the window.
         let aspect = (eye_w * 2) as f32 / eye_h as f32;
-        let (vw0, vh0) = (w as f32, (h - 34) as f32);
+        let (vw0, vh0) = (w as f32, h as f32);
         let (mut vw, mut vh) = (vw0, vw0 / aspect);
         if vh > vh0 {
             vh = vh0;
             vw = vh0 * aspect;
         }
-        let (x0, y0) = ((vw0 - vw) * 0.5, 34.0 + (vh0 - vh) * 0.5);
+        let (x0, y0) = ((vw0 - vw) * 0.5, (vh0 - vh) * 0.5);
         // Mean grey of a band of rows (fractions of the view's height), both eyes.
         let band = |a: f32, b: f32| {
             let (mut sum, mut n) = (0.0, 0.0);
@@ -1164,14 +1164,14 @@ unsafe fn run() -> i32 {
     let eyes = last.unwrap();
     let (cpose, cfov) = centre_eye((&eyes[0].0, eyes[0].1), (&eyes[1].0, eyes[1].1));
     let aspect = (cfov.right.tan() - cfov.left.tan()) / (cfov.up.tan() - cfov.down.tan());
-    // The view sits under the 34 px toolbar; the centre picture is letterboxed in it.
-    let (vw0, vh0) = (w as f32, (h - 34) as f32);
+    // The centre picture fills the window, letterboxed.
+    let (vw0, vh0) = (w as f32, h as f32);
     let (mut cw, mut ch) = (vw0, vw0 / aspect);
     if ch > vh0 {
         ch = vh0;
         cw = vh0 * aspect;
     }
-    let (x0, y0) = (((vw0 - cw) * 0.5).round() as i32, (34.0 + (vh0 - ch) * 0.5).round() as i32);
+    let (x0, y0) = (((vw0 - cw) * 0.5).round() as i32, ((vh0 - ch) * 0.5).round() as i32);
     let (rw, rh) = (cw.round() as u32, ch.round() as u32);
     let tex = |format: DXGI_FORMAT, bind: u32, usage: D3D11_USAGE, cpu: u32| {
         let mut t = None;

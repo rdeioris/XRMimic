@@ -95,10 +95,13 @@ pub fn manifest_library(json: &str) -> Option<String> {
 }
 
 /// The runtime DLL a manifest names, resolved as the loader does: a relative
-/// path is relative to the manifest's folder.
+/// path is relative to the manifest's folder, a bare file name (returned as
+/// it is) is looked up on the system's library path.
 pub fn library_path(manifest: &Path, json: &str) -> Option<PathBuf> {
-    let lib = PathBuf::from(manifest_library(json)?);
-    if lib.is_absolute() {
+    let name = manifest_library(json)?;
+    let bare = !name.contains(['/', '\\']);
+    let lib = PathBuf::from(name);
+    if bare || lib.is_absolute() {
         return Some(lib);
     }
     // Without the "." components: "E:\pkg\./x.dll" is E:\pkg\x.dll.
@@ -121,7 +124,9 @@ pub fn manifest_problem(manifest: &str) -> Option<String> {
     let Some(lib) = library_path(path, &json) else {
         return Some("the manifest has no runtime.library_path".into());
     };
-    if !lib.is_file() {
+    // A bare file name: only the loader can tell whether the system has it.
+    let bare = lib.parent() == Some(Path::new(""));
+    if !bare && !lib.is_file() {
         return Some(format!("its library_path points at {}, which does not exist", lib.display()));
     }
     None
@@ -131,8 +136,28 @@ pub fn manifest_problem(manifest: &str) -> Option<String> {
 pub fn is_xrmimic(manifest: &str, json: Option<&str>) -> bool {
     let has = |s: &str| s.to_ascii_lowercase().contains("xrmimic");
     json.and_then(manifest_name).is_some_and(|n| has(&n))
-        || json.and_then(manifest_library).is_some_and(|l| has(&l))
+        || json.and_then(manifest_library).is_some_and(|l| has(l.rsplit(['/', '\\']).next().unwrap_or(&l)))
         || Path::new(manifest).file_name().is_some_and(|f| has(&f.to_string_lossy()))
+}
+
+/// `is_xrmimic`, reading the manifest.
+pub fn is_ours(manifest: &str) -> bool {
+    is_xrmimic(manifest, std::fs::read_to_string(manifest).ok().as_deref())
+}
+
+/// Keep what a switch to `manifest` replaced, for "Restore previous" ("" when
+/// nothing was active). One XRMimic replacing another, or a deleted one
+/// replaced, keeps the runtime from before the first. Whether `previous` was
+/// saved.
+pub fn remember(root: &Root, previous: Option<&str>, manifest: &str) -> Result<bool, String> {
+    let previous = previous.unwrap_or_default();
+    let nothing = previous.is_empty() && previous_runtime(root).is_none();
+    let keep = is_ours(previous) && (is_ours(manifest) || !Path::new(previous).exists());
+    if nothing || same_path(previous, manifest) || keep {
+        return Ok(false);
+    }
+    save_previous(root, previous)?;
+    Ok(!previous.is_empty())
 }
 
 /// Same path, as Windows compares them.
@@ -367,25 +392,46 @@ mod win {
         Other(String),
     }
 
-    /// Make `manifest` the active runtime in `root` (64-bit view), and list it
-    /// in `AvailableRuntimes` (enabled) if it is not there yet. HKLM needs an
-    /// elevated process.
-    pub fn write_active(root: &Root, manifest: &str) -> Result<(), WriteError> {
+    fn fail(what: &str, e: WIN32_ERROR) -> WriteError {
+        if e == ERROR_ACCESS_DENIED {
+            WriteError::Denied
+        } else {
+            WriteError::Other(format!("{what}: {}", message(e)))
+        }
+    }
+
+    /// `root` and its `AvailableRuntimes` (64-bit view), both open for writing
+    /// before anything changes.
+    fn writable(root: &Root) -> Result<(Key, Key), WriteError> {
         let (base, path, view) = match root {
             Root::Machine => (HKEY_LOCAL_MACHINE, KEY.to_string(), KEY_WOW64_64KEY),
             Root::Test(k) => (HKEY_CURRENT_USER, k.clone(), REG_SAM_FLAGS(0)),
         };
-        let fail = |what: &str, e: WIN32_ERROR| {
-            if e == ERROR_ACCESS_DENIED {
-                WriteError::Denied
-            } else {
-                WriteError::Other(format!("{what}: {}", message(e)))
-            }
-        };
-        // Open both keys for writing before changing anything.
         let k = create(base, &path, KEY_READ | KEY_SET_VALUE | view).map_err(|e| fail("cannot open the key", e))?;
         let avail = create(base, &format!(r"{path}\AvailableRuntimes"), KEY_READ | KEY_SET_VALUE | view)
             .map_err(|e| fail("cannot open AvailableRuntimes", e))?;
+        Ok((k, avail))
+    }
+
+    /// Undo `write_active(manifest)`: `ActiveRuntime` when it names it, and
+    /// its value in `AvailableRuntimes`. Whether there was any. HKLM needs an
+    /// elevated process.
+    pub fn remove(root: &Root, manifest: &str) -> Result<bool, WriteError> {
+        let (k, avail) = writable(root)?;
+        let delete = |key: &Key, name: &str| match unsafe { RegDeleteValueW(key.0, &HSTRING::from(name)) } {
+            ERROR_SUCCESS => Ok(true),
+            ERROR_FILE_NOT_FOUND => Ok(false),
+            e => Err(fail(&format!("cannot delete {name}"), e)),
+        };
+        let active = get_string(&k, "ActiveRuntime").is_some_and(|a| same_path(&a, manifest)) && delete(&k, "ActiveRuntime")?;
+        Ok(delete(&avail, manifest)? || active)
+    }
+
+    /// Make `manifest` the active runtime in `root` (64-bit view), and list it
+    /// in `AvailableRuntimes` (enabled) if it is not there yet. HKLM needs an
+    /// elevated process.
+    pub fn write_active(root: &Root, manifest: &str) -> Result<(), WriteError> {
+        let (k, avail) = writable(root)?;
         set_string(&k, "ActiveRuntime", manifest).map_err(|e| fail("cannot write ActiveRuntime", e))?;
         let listed = available_runtimes(root).iter().any(|m| same_path(m, manifest));
         if !listed {
@@ -444,12 +490,12 @@ mod win {
         Err("the launcher's helper did not answer (is xrmimic-launch watch running?)".into())
     }
 
-    /// `xrmimic-select.exe` beside this process's exe or in `XRMIMIC_HOME`.
+    /// `xrmimic-select.exe` beside this runtime's DLL, beside this process's
+    /// exe or in `XRMIMIC_HOME`.
     fn selector() -> Option<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
-        if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-            dirs.push(d);
-        }
+        let files = [crate::log::module_path().map(PathBuf::from), std::env::current_exe().ok()];
+        dirs.extend(files.into_iter().flatten().filter_map(|p| p.parent().map(Path::to_path_buf)));
         if let Some(h) = std::env::var_os("XRMIMIC_HOME") {
             dirs.push(PathBuf::from(h));
         }
@@ -473,10 +519,16 @@ mod win {
                 return Err(if msg.is_empty() { format!("xrmimic-select exited with {}", out.status) } else { msg });
             }
         } else {
+            if let Some(p) = manifest_problem(manifest) {
+                return Err(format!("{manifest}: {p}; not made active"));
+            }
             let params = format!(r#"add "HKLM\{KEY}" /v ActiveRuntime /t REG_SZ /d "{manifest}" /f /reg:64"#);
             match run_elevated(&HSTRING::from("reg.exe"), &params, true)? {
                 0 => {}
                 code => return Err(format!("reg.exe exited with {code}")),
+            }
+            if let Err(e) = remember(&Root::from_env(), previous.as_deref(), manifest) {
+                xlog!("{e}");
             }
         }
         xlog!("ActiveRuntime changed: {previous:?} -> {manifest}");
@@ -518,8 +570,8 @@ mod win {
 
 #[cfg(windows)]
 pub use win::{
-    active_runtime, active_runtime_in, available_runtimes, available_runtimes_32_only, list, list_with, previous_runtime, run_elevated, save_previous,
-    set_active, set_active_elevated, write_active, WriteError, REQUEST, RESULT,
+    active_runtime, active_runtime_in, available_runtimes, available_runtimes_32_only, list, list_with, previous_runtime, remove, run_elevated,
+    save_previous, set_active, set_active_elevated, write_active, WriteError, REQUEST, RESULT,
 };
 
 /// Linux: the OpenXR loader's files. The active runtime is
@@ -573,17 +625,24 @@ mod unix {
         out
     }
 
-    /// A link is shown as what it points to.
+    /// A link is shown as what it points to, even when that is gone.
     fn resolved(p: &Path) -> String {
-        std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string()
+        let gone = || std::fs::read_link(p).map(|t| p.parent().unwrap_or(p).join(t));
+        std::fs::canonicalize(p).or_else(|_| gone()).unwrap_or_else(|_| p.to_path_buf()).display().to_string()
     }
 
     pub fn active_runtime() -> Option<String> {
         active_runtime_in(&Root::from_env())
     }
 
+    /// The loader skips a link to a manifest that is gone. The user's to a
+    /// deleted XRMimic still counts here: a switch must not take it for "none
+    /// was active" and forget the runtime before it, and `remove` drops it.
+    /// `list_with` shows what the loader uses instead.
     pub fn active_runtime_in(root: &Root) -> Option<String> {
-        active_files(root).into_iter().find(|f| f.exists()).map(|f| resolved(&f))
+        let own = active_file(root);
+        let counts = |f: &PathBuf| f.exists() || (*f == own && is_ours(&resolved(f)));
+        active_files(root).into_iter().find(counts).map(|f| resolved(&f))
     }
 
     pub fn available_runtimes(root: &Root) -> Vec<String> {
@@ -634,7 +693,7 @@ mod unix {
         let root = Root::from_env();
         let mut candidates = available_runtimes(&root);
         candidates.extend(extra.iter().cloned());
-        let active = active_runtime_in(&root);
+        let active = active_files(&root).iter().find(|f| f.exists()).map(|f| resolved(f));
         candidates.extend(active.iter().cloned());
         build_list(&candidates, active.as_deref(), |p| std::fs::read_to_string(p).ok())
     }
@@ -645,23 +704,57 @@ mod unix {
         Other(String),
     }
 
-    /// Link `active_runtime.json` in the config home to `manifest`.
-    pub fn write_active(root: &Root, manifest: &str) -> Result<(), WriteError> {
-        let f = active_file(root);
-        let fail = |what: &str, e: std::io::Error| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                WriteError::Denied
-            } else {
-                WriteError::Other(format!("{what} {}: {e}", f.display()))
-            }
-        };
-        if let Some(d) = f.parent() {
-            std::fs::create_dir_all(d).map_err(|e| fail("cannot make the folder of", e))?;
+    fn fail(what: &str, f: &Path, e: std::io::Error) -> WriteError {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            WriteError::Denied
+        } else {
+            WriteError::Other(format!("{what} {}: {e}", f.display()))
         }
+    }
+
+    /// Point the link `f` at `target`, replacing what is there at once.
+    fn link(target: &Path, f: &Path) -> Result<(), WriteError> {
         let tmp = f.with_extension("json.xrmimic-new");
         let _ = std::fs::remove_file(&tmp);
-        std::os::unix::fs::symlink(manifest, &tmp).map_err(|e| fail("cannot link", e))?;
-        std::fs::rename(&tmp, &f).map_err(|e| fail("cannot replace", e))
+        std::os::unix::fs::symlink(target, &tmp).map_err(|e| fail("cannot link", f, e))?;
+        std::fs::rename(&tmp, f).map_err(|e| fail("cannot replace", f, e))
+    }
+
+    /// The loader takes an `active_runtime.json` that is a file, not a link:
+    /// make it a link to a copy of itself, so a switch does not lose it. The
+    /// copy stays in the folder: its library_path may be relative to it.
+    pub fn keep_active_file(root: &Root) -> Result<(), WriteError> {
+        let f = active_file(root);
+        if !f.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            return Ok(());
+        }
+        let mut names = (1..).map(|n| f.with_file_name(format!("kept_runtime_{n}.json")));
+        let copy = names.find(|p| p.symlink_metadata().is_err()).unwrap();
+        std::fs::copy(&f, &copy).map_err(|e| fail("cannot keep a copy of", &f, e))?;
+        link(&copy, &f)
+    }
+
+    /// Link `active_runtime.json` in the config home to `manifest` (to the
+    /// file itself when that is a link, so never to `active_runtime.json`).
+    pub fn write_active(root: &Root, manifest: &str) -> Result<(), WriteError> {
+        let f = active_file(root);
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d).map_err(|e| fail("cannot make the folder of", &f, e))?;
+        }
+        keep_active_file(root)?;
+        let target = std::fs::canonicalize(manifest).map_err(|e| fail("cannot link to", Path::new(manifest), e))?;
+        link(&target, &f)
+    }
+
+    /// Undo `write_active(manifest)`: drop the link when it names it. Whether
+    /// it did.
+    pub fn remove(root: &Root, manifest: &str) -> Result<bool, WriteError> {
+        let f = active_file(root);
+        let linked = f.is_symlink() && same_path(&resolved(&f), manifest);
+        if linked {
+            std::fs::remove_file(&f).map_err(|e| fail("cannot remove", &f, e))?;
+        }
+        Ok(linked)
     }
 
     fn previous_file(root: &Root) -> PathBuf {
@@ -687,19 +780,17 @@ mod unix {
 
     pub fn set_active_elevated(manifest: &str) -> Result<(), String> {
         let root = Root::from_env();
+        keep_active_file(&root).map_err(|e| format!("{e:?}"))?;
         let previous = active_runtime_in(&root);
         write_active(&root, manifest).map_err(|e| format!("{e:?}"))?;
-        if let Some(p) = previous.filter(|p| !same_path(p, manifest)) {
-            save_previous(&root, &p)?;
-        }
-        Ok(())
+        remember(&root, previous.as_deref(), manifest).map(|_| ())
     }
 }
 
 #[cfg(not(windows))]
 pub use unix::{
-    active_runtime, active_runtime_in, available_runtimes, available_runtimes_32_only, list, list_with, previous_runtime, save_previous, set_active,
-    set_active_elevated, write_active, WriteError,
+    active_runtime, active_runtime_in, available_runtimes, available_runtimes_32_only, keep_active_file, list, list_with, previous_runtime, remove,
+    save_previous, set_active, set_active_elevated, write_active, WriteError,
 };
 
 #[cfg(test)]
@@ -782,6 +873,20 @@ mod tests {
         assert_eq!(available_runtimes(&root).len(), 2);
         save_previous(&root, "x").unwrap();
         assert_eq!(previous_runtime(&root).as_deref(), Some("x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bare file name is looked up on the system's library path: it cannot
+    /// be checked here, so it is no problem.
+    #[test]
+    fn a_bare_library_name_is_the_loaders_to_find() {
+        let dir = std::env::temp_dir().join(format!("xrmimic-bare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = dir.join("bare.json");
+        std::fs::write(&m, r#"{"runtime":{"name":"X","library_path":"libopenxr_x.so"}}"#).unwrap();
+        assert_eq!(manifest_problem(&m.display().to_string()), None);
+        std::fs::write(&m, r#"{"runtime":{"name":"X","library_path":"./libopenxr_x.so"}}"#).unwrap();
+        assert!(manifest_problem(&m.display().to_string()).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

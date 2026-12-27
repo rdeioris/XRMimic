@@ -145,6 +145,18 @@ impl Pose {
         Pose { orientation: q, position: q.rotate(-self.position) }
     }
 
+    /// The linear (m/s) and angular (rad/s, about the common base's axes)
+    /// velocity of what went from `self` to `to` in `dt` seconds.
+    pub fn velocity(&self, to: &Pose, dt: f32) -> (Vec3, Vec3) {
+        let turn = to.orientation * self.orientation.conjugate();
+        // The shorter way round.
+        let s = if turn.w < 0.0 { -1.0 } else { 1.0 };
+        let axis = Vec3::new(turn.x * s, turn.y * s, turn.z * s);
+        let sin = axis.length();
+        let rate = if sin > 1e-6 { 2.0 * sin.atan2(turn.w * s) / sin } else { 2.0 };
+        ((to.position - self.position).scale(1.0 / dt), axis.scale(rate / dt))
+    }
+
     /// Pose of `target` (given in a common base) expressed in `base_space` (also in that base).
     pub fn relative(base_space: &Pose, target: &Pose) -> Pose {
         base_space.inverse().compose(target)
@@ -407,9 +419,9 @@ pub fn focus_fov(context: Fov) -> Fov {
 }
 
 /// The camera of the headset window's centre view: halfway between the two
-/// eyes, looking where the left eye looks (the eyes share an orientation),
-/// and wide enough to cover both eyes' fields of view (each eye sees further
-/// to its own side).
+/// eyes, looking halfway between where they look, and wide enough to cover both
+/// eyes' fields of view (each eye sees further to its own side; an eye's own
+/// turn is not added).
 pub fn centre_eye(left: (&Pose, Fov), right: (&Pose, Fov)) -> (Pose, Fov) {
     let (a, b) = (left.0.position, right.0.position);
     let position = Vec3::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5);
@@ -419,7 +431,11 @@ pub fn centre_eye(left: (&Pose, Fov), right: (&Pose, Fov)) -> (Pose, Fov) {
         up: left.1.up.max(right.1.up),
         down: left.1.down.min(right.1.down),
     };
-    (Pose::new(left.0.orientation, position), fov)
+    let (q, r) = (left.0.orientation, right.0.orientation);
+    // (q and -q are the same turn: the sum wants the nearer one.)
+    let s = if q.x * r.x + q.y * r.y + q.z * r.z + q.w * r.w < 0.0 { -1.0 } else { 1.0 };
+    let between = Quat { x: q.x + s * r.x, y: q.y + s * r.y, z: q.z + s * r.z, w: q.w + s * r.w }.normalized();
+    (Pose::new(between, position), fov)
 }
 
 /// Multiply a column-major 4x4 by a point (w = 1) and return clip coordinates.
@@ -438,6 +454,17 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-5
+    }
+
+    #[test]
+    fn velocity_is_what_moved_over_the_time() {
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let a = Pose::new(Quat::from_axis_angle(up, 3.0), Vec3::new(1.0, 0.0, 0.0));
+        let b = Pose::new(Quat::from_axis_angle(up, 3.2), Vec3::new(1.0, 0.0, -0.5));
+        let (linear, angular) = a.velocity(&b, 0.1);
+        assert!(close(linear, Vec3::new(0.0, 0.0, -5.0)), "{linear:?}");
+        assert!((angular - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-3, "{angular:?}");
+        assert_eq!(a.velocity(&a, 0.1), (Vec3::ZERO, Vec3::ZERO));
     }
 
     #[test]
@@ -686,6 +713,13 @@ mod tests {
         assert_eq!(c.orientation, q);
         // Symmetric: each side is as wide as the eye on that side sees.
         assert_eq!((f.left, f.right, f.up, f.down), (-0.94, 0.94, 0.84, -0.87));
+        // Eyes turned outwards: straight ahead, whichever sign a quaternion has.
+        let turned = |yaw: f32| Quat::from_yaw_pitch_roll(0.3 + yaw, 0.0, 0.0);
+        let (l, o) = (Pose::new(turned(0.1), l.position), turned(-0.1));
+        for o in [o, Quat { x: -o.x, y: -o.y, z: -o.z, w: -o.w }] {
+            let (c, _) = centre_eye((&l, fl), (&Pose::new(o, r.position), fl.mirrored()));
+            assert!(close(c.orientation.rotate(Vec3::new(0.0, 0.0, -1.0)), q.rotate(Vec3::new(0.0, 0.0, -1.0))));
+        }
     }
 
     #[test]

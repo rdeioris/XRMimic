@@ -79,8 +79,13 @@ pub struct DeviceProfile {
     /// Maximum per-eye size the runtime accepts for swapchains.
     pub max_eye_width: u32,
     pub max_eye_height: u32,
-    /// Left eye field of view; the right eye is the mirror image.
+    /// Left eye field of view; the right eye is the mirror image, except for
+    /// the angles `right_fov` sets.
     pub left_fov: Fov,
+    /// The right eye's own angles (radians): left, right, up, down.
+    pub right_fov: [Option<f32>; 4],
+    /// Each eye's turn about the head's vertical axis (radians, positive left).
+    pub eye_yaw: [f32; 2],
     /// Interpupillary distance in metres.
     pub ipd: f32,
     /// Standing eye height above the floor in metres (STAGE origin is on the floor).
@@ -94,7 +99,14 @@ pub struct DeviceProfile {
     /// The play area (bounded floor): width along X and depth along Z in
     /// metres, centred on the STAGE origin; [0, 0] = no boundary set up.
     pub play_area: [f32; 2],
+    /// A headset is there. Without one xrGetSystem has nothing to offer.
+    pub headset: bool,
 }
+
+/// The settings keys of [`DeviceProfile::right_fov`], in its order, each with
+/// its sign in OpenXR.
+const RIGHT_FOV: [(&str, f32); 4] =
+    [("right_fov_left", -1.0), ("right_fov_right", 1.0), ("right_fov_up", 1.0), ("right_fov_down", -1.0)];
 
 fn fov_deg(left: f32, right: f32, up: f32, down: f32) -> Fov {
     Fov { left: left.to_radians(), right: right.to_radians(), up: up.to_radians(), down: down.to_radians() }
@@ -121,6 +133,8 @@ impl DeviceProfile {
             max_eye_width: 4096,
             max_eye_height: 4096,
             left_fov: fov,
+            right_fov: [None; 4],
+            eye_yaw: [0.0; 2],
             ipd: 0.063,
             eye_height_m: 1.6,
             refresh_rates: rates.to_vec(),
@@ -128,6 +142,7 @@ impl DeviceProfile {
             controllers: controllers.into(),
             extensions: default_extensions(controllers),
             play_area: [2.5, 2.5],
+            headset: true,
         }
     }
 
@@ -243,9 +258,15 @@ impl DeviceProfile {
 
     pub fn fov(&self, eye: usize) -> Fov {
         if eye == 0 {
-            self.left_fov
-        } else {
-            self.left_fov.mirrored()
+            return self.left_fov;
+        }
+        let m = self.left_fov.mirrored();
+        let [left, right, up, down] = self.right_fov;
+        Fov {
+            left: left.unwrap_or(m.left),
+            right: right.unwrap_or(m.right),
+            up: up.unwrap_or(m.up),
+            down: down.unwrap_or(m.down),
         }
     }
 
@@ -253,10 +274,17 @@ impl DeviceProfile {
     pub fn to_ini(&self) -> String {
         let f = self.left_fov;
         let rates: Vec<String> = self.refresh_rates.iter().map(|r| format!("{r}")).collect();
+        // Only the angles that are set: the others mirror the left eye's.
+        let right_fov: String = RIGHT_FOV
+            .iter()
+            .zip(self.right_fov)
+            .filter_map(|((key, _), v)| Some(format!("{key}={}\n", round(v?.to_degrees()))))
+            .collect();
         format!(
             "preset={}\nname={}\nvendor_id={:#06x}\neye_width={}\neye_height={}\n\
-             fov_left={}\nfov_right={}\nfov_up={}\nfov_down={}\nipd_mm={}\neye_height_m={}\n\
-             refresh_rates={}\ndefault_refresh={}\ncontrollers={}\nextensions={}\nplay_area_m={}\n",
+             fov_left={}\nfov_right={}\nfov_up={}\nfov_down={}\n{right_fov}\
+             left_eye_yaw={}\nright_eye_yaw={}\nipd_mm={}\neye_height_m={}\n\
+             refresh_rates={}\ndefault_refresh={}\ncontrollers={}\nextensions={}\nplay_area_m={}\nheadset={}\n",
             self.preset,
             self.name,
             self.vendor_id,
@@ -266,6 +294,8 @@ impl DeviceProfile {
             round(f.right.to_degrees()),
             round(f.up.to_degrees()),
             round(f.down.to_degrees()),
+            round(self.eye_yaw[0].to_degrees()),
+            round(self.eye_yaw[1].to_degrees()),
             round(self.ipd * 1000.0),
             self.eye_height_m,
             rates.join(","),
@@ -276,7 +306,8 @@ impl DeviceProfile {
                 "0".to_string()
             } else {
                 format!("{}x{}", self.play_area[0], self.play_area[1])
-            }
+            },
+            self.headset as u8
         )
     }
 
@@ -346,6 +377,20 @@ impl DeviceProfile {
             "fov_right" => self.left_fov.right = angle(value, 1.0)?,
             "fov_up" => self.left_fov.up = angle(value, 1.0)?,
             "fov_down" => self.left_fov.down = angle(value, -1.0)?,
+            "left_eye_yaw" | "right_eye_yaw" => {
+                let v = num(value)?;
+                if !(-45.0..=45.0).contains(&v) {
+                    return Err(format!("{key}: {v} is out of range (-45 to 45 degrees, positive turns left)"));
+                }
+                self.eye_yaw[(key == "right_eye_yaw") as usize] = v.to_radians();
+            }
+            "headset" => {
+                self.headset = match value {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(format!("headset: 0 or 1, not {value:?}")),
+                }
+            }
             "ipd_mm" => {
                 let v = num(value)?;
                 if !(40.0..=90.0).contains(&v) {
@@ -420,7 +465,10 @@ impl DeviceProfile {
                     self.play_area = [w, d];
                 }
             }
-            other => return Err(format!("unknown key {other:?}")),
+            other => match RIGHT_FOV.iter().position(|(k, _)| *k == other) {
+                Some(i) => self.right_fov[i] = Some(angle(value, RIGHT_FOV[i].1)?),
+                None => return Err(format!("unknown key {other:?}")),
+            },
         }
         Ok(())
     }
@@ -581,6 +629,25 @@ mod tests {
         assert!(d.set("fov_down", "30").is_err());
         assert!(d.set("fov_up", "-30").is_err());
         assert!(d.set("fov_right", "45").is_ok());
+    }
+
+    #[test]
+    fn the_right_eye_mirrors_the_left_but_for_what_is_set() {
+        let mut d = DeviceProfile::quest2();
+        assert!(!d.to_ini().contains("right_fov"));
+        // (Before the left eye's: the order does not matter.)
+        assert!(d.apply_ini("right_fov_left=-44\nfov_right=40\nfov_up=47\nleft_eye_yaw=5\nright_eye_yaw=-5\nheadset=0").is_empty());
+        let deg = |f: Fov| [f.left, f.right, f.up, f.down].map(|v| v.to_degrees().round());
+        assert_eq!((deg(d.fov(0)), deg(d.fov(1))), ([-52.0, 40.0, 47.0, -50.0], [-44.0, 52.0, 47.0, -50.0]));
+        assert_eq!(d.eye_yaw, [5f32.to_radians(), -5f32.to_radians()]);
+        let mut e = DeviceProfile::quest2();
+        assert!(e.apply_ini(&d.to_ini()).is_empty());
+        assert_eq!((deg(e.fov(1)), e.eye_yaw, e.headset), (deg(d.fov(1)), d.eye_yaw, false));
+        for (key, value) in [("right_fov_left", "44"), ("right_fov_up", "nan"), ("left_eye_yaw", "46"), ("right_eye_yaw", "nan"), ("headset", "no")] {
+            assert!(d.set(key, value).is_err(), "{key}={value}");
+        }
+        assert!(d.set("preset", "quest2").is_ok());
+        assert_eq!(d, DeviceProfile::quest2(), "a preset clears them");
     }
 
     #[test]

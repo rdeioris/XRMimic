@@ -493,15 +493,15 @@ unsafe fn run() -> i32 {
         let o = 54 + ((y * w + x) * 4) as usize;
         [b[o + 2], b[o + 1], b[o]]
     };
-    // The view sits under the 34 px toolbar, letterboxed to the context views' aspect.
-    let (vw0, vh0) = (w as f32, (h - 34) as f32);
+    // The view fills the window, letterboxed to the context views' aspect.
+    let (vw0, vh0) = (w as f32, h as f32);
     let aspect = (cw * 2) as f32 / ch as f32;
     let (mut vw, mut vh) = (vw0, vw0 / aspect);
     if vh > vh0 {
         vh = vh0;
         vw = vh0 * aspect;
     }
-    let (x0, y0) = ((vw0 - vw) * 0.5, 34.0 + (vh0 - vh) * 0.5);
+    let (x0, y0) = ((vw0 - vw) * 0.5, (vh0 - vh) * 0.5);
     // A point of eye e's focus view, (u, v) across it (outside it below 0 or
     // above 1), on the screen: through its tangents into the context view's.
     let on_screen = |e: usize, u: f32, v: f32| {

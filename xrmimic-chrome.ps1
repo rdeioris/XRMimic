@@ -48,7 +48,10 @@ $runtimeRoot = Join-Path $env:LOCALAPPDATA "xrmimic\runtime"
 New-Item -ItemType Directory -Force $runtimeRoot | Out-Null
 # ALL APPLICATION PACKAGES may read the runtime and write its log here (only here).
 icacls $runtimeRoot /grant "*S-1-15-2-1:(OI)(CI)(M)" | Out-Null
-Get-ChildItem $runtimeRoot -Directory | ForEach-Object {
+# Each running Chrome's helper names its folder: that one stays (on another
+# profile, whose Chrome may not have loaded the DLL yet).
+$held = @(Get-CimInstance Win32_Process -Filter "Name='xrmimic-launch.exe'" | ForEach-Object { $_.CommandLine })
+Get-ChildItem $runtimeRoot -Directory | Where-Object { -not ($held -like "*$($_.Name)*") } | ForEach-Object {
     try { Remove-Item -Recurse -Force $_.FullName -ErrorAction Stop } catch {}
 }
 $runtimeDir = Join-Path $runtimeRoot (Get-Date -Format "yyyyMMdd-HHmmss")
@@ -74,13 +77,16 @@ if (Test-Path $vrpath) {
     }
 }
 
-$env:XR_RUNTIME_JSON = $manifest
-$env:XRMIMIC_LOG = $log
-# The Device tab's settings, kept between launches (readable inside the sandbox).
-$env:XRMIMIC_DEVICE_FILE = Join-Path $runtimeRoot "device.ini"
-$env:XRMIMIC_EXTRA_RUNTIMES = $extra -join ";"
-# Switch requests from the window go through this folder to the helper below.
-$env:XRMIMIC_SWITCH_DIR = $runtimeDir
+$vars = @{
+    XR_RUNTIME_JSON = $manifest
+    XRMIMIC_LOG = $log
+    # The Device tab's settings, kept between launches (readable inside the sandbox).
+    XRMIMIC_DEVICE_FILE = Join-Path $runtimeRoot "device.ini"
+    # Also what the helper below lets the window switch to.
+    XRMIMIC_EXTRA_RUNTIMES = $extra -join ";"
+    # Switch requests from the window go through this folder to the helper below.
+    XRMIMIC_SWITCH_DIR = $runtimeDir
+}
 $chromeArgs = @(
     "--user-data-dir=`"$UserDataDir`"",
     "--no-first-run",
@@ -109,13 +115,23 @@ if (-not $Url) {
     }
 }
 $chromeArgs += $Url
-$p = Start-Process -FilePath $Chrome -ArgumentList $chromeArgs -PassThru
+# The variables are this whole PowerShell's: put back once both have started.
+$before = @{}
+foreach ($n in $vars.Keys) { $before[$n] = [Environment]::GetEnvironmentVariable($n) }
+try {
+    foreach ($n in $vars.Keys) { Set-Item "Env:$n" $vars[$n] }
+    $p = Start-Process -FilePath $Chrome -ArgumentList $chromeArgs -PassThru
 
-# Outside the sandbox: performs runtime switches (with the Windows prompt)
-# for the headset window, and exits with this Chrome (stopping the page server).
-$watchArgs = @("watch", "`"$runtimeDir`"", $p.Id)
-if ($server) { $watchArgs += $server.Id }
-$h = Start-Process -FilePath $helper -ArgumentList $watchArgs -WindowStyle Hidden -PassThru
+    # Outside the sandbox: performs runtime switches (with the Windows prompt)
+    # for the headset window, and exits with this Chrome (stopping the page server).
+    $watchArgs = @("watch", "`"$runtimeDir`"", $p.Id)
+    if ($server) { $watchArgs += $server.Id }
+    $h = Start-Process -FilePath $helper -ArgumentList $watchArgs -WindowStyle Hidden -PassThru
+} finally {
+    foreach ($n in $before.Keys) {
+        if ($null -eq $before[$n]) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue } else { Set-Item "Env:$n" $before[$n] }
+    }
+}
 
 Write-Host "Chrome pid $($p.Id), switch helper pid $($h.Id)$(if ($server) { ", page server pid $($server.Id)" })"
 Write-Host "Page:    $Url"

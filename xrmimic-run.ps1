@@ -25,29 +25,45 @@ if (-not (Test-Path (Join-Path $bin "xrmimic_runtime.dll"))) {
     exit 1
 }
 
-$env:XR_RUNTIME_JSON = Join-Path $PSScriptRoot "xrmimic.json"
-if (-not $env:XRMIMIC_LOG) {
-    $logDir = Join-Path $env:LOCALAPPDATA "xrmimic\run"
-    New-Item -ItemType Directory -Force $logDir | Out-Null
-    $env:XRMIMIC_LOG = Join-Path $logDir "xrmimic.log"
+# The variables below are this whole PowerShell's: put back at the end.
+$before = @{}
+foreach ($n in "XR_RUNTIME_JSON", "XRMIMIC_LOG", "XRMIMIC_DEVICE", "XRMIMIC_CONTROL", "XRMIMIC_SERVER") {
+    $before[$n] = [Environment]::GetEnvironmentVariable($n)
 }
-if ($Device) { $env:XRMIMIC_DEVICE = $Device }
-
 $serverProcess = $null
-if ($Server) {
-    # The window, the device and the control API then belong to the server.
-    if ($Control) { $env:XRMIMIC_CONTROL = $Control }
-    $serverProcess = Start-Process -FilePath (Join-Path $bin "xrmimic-server.exe") -PassThru -WindowStyle Minimized
-    Remove-Item Env:XRMIMIC_CONTROL -ErrorAction SilentlyContinue
-    $env:XRMIMIC_SERVER = "local"
-} elseif ($Control) {
-    $env:XRMIMIC_CONTROL = $Control
-}
-
-"XRMimic: $App (log: $env:XRMIMIC_LOG)"
 try {
-    $p = Start-Process -FilePath $App -ArgumentList $AppArgs -PassThru -Wait -NoNewWindow
+    $env:XR_RUNTIME_JSON = Join-Path $PSScriptRoot "xrmimic.json"
+    if (-not $env:XRMIMIC_LOG) {
+        $logDir = Join-Path $env:LOCALAPPDATA "xrmimic\run"
+        New-Item -ItemType Directory -Force $logDir | Out-Null
+        $env:XRMIMIC_LOG = Join-Path $logDir "xrmimic.log"
+    }
+    if ($Device) { $env:XRMIMIC_DEVICE = $Device }
+
+    if ($Server) {
+        # The window, the device and the control API then belong to the server.
+        if ($Control) { $env:XRMIMIC_CONTROL = $Control }
+        $serverProcess = Start-Process -FilePath (Join-Path $bin "xrmimic-server.exe") -PassThru -WindowStyle Minimized
+        Remove-Item Env:XRMIMIC_CONTROL -ErrorAction SilentlyContinue
+        $env:XRMIMIC_SERVER = "local"
+    } elseif ($Control) {
+        $env:XRMIMIC_CONTROL = $Control
+    }
+
+    "XRMimic: $App (log: $env:XRMIMIC_LOG)"
+    $start = @{ FilePath = $App; PassThru = $true; Wait = $true; NoNewWindow = $true }
+    if ($AppArgs.Count) {
+        # Start-Process joins the arguments with spaces and quotes none (and
+        # PowerShell 5.1 refuses an empty list): quoted here as Windows apps read them.
+        $start.ArgumentList = @($AppArgs | ForEach-Object {
+            if ($_ -match '^$|[\s"]') { '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $_ }
+        })
+    }
+    $p = Start-Process @start
     exit $p.ExitCode
 } finally {
     if ($serverProcess -and -not $serverProcess.HasExited) { Stop-Process -Id $serverProcess.Id -Force }
+    foreach ($n in $before.Keys) {
+        if ($null -eq $before[$n]) { Remove-Item "Env:$n" -ErrorAction SilentlyContinue } else { Set-Item "Env:$n" $before[$n] }
+    }
 }

@@ -1,4 +1,28 @@
-//! XrTime is nanoseconds of QueryPerformanceCounter.
+//! XrTime is nanoseconds of the system's monotonic clock (Windows:
+//! QueryPerformanceCounter), ahead of it once frames on the stepped clock,
+//! which do not wait, have run ahead ([`run_ahead`]).
+
+use std::sync::atomic::{AtomicI64, Ordering};
+
+/// How far XrTime is ahead of the system clock (ns). The process's, not a
+/// session's: the app's next session goes on from there. It never shrinks, so
+/// neither display times nor a converted system time go back.
+static AHEAD: AtomicI64 = AtomicI64::new(0);
+
+/// XrTime is at least `ns` ahead of the system clock from here on.
+pub fn run_ahead(ns: i64) {
+    AHEAD.fetch_max(ns, Ordering::Relaxed);
+}
+
+/// The XrTime at a time of the system clock ([`now_ns`]).
+pub fn to_xr(clock_ns: i64) -> i64 {
+    clock_ns.saturating_add(AHEAD.load(Ordering::Relaxed))
+}
+
+/// The system clock's time ([`now_ns`]) at an XrTime.
+pub fn to_clock(xr_ns: i64) -> i64 {
+    xr_ns.saturating_sub(AHEAD.load(Ordering::Relaxed))
+}
 
 #[cfg(windows)]
 pub fn qpc_frequency() -> i64 {
@@ -35,7 +59,7 @@ pub fn now_ns() -> i64 {
     ticks_to_ns(qpc_now(), qpc_frequency())
 }
 
-/// CLOCK_MONOTONIC, the clock XR_KHR_convert_timespec_time maps XrTime to.
+/// CLOCK_MONOTONIC, the clock XR_KHR_convert_timespec_time converts from and to.
 #[cfg(unix)]
 pub fn now_ns() -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };

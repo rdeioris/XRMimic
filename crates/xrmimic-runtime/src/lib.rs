@@ -71,12 +71,16 @@ mod camera;
 mod passthrough;
 mod sceneinput;
 
+#[cfg(all(test, target_os = "linux"))]
+mod session_tests;
+
 pub use exports::*;
 
 mod exports {
     use crate::{api, input, xlog};
     use openxr_sys as xr;
     use std::ffi::{c_char, CStr};
+    use xr::Handle as _;
 
     #[no_mangle]
     pub unsafe extern "system" fn xrNegotiateLoaderRuntimeInterface(
@@ -113,7 +117,7 @@ mod exports {
     }
 
     pub unsafe extern "system" fn get_instance_proc_addr(
-        _instance: xr::Instance,
+        instance: xr::Instance,
         name: *const c_char,
         out: *mut Option<xr::pfn::VoidFunction>,
     ) -> xr::Result {
@@ -121,18 +125,73 @@ mod exports {
             return xr::Result::ERROR_VALIDATION_FAILURE;
         }
         let n = CStr::from_ptr(name).to_string_lossy();
-        let f = lookup(&n);
+        let (f, result) = match offered(instance, &n) {
+            xr::Result::SUCCESS => match lookup(&n) {
+                Some(f) => (Some(f), xr::Result::SUCCESS),
+                None => (None, xr::Result::ERROR_FUNCTION_UNSUPPORTED),
+            },
+            e => (None, e),
+        };
         if crate::log::hit("xrGetInstanceProcAddr") || f.is_none() {
-            xlog!("xrGetInstanceProcAddr({n}) -> {}", if f.is_some() { "ok" } else { "UNSUPPORTED" });
+            xlog!("xrGetInstanceProcAddr({n}) -> {result:?}");
         }
-        let instance = _instance;
         crate::traced!("xrGetInstanceProcAddr", [instance, name, out], || {
             *out = f;
-            if f.is_some() {
-                xr::Result::SUCCESS
-            } else {
-                xr::Result::ERROR_FUNCTION_UNSUPPORTED
+            result
+        })
+    }
+
+    /// Whether an instance (null: before there is one) may have a function: an
+    /// extension's needs that extension enabled.
+    fn offered(instance: xr::Instance, name: &str) -> xr::Result {
+        if instance == xr::Instance::NULL {
+            return match name {
+                "xrGetInstanceProcAddr"
+                | "xrEnumerateApiLayerProperties"
+                | "xrEnumerateInstanceExtensionProperties"
+                | "xrCreateInstance" => xr::Result::SUCCESS,
+                _ => xr::Result::ERROR_HANDLE_INVALID,
+            };
+        }
+        let rt = crate::state::rt();
+        let Some(i) = rt.instances.get(&instance.into_raw()) else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        let has = match name {
+            // Core since OpenXR 1.1.
+            "xrLocateSpaces" => i.api_version.minor() >= 1,
+            _ => extension_of(name).is_none_or(|x| i.extensions.iter().any(|e| e == x)),
+        };
+        if has {
+            xr::Result::SUCCESS
+        } else {
+            xr::Result::ERROR_FUNCTION_UNSUPPORTED
+        }
+    }
+
+    /// The extension a function comes with (None: core, or not one of ours).
+    fn extension_of(name: &str) -> Option<&'static str> {
+        Some(match name {
+            "xrCreateHandTrackerEXT" | "xrDestroyHandTrackerEXT" | "xrLocateHandJointsEXT" => "XR_EXT_hand_tracking",
+            "xrGetVisibilityMaskKHR" => "XR_KHR_visibility_mask",
+            "xrLocateSpacesKHR" => "XR_KHR_locate_spaces",
+            "xrGetAudioOutputDeviceGuidOculus" | "xrGetAudioInputDeviceGuidOculus" => "XR_OCULUS_audio_device_guid",
+            "xrGetD3D11GraphicsRequirementsKHR" => "XR_KHR_D3D11_enable",
+            "xrGetD3D12GraphicsRequirementsKHR" => "XR_KHR_D3D12_enable",
+            "xrGetOpenGLGraphicsRequirementsKHR" => "XR_KHR_opengl_enable",
+            "xrGetVulkanGraphicsRequirementsKHR"
+            | "xrGetVulkanInstanceExtensionsKHR"
+            | "xrGetVulkanDeviceExtensionsKHR"
+            | "xrGetVulkanGraphicsDeviceKHR" => "XR_KHR_vulkan_enable",
+            "xrGetVulkanGraphicsRequirements2KHR"
+            | "xrCreateVulkanInstanceKHR"
+            | "xrGetVulkanGraphicsDevice2KHR"
+            | "xrCreateVulkanDeviceKHR" => "XR_KHR_vulkan_enable2",
+            "xrConvertWin32PerformanceCounterToTimeKHR" | "xrConvertTimeToWin32PerformanceCounterKHR" => {
+                "XR_KHR_win32_convert_performance_counter_time"
             }
+            "xrConvertTimespecTimeToTimeKHR" | "xrConvertTimeToTimespecTimeKHR" => "XR_KHR_convert_timespec_time",
+            _ => return None,
         })
     }
 

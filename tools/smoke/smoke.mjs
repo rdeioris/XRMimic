@@ -166,7 +166,8 @@ browser = spawn(chrome, chromeArgs, { env, stdio: ['ignore', chromeLog, chromeLo
 if (win) {
   // The switch helper, outside the sandbox, in dry-run mode (no UAC, no registry).
   spawn(path.join(release, 'xrmimic-launch.exe'), ['watch', work, String(browser.pid)], {
-    env: { ...process.env, XRMIMIC_SWITCH_DRYRUN: '1' },
+    // The helper switches only to runtimes it lists: the extras are among them.
+    env: { ...process.env, XRMIMIC_SWITCH_DRYRUN: '1', XRMIMIC_EXTRA_RUNTIMES: env.XRMIMIC_TEST_SWITCH_TO },
     stdio: 'ignore',
   });
 }
