@@ -248,8 +248,9 @@ struct Globals {
 static GLOBALS: Mutex<Globals> =
     Mutex::new(Globals { gipa: None, instance: vk::Instance::null(), device: vk::Device::null(), timeline: false });
 
-/// The runtime created `device` (xrCreateVulkanDeviceKHR), so on Windows it
-/// has timeline semaphores; a v1 app's own device may not.
+/// `device` came from xrCreateVulkanDeviceKHR. It has the extensions added
+/// there only if the app's vkCreateDevice used the create info (Unity's may
+/// not): crate::vkd3d asks the device.
 #[cfg(windows)]
 pub fn runtime_created(device: vk::Device) -> bool {
     let g = GLOBALS.lock().unwrap();

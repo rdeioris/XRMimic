@@ -12,6 +12,11 @@
 //! timeline semaphores, so the shared fence cannot be imported: the copies
 //! are waited for on the CPU (a VkFence), and the next copy waits on the CPU
 //! for the D3D11 fence to say the proxies have been read.
+//!
+//! A device without the sharing extensions (Unity, when VR starts after its
+//! renderer, hands back the device it already has) cannot import the proxies
+//! at all: each is then an ordinary image, read back into memory after the
+//! copy and uploaded into the D3D11 texture.
 
 use crate::d3d::{self, EyeSource, SessionGfx, SwapchainData};
 use crate::shared::Shared;
@@ -65,12 +70,23 @@ fn is_depth(f: vk::Format) -> bool {
     matches!(f, vk::Format::D32_SFLOAT | vk::Format::D16_UNORM | vk::Format::D32_SFLOAT_S8_UINT)
 }
 
+/// Bytes per texel of an offered format in a buffer (depth without stencil).
+fn texel_bytes(f: vk::Format) -> u64 {
+    match f {
+        vk::Format::D16_UNORM => 2,
+        vk::Format::R16G16B16A16_SFLOAT => 8,
+        _ => 4,
+    }
+}
+
 /// A session's Vulkan side: the app's device and the shared fence.
 pub struct Bridge {
     vk: crate::vk::SessionGfx,
     mem_ext: ash::khr::external_memory_win32::Device,
+    /// The device can import the D3D11 textures; if not, frames go through memory.
+    shared: bool,
     /// The D3D11 fence imported as a timeline semaphore; null when the app
-    /// made the device (v1), and the sync is then on the CPU.
+    /// made the device (v1, Unity), and the sync is then on the CPU.
     semaphore: vk::Semaphore,
     fence: ID3D11Fence,
     /// v1: signalled when the D3D11 fence reaches a value waited for.
@@ -84,6 +100,7 @@ pub struct Bridge {
     value: u64,
     read: u64,
     /// Depth goes image -> buffer -> proxy; this buffer grows as needed.
+    /// Not `shared`: host memory, with every copy's texels for the upload.
     staging: Option<(vk::Buffer, vk::DeviceMemory, u64)>,
 }
 
@@ -261,9 +278,16 @@ pub unsafe fn session(next: *const std::ffi::c_void, shared: Arc<Shared>) -> Res
     let (device, fence, handle) = runtime_device(luid).map_err(|e| fail("D3D11 side", &e))?;
 
     let d = &vkg.device;
-    // The runtime made the device (v2): it has timeline semaphores, and the
-    // D3D11 fence is imported as one. A v1 app's own device: CPU waits.
-    let timeline = crate::vk::runtime_created(d.handle());
+    // An extension that is off has no functions, and calling one aborts: a
+    // v2 app may hand back a device made without the runtime's extensions.
+    let has = |name: &std::ffi::CStr| (vkg.instance.fp_v1_0().get_device_proc_addr)(d.handle(), name.as_ptr()).is_some();
+    let can_import = has(c"vkGetMemoryWin32HandlePropertiesKHR");
+    // A device the runtime made (v2) has timeline semaphores, and the D3D11
+    // fence is imported as one. The app's own (v1, Unity): CPU waits.
+    let timeline = can_import
+        && crate::vk::runtime_created(d.handle())
+        && has(c"vkImportSemaphoreWin32HandleKHR")
+        && has(c"vkGetSemaphoreCounterValueKHR");
     let mut semaphore = vk::Semaphore::null();
     let mut event = HANDLE::default();
     if timeline {
@@ -311,14 +335,19 @@ pub unsafe fn session(next: *const std::ffi::c_void, shared: Arc<Shared>) -> Res
     let mut gfx = SessionGfx::new(device, shared);
     let ctx4: ID3D11DeviceContext4 = gfx.context.cast().map_err(|e| fail("ID3D11DeviceContext4", &e))?;
     xlog!(
-        "Vulkan session: frames go through D3D11 on adapter {:#x}:{:#x} (shared textures; {})",
+        "Vulkan session: frames go through D3D11 on adapter {:#x}:{:#x} ({})",
         luid.HighPart,
         luid.LowPart,
-        if timeline { "shared fence as a timeline semaphore" } else { "the app's own device: CPU waits" }
+        match (can_import, timeline) {
+            (true, true) => "shared textures; shared fence as a timeline semaphore",
+            (true, false) => "shared textures; the app's own device: CPU waits",
+            (false, _) => "the app's device cannot share textures: copies through memory, CPU waits",
+        }
     );
     gfx.vk = Some(Box::new(Bridge {
         vk: vkg,
         mem_ext,
+        shared: can_import,
         semaphore,
         fence,
         event,
@@ -397,7 +426,8 @@ impl Bridge {
         })
     }
 
-    /// A shared D3D11 texture and its import into the app's VkDevice.
+    /// A shared D3D11 texture and its import into the app's VkDevice (or an
+    /// ordinary image like it, when the device cannot import).
     unsafe fn proxy(
         &self,
         device: &ID3D11Device,
@@ -424,8 +454,7 @@ impl Bridge {
         let d = &self.vk.device;
         let ty = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
         let mut ext = vk::ExternalMemoryImageCreateInfo::default().handle_types(ty);
-        let info = vk::ImageCreateInfo::default()
-            .push_next(&mut ext)
+        let mut info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
             .extent(vk::Extent3D { width: w, height: h, depth: 1 })
@@ -436,29 +465,38 @@ impl Bridge {
             .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
+        if self.shared {
+            info = info.push_next(&mut ext);
+        } else {
+            info.usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        }
         let image = d.create_image(&info, None).map_err(|e| format!("vkCreateImage: {e:?}"))?;
         let mut props = vk::MemoryWin32HandlePropertiesKHR::default();
         let req = d.get_image_memory_requirements(image);
-        let bits = match self.mem_ext.get_memory_win32_handle_properties(ty, handle.0 as isize, &mut props) {
-            Ok(()) if props.memory_type_bits != 0 => props.memory_type_bits & req.memory_type_bits,
-            _ => req.memory_type_bits,
+        let (bits, want) = if !self.shared {
+            (req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        } else {
+            let bits = match self.mem_ext.get_memory_win32_handle_properties(ty, handle.0 as isize, &mut props) {
+                Ok(()) if props.memory_type_bits != 0 => props.memory_type_bits & req.memory_type_bits,
+                _ => req.memory_type_bits,
+            };
+            (bits, vk::MemoryPropertyFlags::empty())
         };
-        let Some(mem_type) = self.vk.memory_type(bits, vk::MemoryPropertyFlags::empty()) else {
+        let Some(mem_type) = self.vk.memory_type(bits, want) else {
             d.destroy_image(image, None);
-            return Err("no memory type for the import".into());
+            return Err("no memory type for the proxy".into());
         };
         let mut import = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(ty).handle(handle.0 as isize);
         let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-        let alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(req.size)
-            .memory_type_index(mem_type)
-            .push_next(&mut import)
-            .push_next(&mut dedicated);
+        let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
+        if self.shared {
+            alloc = alloc.push_next(&mut import).push_next(&mut dedicated);
+        }
         let mem = match d.allocate_memory(&alloc, None) {
             Ok(m) => m,
             Err(e) => {
                 d.destroy_image(image, None);
-                return Err(format!("importing the texture: {e:?}"));
+                return Err(format!("{}: {e:?}", if self.shared { "importing the texture" } else { "the proxy's memory" }));
             }
         };
         if let Err(e) = d.bind_image_memory(image, mem, 0) {
@@ -469,7 +507,8 @@ impl Bridge {
         Ok((image, mem))
     }
 
-    /// Room for `size` bytes of depth on the way to the proxies.
+    /// Room for `size` bytes of depth on the way to the proxies (not
+    /// `shared`: of every copy on the way to D3D11, in memory the CPU reads).
     unsafe fn staging(&mut self, size: u64) -> Result<vk::Buffer, vk::Result> {
         if let Some((b, _, s)) = self.staging {
             if s >= size {
@@ -490,10 +529,15 @@ impl Bridge {
             None,
         )?;
         let req = d.get_buffer_memory_requirements(buf);
-        let ty = self
-            .vk
-            .memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+        let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let ty = if self.shared {
+            self.vk.memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        } else {
+            self.vk
+                .memory_type(req.memory_type_bits, host | vk::MemoryPropertyFlags::HOST_CACHED)
+                .or_else(|| self.vk.memory_type(req.memory_type_bits, host))
+        }
+        .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
         let mem =
             d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None)?;
         d.bind_buffer_memory(buf, mem, 0)?;
@@ -506,15 +550,17 @@ impl Bridge {
     /// the D3D11 side has read them.
     pub fn copy(&mut self, sources: &[&EyeSource]) -> Option<u64> {
         let mut copies: Vec<VkCopy> = Vec::new();
-        for c in sources.iter().filter_map(|s| s.vk) {
+        let mut textures: Vec<&ID3D11Texture2D> = Vec::new();
+        for (c, s) in sources.iter().filter_map(|s| Some((s.vk?, s))) {
             if !copies.contains(&c) {
                 copies.push(c);
+                textures.push(&s.texture);
             }
         }
         if copies.is_empty() {
             return None;
         }
-        match unsafe { self.record_and_submit(&copies) } {
+        match unsafe { self.record_and_submit(&copies, &textures) } {
             Ok(v) => {
                 // v1: the copies are already done (waited for on the CPU).
                 if self.timeline() {
@@ -560,20 +606,37 @@ impl Bridge {
         }
     }
 
-    unsafe fn record_and_submit(&mut self, copies: &[VkCopy]) -> Result<u64, vk::Result> {
-        // Depth goes through the staging buffer, one region after another.
-        let mut depth_bytes = 0u64;
+    /// Not `shared`: the copies' texels, now in the staging buffer, into the
+    /// D3D11 textures of their proxies.
+    unsafe fn upload(&self, copies: &[VkCopy], textures: &[&ID3D11Texture2D], offsets: &[u64]) -> Result<(), vk::Result> {
+        let Some((_, mem, _)) = self.staging else { return Ok(()) };
+        let d = &self.vk.device;
+        let texels = d.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *const u8;
+        for ((c, tex), &offset) in copies.iter().zip(textures).zip(offsets) {
+            let row = c.width as u64 * texel_bytes(c.format);
+            for l in 0..c.layers {
+                let from = texels.add((offset + row * c.height as u64 * l as u64) as usize);
+                self.ctx4.UpdateSubresource(*tex, c.first_layer + l, None, from.cast(), row as u32, 0);
+            }
+        }
+        d.unmap_memory(mem);
+        Ok(())
+    }
+
+    unsafe fn record_and_submit(&mut self, copies: &[VkCopy], textures: &[&ID3D11Texture2D]) -> Result<u64, vk::Result> {
+        // Depth (not `shared`: colour too) goes through the staging buffer,
+        // one region after another.
+        let mut staging_bytes = 0u64;
         let mut offsets = Vec::new();
         for c in copies {
-            if is_depth(c.format) {
-                offsets.push(depth_bytes);
-                let texel = if c.format == vk::Format::D16_UNORM { 2 } else { 4 };
-                depth_bytes += (c.width as u64 * c.height as u64 * texel * c.layers as u64 + 255) & !255;
+            if is_depth(c.format) || !self.shared {
+                offsets.push(staging_bytes);
+                staging_bytes += (c.width as u64 * c.height as u64 * texel_bytes(c.format) * c.layers as u64 + 255) & !255;
             } else {
                 offsets.push(0);
             }
         }
-        let staging = if depth_bytes > 0 { Some(self.staging(depth_bytes)?) } else { None };
+        let staging = if staging_bytes > 0 { Some(self.staging(staging_bytes)?) } else { None };
         let d = &self.vk.device;
         let i = self.next;
         self.next = (self.next + 1) % IN_FLIGHT;
@@ -750,6 +813,30 @@ impl Bridge {
             &[],
             &after,
         );
+        if !self.shared {
+            // Depth is in the buffer already; colour from its proxy.
+            for (c, &offset) in copies.iter().zip(&offsets).filter(|(c, _)| !is_depth(c.format)) {
+                let region = vk::BufferImageCopy {
+                    buffer_offset: offset,
+                    image_subresource: layers(c, vk::ImageAspectFlags::COLOR),
+                    image_extent: extent(c),
+                    ..Default::default()
+                };
+                d.cmd_copy_image_to_buffer(cmd, c.proxy, vk::ImageLayout::GENERAL, staging.unwrap(), &[region]);
+            }
+            let host = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)];
+            d.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &host,
+                &[],
+                &[],
+            );
+        }
         d.end_command_buffer(cmd)?;
 
         self.value = self.value.max(self.read) + 1;
@@ -760,6 +847,9 @@ impl Bridge {
             let cmds = [cmd];
             d.queue_submit(self.vk.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.done[i])?;
             d.wait_for_fences(&[self.done[i]], true, u64::MAX)?;
+            if !self.shared {
+                self.upload(copies, textures, &offsets)?;
+            }
             return Ok(self.value);
         }
         // Wait until the D3D11 side has read the last copies; signal this one.

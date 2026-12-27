@@ -1109,6 +1109,11 @@ Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
   list (external memory and semaphores, dedicated allocation). Its device
   has no timeline semaphores, so the copies below are synchronised on the
   CPU instead of through the shared fence.
+- Either one with a device that lacks those extensions: Unity (v2), when VR
+  starts after its renderer, answers `vkCreateDevice` with the device it already has. The
+  D3D11 textures cannot be imported there, so each frame is read back into
+  memory and uploaded, with CPU waits. The log's `Vulkan session` line says
+  which way is used.
 - Either way the physical device (`xrGetVulkanGraphicsDevice2KHR` or
   `xrGetVulkanGraphicsDeviceKHR`) is the GPU that D3D11 apps are told to use.
 - The app renders into ordinary Vulkan swapchain images. At `xrEndFrame`,
@@ -1132,7 +1137,8 @@ Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
   picture: `-- msaa`, `-- depth`, `-- depth16` and `-- depth32s8` (finite
   reversed Z, as Godot sends it) cover MSAA eyes and the
   Depth view. `-- v1` (alone or with any of those) makes the client create its
-  own instance and device through `XR_KHR_vulkan_enable`. `-- formatlist`
+  own instance and device through `XR_KHR_vulkan_enable`. `-- late` (likewise)
+  hands back a device made earlier without extensions, as Unity does. `-- formatlist`
   makes R8G8B8A8_UNORM eye swapchains that list UNORM and SRGB, clears them
   through SRGB views in a render pass, and checks the window shows the
   sRGB-encoded values (188 for 0.5, where a UNORM view would give 128).

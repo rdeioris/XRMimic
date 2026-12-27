@@ -9,6 +9,10 @@
 //!                      as Godot sends it: 4000 m at depth 0, 0.05 m at 1)
 //!   ... -- v1 [mode]  (XR_KHR_vulkan_enable, as Unreal uses it: the client
 //!                      makes its own instance and device)
+//!   ... -- late [mode] (XR_KHR_vulkan_enable2 as Unity uses it when VR starts
+//!                      after its renderer: pfnGetInstanceProcAddr's
+//!                      vkCreateInstance and vkCreateDevice hand back the
+//!                      engine's own, made earlier with no extensions)
 //!   ... -- formatlist (XR_KHR_vulkan_swapchain_format_list: R8G8B8A8_UNORM eye
 //!                      swapchains that list UNORM and SRGB, rendered through
 //!                      SRGB views by a render pass; the window must show the
@@ -55,6 +59,45 @@ fn http(addr: &str, method: &str, path: &str, body: &str) -> std::io::Result<Vec
     Ok(out[split..].to_vec())
 }
 
+/// `late`: the instance and device made before OpenXR started, and a
+/// vkGetInstanceProcAddr whose create functions return them.
+mod late {
+    use ash::vk;
+    use std::ffi::{c_char, CStr};
+    use std::sync::OnceLock;
+
+    pub static REAL: OnceLock<vk::PFN_vkGetInstanceProcAddr> = OnceLock::new();
+    pub static INSTANCE: OnceLock<vk::Instance> = OnceLock::new();
+    pub static DEVICE: OnceLock<vk::Device> = OnceLock::new();
+
+    unsafe extern "system" fn create_instance(
+        _: *const vk::InstanceCreateInfo,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::Instance,
+    ) -> vk::Result {
+        *out = *INSTANCE.get().unwrap();
+        vk::Result::SUCCESS
+    }
+
+    unsafe extern "system" fn create_device(
+        _: vk::PhysicalDevice,
+        _: *const vk::DeviceCreateInfo,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::Device,
+    ) -> vk::Result {
+        *out = *DEVICE.get().unwrap();
+        vk::Result::SUCCESS
+    }
+
+    pub unsafe extern "system" fn gipa(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction {
+        match CStr::from_ptr(name).to_bytes() {
+            b"vkCreateInstance" => std::mem::transmute::<vk::PFN_vkCreateInstance, vk::PFN_vkVoidFunction>(create_instance),
+            b"vkCreateDevice" => std::mem::transmute::<vk::PFN_vkCreateDevice, vk::PFN_vkVoidFunction>(create_device),
+            _ => REAL.get().unwrap()(instance, name),
+        }
+    }
+}
+
 unsafe fn run() -> i32 {
     use ash::vk;
     use ash::vk::Handle as _;
@@ -65,6 +108,7 @@ unsafe fn run() -> i32 {
 
     let args: Vec<String> = std::env::args().collect();
     let v1 = args.iter().any(|a| a == "v1");
+    let late = args.iter().any(|a| a == "late");
     let msaa = args.iter().any(|a| a == "msaa");
     let depth16 = args.iter().any(|a| a == "depth16");
     let d32s8 = args.iter().any(|a| a == "depth32s8");
@@ -192,7 +236,9 @@ unsafe fn run() -> i32 {
 
     // ------------------------------------------------ Vulkan instance and device
     let entry = ash::Entry::load().expect("vulkan-1.dll");
-    let vk_gipa: xr::platform::VkGetInstanceProcAddr = std::mem::transmute(entry.static_fn().get_instance_proc_addr);
+    let real_gipa = entry.static_fn().get_instance_proc_addr;
+    let _ = late::REAL.set(real_gipa);
+    let vk_gipa: xr::platform::VkGetInstanceProcAddr = std::mem::transmute(if late { late::gipa } else { real_gipa });
     let app_info = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 1, 0));
     let graphics_family = |instance: &ash::Instance, physical: vk::PhysicalDevice| {
         instance
@@ -242,6 +288,9 @@ unsafe fn run() -> i32 {
         let get_vk_device = func!(inst, "xrGetVulkanGraphicsDevice2KHR", xr::pfn::GetVulkanGraphicsDevice2KHR);
         let create_vk_device = func!(inst, "xrCreateVulkanDeviceKHR", xr::pfn::CreateVulkanDeviceKHR);
         let vk_ici = vk::InstanceCreateInfo::default().application_info(&app_info);
+        if late {
+            let _ = late::INSTANCE.set(entry.create_instance(&vk_ici, None).expect("vkCreateInstance").handle());
+        }
         let xr_ici = xr::VulkanInstanceCreateInfoKHR {
             ty: xr::VulkanInstanceCreateInfoKHR::TYPE,
             next: std::ptr::null(),
@@ -267,6 +316,10 @@ unsafe fn run() -> i32 {
         let family = graphics_family(&instance, vk::PhysicalDevice::from_raw(raw_physical as u64));
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
         let vk_dci = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        if late {
+            let device = instance.create_device(vk::PhysicalDevice::from_raw(raw_physical as u64), &vk_dci, None);
+            let _ = late::DEVICE.set(device.expect("vkCreateDevice").handle());
+        }
         let xr_dci = xr::VulkanDeviceCreateInfoKHR {
             ty: xr::VulkanDeviceCreateInfoKHR::TYPE,
             next: std::ptr::null(),
