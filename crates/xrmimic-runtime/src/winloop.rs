@@ -15,16 +15,17 @@
 //! and closes each session's window when the session stops.
 
 use crate::canvas::{self, Canvas};
+use crate::gfx::Slot;
 use crate::glass::{self, host};
 use crate::passthrough::Passthrough;
 use crate::sceneinput::{self, Action, Scene};
-use crate::shared::Shared;
+use crate::shared::{Mutex, Picture, Shared, WindowState, NO_PROJECTION};
 use crate::xlog;
 use compushady::utils::window::{App, Event, EventKind, Key as K, MouseButton, Theme, WindowDesc, WindowId};
 use compushady::Device;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{SimState, LEFT, RIGHT};
 
@@ -64,8 +65,29 @@ impl Drop for Session {
     /// Its window is done with, or never came.
     fn drop(&mut self) {
         self.shared.window_coming.store(false, Ordering::SeqCst);
+        if !self.stopped() {
+            no_window(&self.shared, "it is gone (xrmimic.log says why)");
+        }
     }
 }
+
+/// There is no window for this session (any more): the control API says why.
+/// On Linux the graphics backend answers its pictures from here on; on
+/// Windows nothing else can, so the ones waiting hear it now.
+pub fn no_window(shared: &Shared, why: &str) {
+    let error = format!("no headset window: {why}");
+    shared.window_up.store(false, Ordering::SeqCst);
+    shared.window_sees.store(false, Ordering::SeqCst);
+    let no_depth = cfg!(windows) || crate::remote::IS_SERVER.load(Ordering::SeqCst);
+    // The state first: a capture is queued, then looks at it (crate::headset).
+    *shared.window_state.lock().unwrap() = Some(WindowState { hidden: true, no_depth, error: Some(error.clone()), ..Default::default() });
+    if cfg!(windows) {
+        shared.window_requests.answer(i64::MAX, &Err(error));
+    }
+}
+
+/// How long a session's end waits for its window to close.
+const STOP: Duration = Duration::from_secs(2);
 
 /// The window thread's inbox (it starts with the first session).
 static INBOX: Mutex<Option<mpsc::Sender<Session>>> = Mutex::new(None);
@@ -85,7 +107,12 @@ impl Window {
                 Err(e) => xlog!("window thread: {e}"),
             }
         }
+        let started = inbox.is_some();
         let sent = inbox.as_ref().is_some_and(|i| i.send(session).is_ok());
+        if started && !sent {
+            // Not started again: winit allows one event loop per process.
+            xlog!("no headset window: the window thread ended earlier in this process");
+        }
         Window { shared, closed: sent.then_some(rx) }
     }
 
@@ -93,8 +120,8 @@ impl Window {
     pub fn stop(mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         if let Some(rx) = self.closed.take() {
-            if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(10)) {
-                xlog!("the headset window did not close within 10 s");
+            if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(STOP) {
+                xlog!("the headset window did not close within {STOP:?}");
             }
         }
     }
@@ -110,7 +137,9 @@ fn serve(inbox: mpsc::Receiver<Session>) {
             xlog!("no headset window (headless): {e}");
             // Each session goes at once: its window will not come.
             for s in inbox {
-                s.shared.window_up.store(false, Ordering::SeqCst);
+                let shared = s.shared.clone();
+                drop(s);
+                no_window(&shared, &e.to_string());
             }
         }
     }
@@ -123,10 +152,12 @@ fn drive(mut app: App, inbox: mpsc::Receiver<Session>) {
         if s.stopped() {
             continue;
         }
+        let shared = s.shared.clone();
         let mut open = match Open::new(&mut app, s) {
             Ok(o) => o,
             Err(e) => {
                 xlog!("window thread failed: {e}");
+                no_window(&shared, &e);
                 continue;
             }
         };
@@ -174,16 +205,22 @@ fn drive(app: App, inbox: mpsc::Receiver<Session>) {
             return Ok(());
         }
         match inbox.recv_timeout(Duration::from_millis(50)) {
-            Ok(s) if !s.stopped() => match Open::new(app, s) {
-                Ok(o) => {
-                    // The new window is there: the old one can go.
-                    if let Some(w) = parked.take().and_then(|id| app.window_mut(id)) {
-                        w.close();
+            Ok(s) if !s.stopped() => {
+                let shared = s.shared.clone();
+                match Open::new(app, s) {
+                    Ok(o) => {
+                        // The new window is there: the old one can go.
+                        if let Some(w) = parked.take().and_then(|id| app.window_mut(id)) {
+                            w.close();
+                        }
+                        open = Some(o);
                     }
-                    open = Some(o);
+                    Err(e) => {
+                        xlog!("window thread failed: {e}");
+                        no_window(&shared, &e);
+                    }
                 }
-                Err(e) => xlog!("window thread failed: {e}"),
-            },
+            }
             Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => app.exit(),
         }
@@ -266,6 +303,10 @@ pub(crate) fn plain_views() -> glass::Views {
     }
 }
 
+/// After this many failed frames in a row (a quarter of a second or more) the
+/// session has no window to speak of. Fewer heal by themselves: a resize, say.
+const BROKEN: u32 = 5;
+
 /// What the loop keeps from frame to frame besides the drawing.
 struct Round {
     /// The window's native handle (Windows; 0 elsewhere).
@@ -292,6 +333,11 @@ struct Round {
     blend: String,
     /// Window frames drawn.
     passes: u64,
+    /// Why the last frame failed (None: it did not), how many have in a row,
+    /// and how many ever (the first few are logged).
+    error: Option<String>,
+    in_a_row: u32,
+    failures: u32,
 }
 
 impl Round {
@@ -301,6 +347,9 @@ impl Round {
             picture: [0.0; 4],
             blend: String::new(),
             passes: 0,
+            error: None,
+            in_a_row: 0,
+            failures: 0,
             hwnd,
             scene: Scene::default(),
             presence: false,
@@ -325,6 +374,42 @@ impl Round {
         shared.close_requested.store(true, Ordering::SeqCst);
         os::hide(self.hwnd);
         self.scene.lose();
+    }
+
+    /// So many frames failed that the session counts as having no window.
+    fn broken(&self) -> bool {
+        self.in_a_row >= BROKEN
+    }
+
+    /// The frame could not be drawn: the control API's state says why. The
+    /// pictures it was asked for wait on for a good frame, until the window is
+    /// broken: then it is as if there were none (`no_window`).
+    fn failed(&mut self, shared: &Shared, why: String) {
+        self.failures += 1;
+        self.in_a_row += 1;
+        if self.failures <= 5 {
+            xlog!("{why}");
+        }
+        // (Once: from then on the graphics backend writes the state on Linux.)
+        if self.in_a_row == BROKEN {
+            no_window(shared, &format!("its frames fail ({why})"));
+        } else if !self.broken() {
+            let mut state = shared.window_state.lock().unwrap();
+            state.get_or_insert_with(|| WindowState { window: true, ..Default::default() }).error = Some(why.clone());
+        }
+        // The app waits for its next frame: no backend comes to answer.
+        if self.broken() && shared.gate.waiting() {
+            shared.window_requests.answer(i64::MAX, &Err(why.clone()));
+        }
+        self.error = Some(why);
+    }
+
+    /// The frame was drawn: a broken window is one again.
+    fn drew(&mut self, shared: &Shared) {
+        self.error = None;
+        if std::mem::take(&mut self.in_a_row) >= BROKEN {
+            shared.window_up.store(true, Ordering::SeqCst);
+        }
     }
 
     /// The window's events of this frame: the scene's share (what is not on
@@ -433,9 +518,29 @@ impl Round {
         (s.active_controller, s.user_present)
     }
 
-    /// After the frame is shown: the control API's view switches and window
-    /// pictures (`image`: the window's picture as it is now), the tests'
-    /// snapshot, the title.
+    /// The views and interface the control API asked for, in the frame about
+    /// to be drawn.
+    fn asked(&mut self, glass: &mut Option<glass::Glass>, shared: &Shared) {
+        // (Not a window's any more: the graphics backend takes them.)
+        if self.broken() {
+            return;
+        }
+        let ask = std::mem::take(&mut *shared.window_request.lock().unwrap());
+        if let Some(g) = glass {
+            return g.request(ask);
+        }
+        let v = &mut self.views;
+        for (at, want) in [(&mut v.depth, ask.depth), (&mut v.centre, ask.centre), (&mut v.reproject, ask.reproject), (&mut v.mask, ask.mask)] {
+            if let Some(on) = want {
+                *at = on;
+            }
+        }
+    }
+
+    /// After the frame is shown: the window's state and pictures for the
+    /// control API (`image`: the window's picture as it is now, for those
+    /// asked for by `began`, when this frame did), the tests' snapshot, the
+    /// title.
     #[allow(clippy::too_many_arguments)]
     fn after(
         &mut self,
@@ -446,24 +551,16 @@ impl Round {
         snapshot: &Option<std::path::PathBuf>,
         frames: u64,
         active: usize,
-        image: impl Fn() -> Result<crate::shared::Image, String>,
+        began: i64,
+        image: impl Fn() -> Picture,
     ) {
-        let ask = std::mem::take(&mut *shared.window_request.lock().unwrap());
         self.passes += 1;
         let passes = self.passes;
         let state = match glass.as_mut() {
-            Some(g) => {
-                g.request(ask);
-                crate::shared::WindowState { picture: self.picture, blend: self.blend.clone(), passes, ..g.state(self.hidden) }
-            }
+            Some(g) => WindowState { picture: self.picture, blend: self.blend.clone(), passes, error: self.error.clone(), ..g.state(self.hidden) },
             None => {
-                let v = &mut self.views;
-                for (at, want) in [(&mut v.depth, ask.depth), (&mut v.centre, ask.centre), (&mut v.reproject, ask.reproject), (&mut v.mask, ask.mask)] {
-                    if let Some(on) = want {
-                        *at = on;
-                    }
-                }
-                crate::shared::WindowState {
+                let v = &self.views;
+                WindowState {
                     window: true,
                     hidden: self.hidden,
                     depth: v.depth,
@@ -473,19 +570,21 @@ impl Round {
                     picture: self.picture,
                     blend: self.blend.clone(),
                     passes,
+                    error: self.error.clone(),
                     ..Default::default()
                 }
             }
         };
-        *shared.window_state.lock().unwrap() = Some(state);
-        let waiting = std::mem::take(&mut *shared.window_requests.lock().unwrap());
-        if !waiting.is_empty() {
-            let image = image();
-            for tx in waiting {
-                let _ = tx.send(image.clone());
-            }
+        if !self.broken() {
+            *shared.window_state.lock().unwrap() = Some(state);
         }
-        if let Some(path) = snapshot {
+        // After a failed frame the canvas holds an older picture, or none: no
+        // answer to anyone.
+        let drawn = self.error.is_none();
+        if drawn && shared.window_requests.any(began) {
+            shared.window_requests.answer(began, &image());
+        }
+        if let Some(path) = snapshot.as_ref().filter(|_| drawn) {
             // Shortly after the first frame arrives, once.
             if frames > 0 && self.snapshot_at.is_none() {
                 self.snapshot_at = Some(Instant::now());
@@ -540,8 +639,6 @@ struct Open {
     snapshot: Option<std::path::PathBuf>,
     /// XRMIMIC_HIDDEN (Windows): never shown, frames still drawn.
     hidden: bool,
-    /// A frame that fails says so, the first few times.
-    failures: u32,
 }
 
 impl Open {
@@ -560,7 +657,12 @@ impl Open {
         if glass::wanted(snapshot.is_some()) {
             let made = xrmimic_ui::gpu::Renderer::new(&device)
                 .map_err(e)
-                .and_then(|r| glass::Glass::new(r, shared.clone(), sim.clone()));
+                .and_then(|r| {
+                    if !r.text.usable() {
+                        xlog!("no font found for the interface: it has no text");
+                    }
+                    glass::Glass::new(r, shared.clone(), sim.clone())
+                });
             match made {
                 Ok(g) => glass = Some(g),
                 Err(err) => xlog!("glass interface failed, showing the picture alone: {err}"),
@@ -584,6 +686,8 @@ impl Open {
             visible: !cfg!(windows),
             ..Default::default()
         };
+        // Before the window: nothing after it fails and leaves it behind.
+        let canvas = Canvas::new(&device).map_err(e)?;
         let id = app.create_window(&device, &desc).map_err(e)?;
         let w = app.window(id).ok_or("the window went at once")?;
         let hwnd = os::hwnd(w);
@@ -605,7 +709,6 @@ impl Open {
                 dark: glass.is_some(),
             },
         );
-        let canvas = Canvas::new(&device).map_err(e)?;
         shared.window_up.store(true, Ordering::SeqCst);
         shared.window_coming.store(false, Ordering::SeqCst);
         xlog!(
@@ -623,7 +726,6 @@ impl Open {
             passthrough: Passthrough::new(),
             snapshot,
             hidden,
-            failures: 0,
         })
     }
 
@@ -634,6 +736,7 @@ impl Open {
         drop(canvas);
         drop(glass);
         session.shared.window_up.store(false, Ordering::SeqCst);
+        session.shared.window_sees.store(false, Ordering::SeqCst);
         *session.shared.window_state.lock().unwrap() = None;
         drop(session);
         id
@@ -642,7 +745,7 @@ impl Open {
     /// One frame of the window, its events already gathered by the App.
     /// False: the window is gone.
     fn frame(&mut self, app: &mut App) -> bool {
-        let Open { session, id, canvas, glass, round, passthrough, snapshot, hidden, failures } = self;
+        let Open { session, id, canvas, glass, round, passthrough, snapshot, hidden } = self;
         let id = *id;
         let (sim, shared) = (&session.sim, &session.shared);
         let Some(w) = app.window(id) else { return false };
@@ -652,13 +755,35 @@ impl Open {
         round.events(app.events().iter().filter(|e| e.window == id), mouse, glass.is_some(), shared);
         let (active, present) = round.input(glass, focused, sim, shared);
         let Some(w) = app.window(id) else { return false };
-        let slot = shared.slot.lock().unwrap().clone();
+        // Captures asked for by now are answered from what comes next; the
+        // eyes' need a frame that started after they were asked for, unless
+        // frames are held: then the last one.
+        let began = crate::time::now_ns();
+        let held = shared.gate.held();
+        round.asked(glass, shared);
+        // Opened under the slot's lock: the app closes a ring's handles only
+        // once the slot no longer names them. (A panic here does not poison
+        // the lock: crate::shared::Mutex.)
+        let slot = {
+            let slot = shared.slot.lock().unwrap();
+            unsafe { canvas.open(&slot) };
+            slot.clone()
+        };
+        shared.window_sees.store(canvas.sees(&slot) && !round.broken(), Ordering::SeqCst);
+        // While its frames fail, what it cannot read is left to its next good
+        // frame or, once it is broken, to the graphics backend. Not when that
+        // does not come: the app waits, or is in another process (Windows).
+        let alone = round.broken() && (shared.gate.waiting() || cfg!(windows) && crate::remote::IS_SERVER.load(Ordering::SeqCst));
+        answer_eyes(canvas, shared, &slot, if held { began } else { slot.started }, round.error.is_some() && !alone);
         let (ww, wh) = w.size();
         let swapchain = w.swapchain().filter(|_| ww > 0 && wh > 0);
         let Some(sc) = swapchain else {
-            // Minimized: nothing to draw.
+            // Minimized: nothing to draw, so nothing fails either.
+            if !round.broken() {
+                round.error = None;
+            }
             std::thread::sleep(Duration::from_millis(16));
-            round.after(app, id, glass, shared, snapshot, slot.frames, active, || canvas.read_canvas());
+            round.after(app, id, glass, shared, snapshot, slot.frames, active, began, || Err("the window is minimized: it draws nothing".into()));
             return true;
         };
         // The swapchain follows the window's size when an image is taken:
@@ -666,10 +791,7 @@ impl Open {
         let image = match sc.acquire() {
             Ok(i) => i,
             Err(err) => {
-                *failures += 1;
-                if *failures <= 5 {
-                    xlog!("the window's swapchain: {err}");
-                }
+                round.failed(shared, format!("the window's swapchain: {err}"));
                 std::thread::sleep(Duration::from_millis(50));
                 return true;
             }
@@ -683,7 +805,7 @@ impl Open {
             }
             Ok(false) => {}
             Err(err) => {
-                xlog!("the window's canvas failed: {err}");
+                round.failed(shared, format!("the window's canvas failed: {err}"));
                 std::thread::sleep(Duration::from_millis(100));
                 return true;
             }
@@ -696,8 +818,8 @@ impl Open {
                 host::feed(w.input());
             }
         }
-        unsafe { canvas.open(&slot) };
-        passthrough.tick(slot.blend, slot.frames);
+        // (Any frame keeps the camera: slot.frames counts only those with eyes.)
+        passthrough.tick(slot.blend, slot.started as u64);
         let shown = glass.as_ref().map_or(round.views, |g| g.views());
         let views = &slot.views;
         // Where: the place the interface leaves, or the whole window.
@@ -732,7 +854,7 @@ impl Open {
                 (s.head_pose().position, [s.eye_pose(0), s.eye_pose(1)])
             };
             let amps = {
-                let now = crate::time::now_ns();
+                let now = shared.now();
                 let h = shared.haptics.lock().unwrap();
                 [h[LEFT].shown(now), h[RIGHT].shown(now)]
             };
@@ -770,15 +892,13 @@ impl Open {
             // Is the app's depth upside down against its colour? Turn it
             // over (unless XRMIMIC_DEPTH_FLIP fixed it).
             Ok(turn) => {
+                round.drew(shared);
                 if turn {
                     shared.depth_flip.fetch_xor(true, Ordering::Relaxed);
                 }
             }
             Err(err) => {
-                *failures += 1;
-                if *failures <= 5 {
-                    xlog!("window frame failed: {err}");
-                }
+                round.failed(shared, format!("the window's frame failed: {err}"));
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -794,17 +914,7 @@ impl Open {
         if *hidden {
             std::thread::sleep(Duration::from_millis(8));
         }
-        round.after(app, id, glass, shared, snapshot, slot.frames, active, || canvas.read_canvas());
-        // Eye captures, from the frame as the window has it.
-        if slot.latest_value > 0 {
-            let waiting = std::mem::take(&mut *shared.eye_requests.lock().unwrap());
-            if !waiting.is_empty() {
-                let image = canvas.read_eyes(slot.latest);
-                for tx in waiting {
-                    let _ = tx.send(image.clone());
-                }
-            }
-        }
+        round.after(app, id, glass, shared, snapshot, slot.frames, active, began, || canvas.read_canvas());
         // The clipboard: text the interface copied, text it asked for.
         if let Some(text) = host::take_copy() {
             if let Err(err) = app.set_clipboard_text(&text) {
@@ -818,12 +928,151 @@ impl Open {
     }
 }
 
+/// The window tells a capture why the newest frame has no picture (`why`).
+/// Not when only the hub's copy of it failed, on Linux in the app's process
+/// without the eyes open here (`sees`): the graphics backend answers those,
+/// from the app's own images. (On Windows it would give the same reason.)
+fn tells(why: &str, sees: bool, server: bool) -> bool {
+    cfg!(windows) || sees || server || why == NO_PROJECTION
+}
+
+/// The eye captures asked for by `time`, from the newest frame as the window
+/// has it (`slot`). `failing`: its frames fail, and an answer other than a
+/// picture may come from elsewhere.
+fn answer_eyes(canvas: &mut Canvas, shared: &Shared, slot: &Slot, time: i64, failing: bool) {
+    if !shared.eye_requests.any(time) {
+        return;
+    }
+    let sees = canvas.sees(slot);
+    let server = crate::remote::IS_SERVER.load(Ordering::SeqCst);
+    let picture = match &slot.no_picture {
+        Some(why) if tells(why, sees, server) => Err(why.clone()),
+        Some(_) => return,
+        None if slot.latest_value == 0 || !sees => {
+            // Not open here: the app's graphics backend answers, unless it
+            // is in another process.
+            if slot.started == 0 || !server {
+                return;
+            }
+            Err("the window could not open the app's frame textures".into())
+        }
+        None => canvas.read_eyes(slot, shared),
+    };
+    match picture {
+        Ok(Some(image)) => shared.eye_requests.answer(time, &Ok(image)),
+        Err(why) if failing && why != NO_PROJECTION => {}
+        Err(why) => shared.eye_requests.answer(time, &Err(why)),
+        // The next pass tries again, up to 3 s after the request.
+        Ok(None) => {
+            let late = crate::time::now_ns() - 3_000_000_000;
+            let why = "the app's frames come too fast to read one back: pause them (POST /v1/clock) to capture";
+            shared.eye_requests.answer(time.min(late), &Err(why.into()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn event(kind: EventKind, flags: u32, code: u32, at: (f32, f32)) -> Event {
         Event { kind, flags, window: WindowId(1), code, extra: 0, x: at.0, y: at.1 }
+    }
+
+    /// The app waits for a stuck window at the end of its session, not for long.
+    #[test]
+    fn a_stuck_window_holds_the_session_up_for_two_seconds() {
+        let (_stuck, rx) = mpsc::channel();
+        let started = Instant::now();
+        Window { shared: Arc::default(), closed: Some(rx) }.stop();
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "{took:?}");
+    }
+
+    /// A session whose window never comes: the control API says so at once.
+    #[test]
+    fn a_dead_window_thread_is_reported() {
+        let before = INBOX.lock().unwrap().replace(mpsc::channel().0);
+        let shared = Arc::new(Shared::default());
+        let sim = Arc::new(Mutex::new(SimState::new(&crate::headset::device())));
+        let window = Window::spawn((0, 0), sim, shared.clone());
+        *INBOX.lock().unwrap() = before;
+        let state = shared.window_state.lock().unwrap().clone().expect("a state");
+        assert!(!state.window && state.error.is_some(), "{state:?}");
+        assert!(!shared.window_coming.load(Ordering::SeqCst));
+        let started = Instant::now();
+        window.stop();
+        assert!(started.elapsed() < STOP, "nothing to wait for");
+    }
+
+    /// A frame that fails now and then keeps the captures waiting for the next
+    /// good one; a window whose frames all fail is as good as none.
+    #[test]
+    fn a_window_whose_frames_fail_is_no_window() {
+        let shared = Shared::default();
+        shared.window_up.store(true, Ordering::SeqCst);
+        shared.window_sees.store(true, Ordering::SeqCst);
+        let state = || shared.window_state.lock().unwrap().clone().expect("a state");
+        let asked = shared.window_requests.ask();
+        let mut round = Round::new(0, false);
+        for _ in 0..3 {
+            for _ in 1..BROKEN {
+                round.failed(&shared, "device lost".into());
+            }
+            assert!(state().window && state().error.as_deref() == Some("device lost"), "{:?}", state());
+            round.drew(&shared);
+        }
+        assert!(asked.try_recv().is_err() && shared.window_requests.any(i64::MAX), "it still waits");
+        assert!(shared.window_up.load(Ordering::SeqCst));
+
+        for _ in 0..BROKEN {
+            round.failed(&shared, "device lost".into());
+        }
+        assert!(!state().window && state().error.unwrap().contains("device lost"));
+        assert!(!shared.window_up.load(Ordering::SeqCst) && !shared.window_sees.load(Ordering::SeqCst), "others answer the pictures");
+        // Linux: the graphics backend, with the eyes. Windows: nobody can.
+        assert_eq!(asked.try_recv().is_ok_and(|r| r.is_err()), cfg!(windows));
+        // The views asked for are the backend's too.
+        let ask = crate::shared::WindowRequest { depth: Some(true), ..Default::default() };
+        *shared.window_request.lock().unwrap() = ask;
+        round.asked(&mut None, &shared);
+        assert_eq!(*shared.window_request.lock().unwrap(), ask);
+
+        // It heals.
+        round.drew(&shared);
+        assert!(shared.window_up.load(Ordering::SeqCst));
+        round.asked(&mut None, &shared);
+        assert!(round.views.depth);
+    }
+
+    /// Frames held at the gate: no backend comes to answer for a broken window.
+    #[test]
+    fn a_broken_window_answers_while_the_app_waits() {
+        let shared = Arc::new(Shared::default());
+        shared.gate.set_paused(true);
+        let gate = shared.gate.clone();
+        let app = std::thread::spawn(move || gate.pass());
+        while !shared.gate.waiting() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut round = Round::new(0, false);
+        (0..BROKEN).for_each(|_| round.failed(&shared, "device lost".into()));
+        let asked = shared.window_requests.ask();
+        round.failed(&shared, "device lost".into());
+        shared.gate.open();
+        app.join().unwrap();
+        assert!(asked.try_recv().expect("an answer").is_err());
+    }
+
+    /// A failed hub copy is no answer while the app's backend can read the
+    /// frame itself.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_failed_copy_leaves_the_eyes_to_the_backend() {
+        assert!(!tells("quad layer 0 ring: no memory", false, false));
+        assert!(tells("quad layer 0 ring: no memory", true, false), "the window has the eyes: nobody else answers");
+        assert!(tells("quad layer 0 ring: no memory", false, true), "the app is in another process");
+        assert!(tells(crate::shared::NO_PROJECTION, false, false));
     }
 
     /// The window's events reach the simulated user: drags, the wheel, held

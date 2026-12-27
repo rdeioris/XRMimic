@@ -198,8 +198,10 @@ def run_once(name, meta, server, work):
         return None, why or f'no report (exit code {code}; see {work})', ms
     with open(report, encoding='utf-8') as fh:
         rep = json.load(fh)
-    if not why and code not in (0, 1) and not server:
-        why = f'the app ended with exit code {code}'
+    # After a script that passed the app quits by itself; 1 is a failed one's.
+    for what, c in [('app', code)] + ([('server', srv.returncode)] if srv is not None else []):
+        if not why and c not in ((0,) if rep.get('passed') else (0, 1)):
+            why = 'the app did not quit after the script' if c == 4 else f'the {what} ended with exit code {c}'
     return rep, why, ms
 
 

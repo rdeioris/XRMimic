@@ -12,7 +12,9 @@
 //!          ADDITIVE; a projection layer opaque red in each eye's left half and
 //!          alpha 0 in its right half: the right half must show the window's
 //!          backdrop, the left stay red (alpha blend) or red plus the backdrop
-//!          (additive). XRMIMIC_PASSTHROUGH_CAMERA=off for the simulated room.)
+//!          (additive). A snapshot shows the simulated room, unless
+//!          XRMIMIC_PASSTHROUGH_CAMERA names a camera (0: the first one) or
+//!          XRMIMIC_PASSTHROUGH_VIDEO a file.)
 //!   ... -- passthrough-inverted  (the same with XR_EXT_composition_layer_inverted_alpha:
 //!          the image's alphas are 1 - those, the picture must be the same)
 //!   ... -- mask  (the window's Mask on, the projection layer alone: each eye is
@@ -97,8 +99,12 @@ unsafe fn run() -> i32 {
     let pt_additive = std::env::args().any(|a| a == "passthrough-additive");
     let pt_inverted = std::env::args().any(|a| a == "passthrough-inverted");
     let pt_mode = pt_additive || pt_inverted || std::env::args().any(|a| a == "passthrough");
-    let pt_room = std::env::var("XRMIMIC_PASSTHROUGH_CAMERA").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
-    if pt_mode && !pt_room && std::env::var_os("XRMIMIC_TEST_SNAPSHOT_DELAY").is_none() {
+    // (As the runtime chooses: a video first; no camera in automation unless one is named.)
+    let pt_video = std::env::var_os("XRMIMIC_PASSTHROUGH_VIDEO").is_some_and(|v| !v.is_empty());
+    let pt_camera = std::env::var("XRMIMIC_PASSTHROUGH_CAMERA").unwrap_or_default();
+    let pt_room = !pt_video && (pt_camera.trim().eq_ignore_ascii_case("off") || (snapshot.is_some() && pt_camera.trim().is_empty()));
+    // (Only for a snapshot: the variable counts as automation, which opens no camera by itself.)
+    if pt_mode && !pt_room && snapshot.is_some() && std::env::var_os("XRMIMIC_TEST_SNAPSHOT_DELAY").is_none() {
         // A camera takes a moment to open and deliver its first picture.
         std::env::set_var("XRMIMIC_TEST_SNAPSHOT_DELAY", "4");
     }
@@ -233,7 +239,7 @@ unsafe fn run() -> i32 {
     let end_frame = func!(inst, "xrEndFrame", xr::pfn::EndFrame);
     let locate_views = func!(inst, "xrLocateViews", xr::pfn::LocateViews);
     let enum_blend = func!(inst, "xrEnumerateEnvironmentBlendModes", xr::pfn::EnumerateEnvironmentBlendModes);
-    let get_mask = func!(inst, "xrGetVisibilityMaskKHR", xr::pfn::GetVisibilityMaskKHR);
+    let get_mask = mask_mode.then(|| func!(inst, "xrGetVisibilityMaskKHR", xr::pfn::GetVisibilityMaskKHR));
 
     let sgi = xr::SystemGetInfo {
         ty: xr::SystemGetInfo::TYPE,
@@ -323,7 +329,7 @@ unsafe fn run() -> i32 {
     check!(create_ref_space(session, &rsci, &mut local));
     // `mask`: each eye's visible outline, as the runtime gives it (tangents).
     let mut outlines: Vec<Vec<xr::Vector2f>> = Vec::new();
-    if mask_mode {
+    if let Some(get_mask) = get_mask {
         for e in 0..2u32 {
             let mut m: xr::VisibilityMaskKHR = std::mem::zeroed();
             m.ty = xr::VisibilityMaskKHR::TYPE;

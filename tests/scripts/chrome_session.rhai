@@ -14,7 +14,9 @@ for eye in ["left", "right"] {
     expect(s[0] == 250 && s[1] == 0, eye + ": the page reads visible: " + s);
     expect(web::reads(eye, "views", [100, 94, 126]), eye + ": two views, 94 degrees, 63 mm apart: " + web::rgb(eye, "views"));
     expect(web::reads(eye, "profile", [web::profile_code("oculus-touch-v3"), 250, 100]), eye + ": Quest 2's Touch, tracked-pointer, two sources: " + web::rgb(eye, "profile"));
-    expect(web::reads(eye, "events", [0, 25, 50]), eye + ": one inputsourceschange, one session: " + web::rgb(eye, "events"));
+    // (visibilitychange, channel 0, depends on when the page gets its listener.)
+    let e = web::rgb(eye, "events");
+    expect(e[1] == 25 && e[2] == 50, eye + ": one inputsourceschange, one session: " + e);
 }
 let before = web::rgb("left", "session")[2];
 frames(10);

@@ -3,9 +3,9 @@
 //! depends on the headset window (its start-up, its vsync'd presents, or a
 //! snapshot). The window, where there is one, only feeds it input.
 
-use crate::shared::Shared;
+use crate::shared::{Mutex, Shared};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{ControllerInput, InputFrame, SimState, LEFT, RIGHT};
@@ -136,6 +136,15 @@ impl Driver {
     }
 }
 
+/// Whether a gamepad drives the user: not in automation, where one lying on
+/// the desk would mix into a test, unless XRMIMIC_GAMEPAD says so (0 or 1).
+fn gamepad_wanted(var: Option<String>, automated: bool) -> bool {
+    match var.as_deref() {
+        None | Some("") => !automated,
+        Some(v) => v != "0",
+    }
+}
+
 /// The simulated user's thread: steps the user every few milliseconds in
 /// real time, unless the frame-stepped clock steps it per frame instead
 /// (`Shared::stepped`, crate::headset); feeds the gamepad's motors.
@@ -146,7 +155,7 @@ pub fn spawn(sim: Arc<Mutex<SimState>>, shared: Arc<Shared>, driver: Arc<Driver>
             let mut last = Instant::now();
             // The gamepad: read here (gilrs wants one thread), its motors
             // following the hands' haptics: strong motor, left hand.
-            let mut pads = gamepad::Pads::new();
+            let mut pads = gamepad::Pads::new(gamepad_wanted(std::env::var("XRMIMIC_GAMEPAD").ok(), crate::settings::automated()));
             let mut rumble = [0.0f32; 2];
             while !shared.stop.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(4));
@@ -157,7 +166,7 @@ pub fn spawn(sim: Arc<Mutex<SimState>>, shared: Arc<Shared>, driver: Arc<Driver>
                     driver.step(&sim, &shared, dt);
                 }
                 pads.update();
-                let now = crate::time::now_ns();
+                let now = shared.now();
                 let h = *shared.haptics.lock().unwrap();
                 let want = [LEFT, RIGHT].map(|i| h[i].amplitude(now));
                 if want != rumble {
@@ -176,8 +185,8 @@ pub fn spawn(sim: Arc<Mutex<SimState>>, shared: Arc<Shared>, driver: Arc<Driver>
 /// pair of Touch controllers. On Windows a pad's input arrives only while a
 /// window of this process has focus (the headset window counts).
 mod gamepad {
+    use crate::shared::Mutex;
     use compushady::utils::gamepad::{GamepadAxis as A, GamepadButton as B, GamepadState, Gamepads};
-    use std::sync::Mutex;
     use std::time::Duration;
     use xrmimic_core::sim::{ControllerInput, InputFrame, LEFT, RIGHT};
 
@@ -188,7 +197,11 @@ mod gamepad {
     pub struct Pads(Option<Gamepads>);
 
     impl Pads {
-        pub fn new() -> Pads {
+        pub fn new(wanted: bool) -> Pads {
+            if !wanted {
+                crate::xlog!("gamepads off (XRMIMIC_GAMEPAD=1 turns them on)");
+                return Pads(None);
+            }
             Pads(Gamepads::new().map_err(|e| crate::xlog!("no gamepads: {e}")).ok())
         }
 
@@ -281,6 +294,14 @@ mod tests {
         assert!(r.button_lower && !r.button_upper);
         assert_eq!((f.move_forward, f.turn_rate), (1.0, -1.5));
         assert_eq!(gamepad::frame(&GamepadState::default()).controllers[LEFT].squeeze, 0.0);
+    }
+
+    #[test]
+    fn no_gamepad_in_automation_unless_asked_for() {
+        for unset in [None, Some(String::new())] {
+            assert!(gamepad_wanted(unset.clone(), false) && !gamepad_wanted(unset, true));
+        }
+        assert!(gamepad_wanted(Some("1".into()), true) && !gamepad_wanted(Some("0".into()), false));
     }
 
     #[test]

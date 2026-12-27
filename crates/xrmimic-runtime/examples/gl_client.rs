@@ -193,6 +193,9 @@ unsafe fn run() -> i32 {
     const GL_DEPTH_COMPONENT32F: i64 = 0x8CAC;
     const GL_DEPTH_COMPONENT16: i64 = 0x81A5;
     const GL_DEPTH24_STENCIL8: i64 = 0x88F0;
+    // Leave a GL error unread, as apps do: xrCreateSwapchain must not take it
+    // for its own. Made before the debug callback, which would count it.
+    glEnable(0);
     glEnable(GL_DEBUG_OUTPUT);
     glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
     gl_debug_callback(debug_message, std::ptr::null());

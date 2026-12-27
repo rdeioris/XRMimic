@@ -3,25 +3,26 @@
 //!
 //! Two connections per app process: one for requests and their replies (one
 //! at a time), one for the server's pushes (the user, many times a second;
-//! the device when it changes), read by a thread into a mirror. Poses come
-//! from the mirror, so the many space and view calls never wait for the
-//! server; the frame clock does (`next_wake` asks the server, which may hold
-//! frames back). After each frame the shared textures' handle values go to
+//! the device when it changes), read by a thread into a mirror; and one per
+//! session for its waits while the server holds frames back (`pass_gate`), so
+//! the app's other calls go on meanwhile. Poses come from the mirror, so the
+//! many space and view calls never wait for the server; the frame clock does
+//! (`next_wake`). After each frame the shared textures' handle values go to
 //! the server, which opens them itself (Windows), or their file descriptors
 //! when the server does not have them yet (Linux, crate::pipe::unix).
 
 use crate::headset::{FrameGate, FrameTarget, Headset, HeadsetControl, HeadsetOptions};
 use crate::pipe::{connect, recv, send, Hello, Push, Reply, Request, Role, Stream, UserState, PROTOCOL};
-use crate::shared::Image;
+use crate::shared::{Image, Mutex};
 use crate::xlog;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, OnceLock};
 use std::time::Duration;
 use xrmimic_core::device::DeviceProfile;
 use xrmimic_core::haptics::{HapticState, Vibration};
 use xrmimic_core::math::Pose;
-use xrmimic_core::sim::{ControllerInput, SimState};
+use xrmimic_core::sim::{ControllerInput, SessionLimit, SimState};
 
 /// What the server sent last for a session.
 type SessionMirror = UserState;
@@ -44,6 +45,8 @@ impl Mirror {
 pub struct Connection {
     requests: Mutex<Stream>,
     mirror: Arc<(Mutex<Mirror>, Condvar)>,
+    /// This process, on each of its connections.
+    client: u64,
 }
 
 static CONNECTION: OnceLock<Option<Arc<Connection>>> = OnceLock::new();
@@ -81,12 +84,12 @@ pub fn connection() -> Option<Arc<Connection>> {
 }
 
 impl Connection {
-    fn open() -> std::io::Result<Connection> {
+    pub(crate) fn open() -> std::io::Result<Connection> {
         let client = (std::process::id() as u64) << 32 | (crate::time::now_ns() as u64 & 0xffff_ffff);
-        let mut requests = connect(Duration::from_secs(2))?;
-        send(&mut requests, &Hello { protocol: PROTOCOL, pid: std::process::id(), role: Role::Requests, client })?;
-        let mut pushes = connect(Duration::from_secs(2))?;
-        send(&mut pushes, &Hello { protocol: PROTOCOL, pid: std::process::id(), role: Role::Pushes, client })?;
+        let requests = Self::attach(Role::Requests, client)?;
+        let mut pushes = Self::attach(Role::Pushes, client)?;
+        // The thread below outlives the instance: keep this DLL loaded.
+        crate::control::pin_module();
         let mirror: Arc<(Mutex<Mirror>, Condvar)> = Arc::default();
         let m = mirror.clone();
         std::thread::Builder::new().name("xrmimic-server-pushes".into()).spawn(move || loop {
@@ -104,7 +107,7 @@ impl Connection {
             }
             m.1.notify_all();
         })?;
-        let c = Connection { requests: Mutex::new(requests), mirror };
+        let c = Connection { requests: Mutex::new(requests), mirror, client };
         match c.call(&Request::Device)? {
             Reply::Device { device } => c.mirror.0.lock().unwrap().device = Some(device),
             other => return Err(std::io::Error::other(format!("unexpected reply {other:?}"))),
@@ -113,8 +116,19 @@ impl Connection {
         Ok(c)
     }
 
-    fn call(&self, req: &Request) -> std::io::Result<Reply> {
-        let mut conn = self.requests.lock().unwrap();
+    /// A connection to the server for `role`.
+    fn attach(role: Role, client: u64) -> std::io::Result<Stream> {
+        let mut conn = connect(Duration::from_secs(2))?;
+        send(&mut conn, &Hello { protocol: PROTOCOL, pid: std::process::id(), role, client })?;
+        Ok(conn)
+    }
+
+    pub(crate) fn call(&self, req: &Request) -> std::io::Result<Reply> {
+        Self::call_on(&self.requests, req)
+    }
+
+    fn call_on(conn: &Mutex<Stream>, req: &Request) -> std::io::Result<Reply> {
+        let mut conn = conn.lock().unwrap();
         send(&mut *conn, req)?;
         Self::reply(&mut conn)
     }
@@ -143,7 +157,9 @@ impl Connection {
     fn session(&self, id: u64) -> Option<SessionMirror> {
         let (lock, cond) = &*self.mirror;
         let g = lock.lock().unwrap();
-        let (g, _) = cond.wait_timeout_while(g, Duration::from_secs(1), |m| !m.sessions.contains_key(&id)).unwrap();
+        let (g, _) = cond
+            .wait_timeout_while(g, Duration::from_secs(1), |m| !m.sessions.contains_key(&id))
+            .unwrap_or_else(|e| e.into_inner());
         g.sessions.get(&id).cloned()
     }
 }
@@ -154,8 +170,11 @@ pub struct RemoteHeadset {
     session: u64,
     target: FrameTarget,
     period_ns: i64,
-    stepped: bool,
+    /// When the last frame started.
+    wake: i64,
     gate: Arc<FrameGate>,
+    /// For [`Headset::pass_gate`] alone.
+    waits: Arc<Mutex<Stream>>,
     ended: bool,
     /// The dpads last told to the server (the app reports them every sync).
     dpad: Mutex<Vec<(usize, bool, [bool; 5])>>,
@@ -167,6 +186,7 @@ pub struct RemoteHeadset {
 impl RemoteHeadset {
     pub fn start(conn: Arc<Connection>, target: FrameTarget, luid: (u32, i32), options: HeadsetOptions) -> std::io::Result<RemoteHeadset> {
         target.depth_flip.store(options.depth_flip, Ordering::Relaxed);
+        let waits = Arc::new(Mutex::new(Connection::attach(Role::Gate, conn.client)?));
         let req = Request::StartSession {
             app_name: options.app_name,
             hands: options.hands,
@@ -179,13 +199,14 @@ impl RemoteHeadset {
             test_env: std::env::vars().filter(|(k, _)| k.starts_with("XRMIMIC_TEST_")).collect(),
         };
         match conn.call(&req)? {
-            Reply::Started { session, period_ns, stepped } => Ok(RemoteHeadset {
+            Reply::Started { session, period_ns } => Ok(RemoteHeadset {
                 conn,
                 session,
                 target,
                 period_ns,
-                stepped,
+                wake: crate::time::to_xr(crate::time::now_ns()),
                 gate: Arc::new(FrameGate::default()),
+                waits,
                 ended: false,
                 dpad: Mutex::default(),
                 #[cfg(unix)]
@@ -211,12 +232,6 @@ impl Headset for RemoteHeadset {
         self.mirror().map(|m| m.user).unwrap_or_else(|| SimState::new(&crate::headset::device()))
     }
 
-    fn eye_poses(&self) -> [Pose; 2] {
-        let mut user = self.user();
-        user.ipd = crate::headset::device().ipd;
-        [user.eye_pose(0), user.eye_pose(1)]
-    }
-
     fn hands(&self) -> bool {
         self.mirror().is_some_and(|m| m.hands)
     }
@@ -225,20 +240,36 @@ impl Headset for RemoteHeadset {
         self.tell(Request::Profile { session: self.session, profile: profile.to_string(), bound });
     }
 
-    fn haptic(&self, hand: usize, vibration: Option<Vibration>, now: i64) -> bool {
-        match self.conn.call(&Request::Haptic { session: self.session, hand, vibration, now }) {
-            Ok(Reply::Haptic { was_playing }) => was_playing,
+    fn haptic(&self, hand: usize, vibration: Option<Vibration>) -> bool {
+        match self.conn.call(&Request::Haptic { session: self.session, hand, vibration }) {
+            Ok(Reply::Haptic { stopped }) => stopped,
             _ => false,
         }
     }
 
+    fn now(&self) -> i64 {
+        if self.stepped() {
+            self.wake
+        } else {
+            crate::time::to_xr(crate::time::now_ns())
+        }
+    }
+
     fn frame_gate(&self) -> Arc<FrameGate> {
-        // The server holds frames back (in `next_wake`); nothing waits here.
+        // The server holds frames back (`pass_gate`); nothing waits here.
         self.gate.clone()
     }
 
+    fn pass_gate(&self) -> Box<dyn FnOnce() + Send> {
+        let (waits, session) = (self.waits.clone(), self.session);
+        Box::new(move || {
+            // (A lost server is logged by the pushes' thread.)
+            let _ = Connection::call_on(&waits, &Request::PassGate { session });
+        })
+    }
+
     fn next_wake(&mut self, last_wake: i64, now: i64, on_grid: bool) -> i64 {
-        match self.conn.call(&Request::WaitFrame { session: self.session, last_wake, now, on_grid }) {
+        self.wake = match self.conn.call(&Request::WaitFrame { session: self.session, last_wake, now, on_grid }) {
             Ok(Reply::Wake { wake, user }) => {
                 let (lock, cond) = &*self.conn.mirror;
                 lock.lock().unwrap().update(self.session, user);
@@ -246,7 +277,8 @@ impl Headset for RemoteHeadset {
                 wake
             }
             _ => (last_wake + self.period_ns).max(now),
-        }
+        };
+        self.wake
     }
 
     fn period_ns(&self) -> i64 {
@@ -254,7 +286,7 @@ impl Headset for RemoteHeadset {
     }
 
     fn stepped(&self) -> bool {
-        self.stepped
+        self.mirror().is_some_and(|m| m.stepped)
     }
 
     fn close_requested(&self) -> bool {
@@ -328,7 +360,10 @@ impl HeadsetControl for NoControl {
     }
     fn set_head(&self, _: Option<[f32; 3]>, _: Option<f32>, _: Option<f32>) {}
     fn set_gaze(&self, _: Option<f32>, _: Option<f32>) {}
+    fn set_gaze_tracked(&self, _: bool) {}
     fn set_present(&self, _: bool) {}
+    fn limit_session(&self, _: SessionLimit) {}
+    fn recenter(&self, _: bool) {}
     fn held_by_control(&self, _: usize) -> ControllerInput {
         ControllerInput::default()
     }
@@ -338,10 +373,13 @@ impl HeadsetControl for NoControl {
     fn hands(&self) -> bool {
         false
     }
-    fn haptics(&self, _: i64) -> [HapticState; 2] {
+    fn now(&self) -> i64 {
+        crate::time::now_ns()
+    }
+    fn haptics(&self) -> [HapticState; 2] {
         [HapticState::default(); 2]
     }
-    fn haptic_log(&self) -> [Vec<Option<Vibration>>; 2] {
+    fn haptic_log(&self) -> [Vec<crate::shared::HapticEvent>; 2] {
         [Vec::new(), Vec::new()]
     }
     fn dpad(&self) -> Vec<(usize, &'static str, [bool; 5])> {
@@ -367,9 +405,42 @@ impl HeadsetControl for NoControl {
     fn capture_window(&self, _: Duration) -> Result<Image, String> {
         Err("the headset runs in xrmimic-server: use its control API".into())
     }
+    fn depth_flip(&self) -> (bool, bool) {
+        (false, false)
+    }
     fn set_stepped(&self, _: bool) {}
     fn stepped(&self) -> bool {
         false
     }
     fn request_close(&self) {}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A script may turn the stepped clock on and off in a running session.
+    #[test]
+    fn the_time_follows_the_servers_clock() {
+        let (sock, waits) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Arc::new(Connection { requests: Mutex::new(Stream::new(sock)), mirror: Arc::default(), client: 0 });
+        let headset = RemoteHeadset {
+            conn: conn.clone(),
+            session: 1,
+            target: crate::headset::LocalHeadset::frame_target(),
+            period_ns: 10,
+            wake: 5,
+            gate: Arc::default(),
+            waits: Arc::new(Mutex::new(Stream::new(waits))),
+            ended: false,
+            dpad: Mutex::default(),
+            fds: Mutex::default(),
+        };
+        for (seq, stepped) in [(1, false), (2, true), (3, false)] {
+            let user = SimState::new(&DeviceProfile::quest2());
+            let state = UserState { seq, user, hands: false, close_requested: false, depth_flip: false, stepped };
+            conn.mirror.0.lock().unwrap().update(1, state);
+            assert_eq!(headset.now() == 5, stepped);
+        }
+    }
 }

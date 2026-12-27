@@ -13,6 +13,7 @@
 //! compushady Vulkan device on the app's GPU (crate::canvas::vulkan).
 
 use crate::gfx::{DepthSlot, Slot};
+use crate::shared::{Shared, Texels};
 use crate::xlog;
 use compushady::*;
 use std::collections::HashMap;
@@ -291,8 +292,8 @@ struct Mipped {
     tex: Texture,
     /// Each level as a target.
     levels: Vec<Texture>,
-    /// The ring index last copied in (a new frame always moves it on).
-    filled: Option<usize>,
+    /// The frame (Slot::latest_value) last copied in.
+    filled: Option<u64>,
 }
 
 /// The eyes' ring and the fence the hub signals when a slot is written.
@@ -305,6 +306,8 @@ struct Eyes {
     /// The eyes are sRGB (or linear half floats): what is drawn from them
     /// goes through sRGB views.
     srgb_out: bool,
+    /// A capture's copy of one image (made by the first).
+    copy: Option<Texture>,
 }
 
 /// An off-screen picture of both eyes side by side, with their layers, at
@@ -442,6 +445,11 @@ impl Canvas {
         })
     }
 
+    /// The eyes of `slot` are open here.
+    pub fn sees(&self, slot: &Slot) -> bool {
+        slot.generation != 0 && self.eyes.as_ref().is_some_and(|e| e.generation == slot.generation)
+    }
+
     /// The eyes opened, and how wide both are against their height.
     pub fn eyes_aspect(&self) -> Option<f32> {
         self.eyes.as_ref().map(|e| e.aspect)
@@ -480,6 +488,7 @@ impl Canvas {
                     fence,
                     aspect: (slot.eye_w * 2) as f32 / slot.eye_h.max(1) as f32,
                     srgb_out,
+                    copy: None,
                 })
             };
             match open() {
@@ -651,7 +660,7 @@ impl Canvas {
                     }
                 };
                 if let Some(w) = watch {
-                    if w.logic.due() {
+                    if w.logic.due(slot.latest_value) {
                         let v = crate::depthwatch::Watch::constants([s0, s1]);
                         list.begin_render(&RenderPassDesc { color: &[ColorTarget { view: &w.target, load: Load::DontCare, store: true }], depth: None })?;
                         self.gpu.draw(list, (Vs::Point, Ps::Watch, Blend::None, Format::R32G32_FLOAT), &v, Some(&colour), [Some(&d0), Some(&d1), None], None, 3)?;
@@ -668,7 +677,7 @@ impl Canvas {
             for (i, m) in self.mipped.iter_mut().enumerate() {
                 let (Some(m), Some(r)) = (m, self.quads.get(i).and_then(|r| r.as_ref())) else { continue };
                 let k = latest % r.texs.len();
-                if m.generation != r.generation || m.filled == Some(k) {
+                if m.generation != r.generation || m.filled == Some(slot.latest_value) {
                     continue;
                 }
                 let info = m.tex.info().texture.unwrap();
@@ -679,7 +688,7 @@ impl Canvas {
                     self.gpu.draw(list, (Vs::Full, Ps::Down, Blend::None, info.format), &[], Some(&above), [None; 3], None, 3)?;
                     list.end_render()?;
                 }
-                m.filled = Some(k);
+                m.filled = Some(slot.latest_value);
             }
         }
 
@@ -1051,26 +1060,46 @@ impl Canvas {
         read(&self.gpu.device, &t.tex).map_err(|e| e.to_string())
     }
 
-    /// Wait until the hub has signalled `value` (its copy of that frame
-    /// into the eyes' ring is done); at once when it has no fence.
-    #[cfg(target_os = "linux")]
-    pub fn wait_eyes(&self, value: u64, timeout: std::time::Duration) -> std::result::Result<(), String> {
-        let e = self.eyes.as_ref().ok_or("the frame's images did not open")?;
-        match &e.fence {
-            Some(f) if value > 0 => match f.wait(value, Some(timeout)) {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(format!("frame {value} not signalled within {} ms", timeout.as_millis())),
-                Err(e) => Err(e.to_string()),
-            },
-            _ => Ok(()),
+    /// The eyes of the frame in `slot`, read back once the hub's copy of it is
+    /// done. None: the app has come round the ring to that image meanwhile,
+    /// so it may be of two frames.
+    pub fn read_eyes(&mut self, slot: &Slot, shared: &Shared) -> std::result::Result<Option<crate::shared::Image>, String> {
+        let e = self.eyes.as_mut().ok_or("no frame")?;
+        let device = &self.gpu.device;
+        if let Some(f) = &e.fence {
+            if !f.wait(slot.latest_value, Some(std::time::Duration::from_secs(2))).map_err(|e| e.to_string())? {
+                return Err(format!("frame {} not signalled within 2 s", slot.latest_value));
+            }
         }
+        let tex = &e.texs[slot.latest % e.texs.len()];
+        // On the GPU first: that is quick, reading back is not.
+        let copied = (|| {
+            if e.copy.is_none() {
+                let i = tex.info().texture.ok_or_else(|| Error::Value("not a texture".into()))?;
+                e.copy = Some(device.create_texture(TextureDesc::d2(i.width, i.height, i.format))?);
+            }
+            let copy = e.copy.as_ref().unwrap();
+            let mut list = device.create_command_list()?;
+            list.copy(tex, copy, &CopyRegion::default())?;
+            device.submit(list)?.wait()?;
+            // (Without a fence a frame is done when the slot names it.)
+            let done = match &e.fence {
+                Some(f) => f.value()?,
+                None => shared.slot.lock().unwrap().latest_value,
+            };
+            if overwritten(slot.latest_value, done, e.texs.len()) {
+                return Ok(None);
+            }
+            read(device, copy).map(Some)
+        })();
+        copied.map_err(|e: Error| e.to_string())
     }
+}
 
-    /// The newest frame of the eyes, read back (8-bit RGBA or BGRA formats).
-    pub fn read_eyes(&self, latest: usize) -> std::result::Result<crate::shared::Image, String> {
-        let e = self.eyes.as_ref().ok_or("no frame")?;
-        read(&self.gpu.device, &e.texs[latest % e.texs.len()]).map_err(|e| e.to_string())
-    }
+/// The app may be writing the image of frame `value` again, `done` being its
+/// last frame finished: the one `ring` frames on goes there.
+fn overwritten(value: u64, done: u64, ring: usize) -> bool {
+    done + 1 >= value + ring as u64
 }
 
 fn make_mipped(device: &Device, ring: &Texture, generation: u64) -> Option<Mipped> {
@@ -1091,27 +1120,23 @@ fn make_mipped(device: &Device, ring: &Texture, generation: u64) -> Option<Mippe
     }
 }
 
-/// A texture read back as 8-bit BGRA (from RGBA or BGRA, sRGB or not).
+/// A texture read back as 8-bit BGRA (from 8-bit RGBA or BGRA, sRGB or not,
+/// or half floats).
 fn read(device: &Device, tex: &Texture) -> Result<crate::shared::Image> {
     let info = tex.info().texture.ok_or_else(|| Error::Value("not a texture".into()))?;
-    let bgra = matches!(info.format, Format::B8G8R8A8_UNORM | Format::B8G8R8A8_UNORM_SRGB);
-    let rgba = matches!(info.format, Format::R8G8B8A8_UNORM | Format::R8G8B8A8_UNORM_SRGB);
-    if !bgra && !rgba {
-        return Err(Error::Value(format!("format {:?} not capturable", info.format)));
-    }
+    let texels = match info.format {
+        Format::B8G8R8A8_UNORM | Format::B8G8R8A8_UNORM_SRGB => Texels::Bgra8,
+        Format::R8G8B8A8_UNORM | Format::R8G8B8A8_UNORM_SRGB => Texels::Rgba8,
+        Format::R16G16B16A16_FLOAT => Texels::RgbaF16,
+        f => return Err(Error::Value(format!("format {f:?} not capturable"))),
+    };
     let rb = device.create_buffer(BufferDesc { size: tex.size(), heap_type: HeapType::Readback, ..Default::default() })?;
     let mut list = device.create_command_list()?;
     list.copy(tex, &rb, &CopyRegion::default())?;
     device.submit(list)?.wait()?;
     let (w, h) = (info.width, info.height);
-    let mut px = rb.readback2d(tex.row_pitch(), w, h, 4)?;
-    for p in px.chunks_mut(4) {
-        if rgba {
-            p.swap(0, 2);
-        }
-        p[3] = 255;
-    }
-    Ok(crate::shared::Image { width: w, height: h, bgra: px })
+    let px = rb.readback2d(tex.row_pitch(), w, h, texels.size() as u32)?;
+    Ok(crate::shared::Image { width: w, height: h, bgra: texels.bgra(&px) })
 }
 
 /// The centre view's width over its height: square pixels, so the ratio of
@@ -1149,4 +1174,19 @@ fn open_ring(
         }
     }
     Some(texs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_is_whole_until_its_turn_comes_again() {
+        // Frames 7, 8 and 9 go to the three images; 10 goes over 7, once 9 is done.
+        assert!(!overwritten(7, 7, 3));
+        assert!(!overwritten(7, 8, 3));
+        assert!(overwritten(7, 9, 3));
+        // Drawn over nothing since (blank frames name none).
+        assert!(!overwritten(7, 0, 3));
+    }
 }

@@ -11,7 +11,7 @@ use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, EDataFlow, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 
@@ -58,7 +58,17 @@ unsafe fn answer(flow: EDataFlow, var: &str, buffer: *mut u16) -> xr::Result {
 /// The endpoint's id and friendly name: the default one, or the first active
 /// one whose name (or id) contains `want`.
 unsafe fn endpoint(flow: EDataFlow, want: Option<String>) -> Result<(String, String), String> {
-    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    // Paired only when it succeeded: the app's own COM stays as it was.
+    let co = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+    let found = find(flow, want);
+    if co {
+        CoUninitialize();
+    }
+    found
+}
+
+/// (A function of its own: its interfaces are gone before COM is.)
+unsafe fn find(flow: EDataFlow, want: Option<String>) -> Result<(String, String), String> {
     let devices: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
     let describe = |d: &IMMDevice| -> Result<(String, String), String> {

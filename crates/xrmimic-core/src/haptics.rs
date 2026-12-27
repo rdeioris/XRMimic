@@ -53,12 +53,17 @@ impl Vibration {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct HapticState {
-    /// The vibration playing and when it started (ns), until it ends or is stopped.
+    /// The vibration playing and when it started (ns), until it is stopped or
+    /// replaced (it may have ended by itself: see [`HapticState::amplitude`]).
     pub playing: Option<(Vibration, i64)>,
-    /// The last vibration sent and when, kept after it ends.
+    /// The last vibration sent, as it was sent, and when; kept after it ends.
     pub last: Option<(Vibration, i64)>,
     /// Vibrations sent so far.
     pub count: u64,
+    /// Stops sent so far, also those with nothing playing.
+    pub stops: u64,
+    /// How long the last vibration played (ns), if it was stopped early.
+    pub cut: Option<i64>,
 }
 
 impl HapticState {
@@ -67,24 +72,41 @@ impl HapticState {
         self.playing = Some((v, now));
         self.last = Some((v, now));
         self.count += 1;
+        self.cut = None;
     }
 
-    pub fn stop(&mut self, now: i64) {
-        // The last vibration, if it is the one playing, played until now.
-        if let (Some((_, at)), Some(last)) = (self.playing, self.last.as_mut()) {
-            if last.1 == at {
-                last.0.duration_ns = Some((now - at).max(0));
-            }
+    /// The app's stop. Returns whether a vibration was still playing.
+    pub fn stop(&mut self, now: i64) -> bool {
+        self.stops += 1;
+        self.end(now)
+    }
+
+    /// End what plays without a stop from the app (the controller went off).
+    /// Returns whether a vibration was still playing.
+    pub fn end(&mut self, now: i64) -> bool {
+        let playing = self.playing_at(now);
+        if let Some((_, at)) = playing {
+            // (Turning on the frame-stepped clock can set time back a little.)
+            self.cut = Some((now - at).max(0));
         }
         self.playing = None;
+        playing.is_some()
+    }
+
+    fn playing_at(&self, now: i64) -> Option<(Vibration, i64)> {
+        self.playing.filter(|(v, at)| v.duration_ns.is_none_or(|d| now - at < d))
     }
 
     /// The amplitude playing at `now` (0 when nothing is).
     pub fn amplitude(&self, now: i64) -> f32 {
-        match self.playing {
-            Some((v, at)) if v.duration_ns.is_none_or(|d| now - at < d) => v.amplitude,
-            _ => 0.0,
-        }
+        self.playing_at(now).map_or(0.0, |(v, _)| v.amplitude)
+    }
+
+    /// How long the last vibration has played by `now` (ns).
+    pub fn played_ns(&self, now: i64) -> Option<i64> {
+        let (v, at) = self.last?;
+        let so_far = (now - at).max(0);
+        self.cut.or(Some(v.duration_ns.map_or(so_far, |d| so_far.min(d))))
     }
 
     /// What the window shows at `now`: the amplitude playing, or the last
@@ -138,9 +160,41 @@ mod tests {
         assert_eq!(h.amplitude(10_000_000_000), 0.4);
         h.apply(Vibration::from_xr(INFINITE_DURATION, 0.0, 0.9), 5);
         assert_eq!(h.amplitude(6), 0.9);
-        h.stop(1_000_000);
+        assert!(h.stop(1_000_000));
         assert_eq!((h.amplitude(1_000_001), h.shown(1_000_001)), (0.0, 0.0));
-        assert_eq!(h.last.unwrap().0.duration_ns, Some(1_000_000 - 5), "what played");
-        assert_eq!(h.count, 2);
+        assert_eq!(h.last.unwrap().0.duration_ns, None, "as sent");
+        assert_eq!(h.played_ns(2_000_000), Some(1_000_000 - 5));
+        assert_eq!((h.count, h.stops), (2, 1));
+    }
+
+    #[test]
+    fn a_stop_after_the_end_changes_nothing() {
+        let mut h = HapticState::default();
+        assert_eq!(h.played_ns(0), None);
+        h.apply(Vibration::from_xr(100_000_000, 0.0, 0.5), 0);
+        assert_eq!(h.played_ns(60_000_000), Some(60_000_000));
+        assert!(!h.stop(5_000_000_000));
+        assert_eq!(h.last.unwrap().0.duration_ns, Some(100_000_000), "as sent");
+        assert_eq!(h.played_ns(5_000_000_000), Some(100_000_000));
+        assert_eq!(h.stops, 1, "counted all the same");
+    }
+
+    #[test]
+    fn an_end_is_not_the_apps_stop() {
+        let mut h = HapticState::default();
+        h.apply(Vibration::from_xr(INFINITE_DURATION, 0.0, 0.4), 0);
+        assert!(h.end(1_000));
+        assert!(!h.end(2_000));
+        assert_eq!((h.amplitude(1_000), h.played_ns(5_000), h.stops), (0.0, Some(1_000), 0));
+    }
+
+    #[test]
+    fn nothing_plays_for_less_than_no_time() {
+        let mut h = HapticState::default();
+        h.apply(Vibration::from_xr(100_000_000, 0.0, 0.5), 1_000_000_000);
+        let earlier = 992_000_000;
+        assert_eq!(h.played_ns(earlier), Some(0));
+        assert!(h.stop(earlier));
+        assert_eq!(h.played_ns(2_000_000_000), Some(0));
     }
 }

@@ -14,7 +14,8 @@ output folder (--out, default xrmimic-out\\<script name> next to the script):
 the script and its lib\\ folder copied there (so captures land there),
 report.json, xrmimic.log, and for the web: server.log, chrome.log, page.json.
 
-Exit code: 0 the script passed, 1 it failed, 2 the run did not get that far
+Exit code: 0 the script passed, 1 it failed (or checked nothing, or the app
+crashed or did not quit after it), 2 the run did not get that far
 (no report: the app did not start a session, Chrome not found, a timeout ...).
 """
 
@@ -32,6 +33,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WINDOWS = sys.platform == 'win32'
 EXE = '.exe' if WINDOWS else ''
 LIB = 'xrmimic_runtime.dll' if WINDOWS else 'libxrmimic_runtime.so'
+# What the runtime ends a process with whose app is still there 15 s after a script that passed.
+NOT_QUIT = 4
 
 # Where the runtime and the server are: the package's folder (this file in
 # its test\ folder), or a checkout's target\release (tools\test in it).
@@ -154,11 +157,19 @@ def run_app(args, name, out):
                     break
                 time.sleep(0.1)
             stop(app)
+        code = app.returncode
+        # With --server the script ends the server (once the app is gone), so
+        # the server has the exit code; one still there is ended below.
+        if srv and not code and not why and os.path.exists(report):
+            try:
+                code = srv.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
     except OSError as e:
         fail(f'cannot start {args.command[0]}: {e}')
     finally:
         stop(srv)
-    return report, why
+    return report, why, code
 
 
 class Folder(http.server.ThreadingHTTPServer):
@@ -247,15 +258,22 @@ def run_web(args, name, out):
         if folder:
             folder.shutdown()
         webxr_chrome.wait_closed()
-    return report, why
+    return report, why, 0
 
 
-def summary(report, why, out):
+def summary(report, why, code, out):
     if not os.path.exists(report):
-        print(f'ERROR {why or "no report"}  (see {out}: xrmimic.log / server.log / app.out / chrome.log)')
+        print(f'ERROR {why or f"no report, exit code {code}"}  (see {out}: xrmimic.log / server.log / app.out / chrome.log)')
         return 2
     with open(report, encoding='utf-8') as fh:
         rep = json.load(fh)
+    if rep.get('passed') and not why:
+        if code == NOT_QUIT:
+            why = 'the app did not quit after the script (the runtime ended it)'
+        elif code:
+            why = f'the app (or its server) ended with exit code {code} after the script'
+        elif not rep.get('checks'):
+            why = 'the script checked nothing (no expect or require ran)'
     passed = rep.get('passed') and not why
     print(f"{'PASS' if passed else 'FAIL'}  {rep.get('checks', 0)} checks, {rep.get('failed', 0)} failed, "
           f"{rep.get('frames', 0)} frames, {rep.get('duration_ms', 0)} ms")
@@ -317,8 +335,8 @@ def main():
     if args.mode == 'app' and not args.command:
         fail('no app: python xrmimic-test.py app test.rhai -- C:\\Path\\To\\App.exe')
     name, out = prepare(args)
-    report, why = (run_app if args.mode == 'app' else run_web)(args, name, out)
-    sys.exit(summary(report, why, out))
+    report, why, code = (run_app if args.mode == 'app' else run_web)(args, name, out)
+    sys.exit(summary(report, why, code, out))
 
 
 if __name__ == '__main__':
