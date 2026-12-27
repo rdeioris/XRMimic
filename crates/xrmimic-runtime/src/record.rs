@@ -12,11 +12,11 @@
 //! same frames every time.
 
 use crate::control::{input_json, pose_json, ApiError, ApiResult};
+use crate::shared::Mutex;
 use crate::xlog;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{SimState, LEFT, RIGHT};
 
@@ -189,6 +189,7 @@ fn flatten(u: &SimState, hands: bool) -> Vec<(String, String)> {
         ("yaw".to_string(), lit(&json!(u.yaw))),
         ("pitch".to_string(), lit(&json!(u.pitch))),
         ("eyes".to_string(), lit(&json!([u.gaze_yaw, u.gaze_pitch]))),
+        ("eyes_tracked".to_string(), lit(&json!(u.gaze_tracked))),
         ("present".to_string(), lit(&json!(u.user_present))),
         ("hands".to_string(), lit(&json!(hands))),
     ];
@@ -260,6 +261,19 @@ mod tests {
             let back: f32 = lit(&json!(x)).parse().unwrap();
             assert_eq!(back, x);
         }
+    }
+
+    #[test]
+    fn what_is_lost_is_recorded() {
+        let mut u = SimState::new(&xrmimic_core::device::DeviceProfile::quest2());
+        let before = flatten(&u, false);
+        u.gaze_tracked = false;
+        u.controllers[LEFT].disconnected = true;
+        u.controllers[RIGHT].hand_hidden = true;
+        u.controllers[RIGHT].squeeze_force = Some(0.5);
+        let changed: Vec<_> = flatten(&u, false).into_iter().filter(|kv| !before.contains(kv)).collect();
+        let script = "#{eyes_tracked: false, left: #{input: #{disconnected: true}}, right: #{input: #{hand_hidden: true, squeeze_force: 0.5}}}";
+        assert_eq!(nest(&changed), script);
     }
 
     #[test]

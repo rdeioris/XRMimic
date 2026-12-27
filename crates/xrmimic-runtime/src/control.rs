@@ -7,28 +7,31 @@
 //! `Authorization: Bearer <token>`. The server lives in the app's process, so
 //! it cannot open inside Chrome's sandbox (an AppContainer cannot listen).
 //!
-//! The API (JSON in and out; the newest session):
+//! The API (JSON in and out; the newest session; between two sessions of an
+//! app, what sets the user acts on the one the next session starts with):
 //!
 //! | Request | Does |
 //! | --- | --- |
-//! | `GET /v1/state` | device, session state and frame, app, interaction profile and bindings, the user (presence, head, eyes, gaze, controllers: aim, grip and palm poses, inputs), haptics, the clock |
+//! | `GET /v1/state` | device, session state, limit and frame, the states of the last session that ended (`last_session`), app, interaction profile and bindings, the user (presence, head, eyes, gaze, controllers: aim, grip and palm poses, inputs), haptics, the clock, the depth (`upside_down`: read that way; `checked`: the window may turn it over) |
 //! | `POST /v1/head` `{position?, yaw?, pitch?}` | move and turn the head (STAGE, metres and radians) |
-//! | `POST /v1/eyes` `{yaw?, pitch?}` | where the eyes look, relative to the head (radians; XR_EXT_eye_gaze_interaction) |
+//! | `POST /v1/eyes` `{yaw?, pitch?, tracked?}` | where the eyes look, relative to the head (radians; XR_EXT_eye_gaze_interaction), and whether the headset sees them |
 //! | `POST /v1/presence` `{present}` | put the headset on or take it off (XR_EXT_user_presence; off: FOCUSED becomes VISIBLE) |
+//! | `POST /v1/session` `{limit}` | the furthest the session may go: `VISIBLE`, `SYNCHRONIZED`, `IDLE` (standby), `LOSS_PENDING`; `FOCUSED` lifts it |
+//! | `POST /v1/recenter` `{stage?}` | LOCAL and LOCAL_FLOOR (with `stage`, STAGE too) start under the head: the app gets the event, then the first frame that shows it |
 //! | `POST /v1/controller/{left,right}` `{input?, replace?, put?}` | hold inputs on a controller (merged into what is held unless `replace`); `put`: an aim pose `{position, orientation?}` to put it down at, or `null` to give it back to the head |
 //! | `POST /v1/hands` `{on}` | put the controllers down (tracked hands) or pick them up |
-//! | `POST /v1/device` `{preset?, settings?}` | a device preset, or settings lines as the Device tab saves them |
+//! | `POST /v1/device` `{preset?, settings?}` | a device preset, or settings lines as the Device tab saves them; `next_session` in the reply names what the session keeps until the next one |
 //! | `POST /v1/views` `{depth?, centre?, reproject?, mask?}` | the window's views and lens mask |
 //! | `POST /v1/window` `{panel?, tab?, help?}` (and the views' keys) | the window's inspector panel, its tab (`input`, `device`, `calls`, `library`), the shortcuts sheet |
 //! | `POST /v1/keys` `{down?, up?, press?, release_all?, drag?, wheel?}` | the scene's keyboard and mouse, as the window's user has them: keys held or let go, pressed once; a drag `{kind, dx, dy}` (`look`, `pan`, `hand`, `hand_turn`), wheel notches |
 //! | `POST /v1/active_hand` `{hand}` | the hand the keyboard drives (Tab) |
 //! | `GET /v1/calls?name=&since=&limit=` | the OpenXR calls the app made (the Calls tab), newest last |
 //! | `POST /v1/close` | close the headset, as closing its window does: the app is asked to quit |
-//! | `POST /v1/clock` `{paused?, step?, wait?}` | hold frames back, allow `step` more, `wait` until they have ended |
-//! | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=` | until the app has ended frame N and/or the session is in that state |
-//! | `GET /v1/capture/eyes?format=png\|bmp` | the next frame's eyes side by side, as the app drew them |
-//! | `GET /v1/capture/window?format=png\|bmp` | the headset window (Windows) |
-//! | `POST /v1/user` `{head?, yaw?, pitch?, eyes?, present?, hands?, left?, right?}` | set the user exactly (what a recording's `set_user` lines do): head position, yaw and pitch, the eyes' `[yaw, pitch]`, worn, hands; per hand `{put?: pose\|null, input?}` |
+//! | `POST /v1/clock` `{paused?, step?, wait?}` | hold frames back, allow `step` more, `wait` until they have ended; between sessions only `paused`, for the next one |
+//! | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=` | until the app has ended frame N and/or the session is in that state; a state alone also counts when the session only passed through it since the request, or ended with it |
+//! | `GET /v1/capture/eyes?format=png\|bmp` | the eyes side by side, as the app drew them, of a frame that starts after the request (while frames are held: of the last one ended); 504 with the reason when there is no such picture, never an older one |
+//! | `GET /v1/capture/window?format=png\|bmp` | the headset window, drawn after the request (Linux without a window: the eyes, or their depth in the Depth view); 504 likewise |
+//! | `POST /v1/user` `{head?, yaw?, pitch?, eyes?, eyes_tracked?, present?, hands?, left?, right?}` | set the user exactly (what a recording's `set_user` lines do): head position, yaw and pitch, the eyes' `[yaw, pitch]` and whether they are seen, worn, hands; per hand `{put?: pose\|null, input?}` |
 //! | `POST /v1/script` `{source? \| path?, async?}` | run a test script (crate::script); the report when it ends, or `{running}` at once with `async` |
 //! | `POST /v1/script/stop` | stop the running script (it ends failed, "stopped") |
 //! | `GET /v1/script` | whether a script runs, and the last report |
@@ -45,8 +48,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use xrmimic_core::device::DeviceProfile;
 use xrmimic_core::math::{Pose, Quat, Vec3};
-use xrmimic_core::sim::{ControllerInput, LEFT, RIGHT};
+use xrmimic_core::sim::{ControllerInput, SessionLimit, LEFT, RIGHT};
 
 static STARTED: std::sync::Once = std::sync::Once::new();
 
@@ -198,37 +202,58 @@ fn handle(request: &mut tiny_http::Request, token: Option<&str>) -> Reply {
 pub fn call(op: &str, body: &Value) -> ApiResult {
     match op {
         "state" => Ok(state()),
-        "head" => with_headset(|c| {
+        "head" => with_user(|c| {
             c.set_head(vec3(&body["position"]), f32_of(&body["yaw"]), f32_of(&body["pitch"]));
             Ok(json!({ "ok": true }))
         }),
-        "eyes" => with_headset(|c| {
+        "eyes" => with_user(|c| {
             let (yaw, pitch) = (&body["yaw"], &body["pitch"]);
-            if (!yaw.is_null() && !yaw.is_number()) || (!pitch.is_null() && !pitch.is_number()) {
-                return Err("eyes: {\"yaw\": radians, \"pitch\": radians}".into());
+            let tracked = &body["tracked"];
+            let ok = [yaw, pitch].iter().all(|v| v.is_null() || v.is_number()) && (tracked.is_null() || tracked.is_boolean());
+            if !ok {
+                return Err("eyes: {\"yaw\": radians, \"pitch\": radians, \"tracked\": true|false}".into());
             }
             c.set_gaze(f32_of(yaw), f32_of(pitch));
+            if let Some(on) = tracked.as_bool() {
+                c.set_gaze_tracked(on);
+            }
             let user = c.user();
             Ok(json!({ "ok": true, "gaze": gaze_json(&user) }))
         }),
-        "presence" => with_headset(|c| {
+        "presence" => with_user(|c| {
             let on = body["present"].as_bool().ok_or("presence: {\"present\": true|false}")?;
             c.set_present(on);
             Ok(json!({ "ok": true, "present": on }))
         }),
         p if p.starts_with("controller/") => {
             let hand = hand_of(&p["controller/".len()..]).map_err(|e| ApiError::new(404, e))?;
-            with_headset(|c| set_controller(c, hand, body))
+            with_user(|c| set_controller(c, hand, body))
         }
-        "hands" => with_headset(|c| {
+        "session" => with_user(|c| {
+            let name = body["limit"].as_str().unwrap_or("");
+            let (name, limit) = LIMITS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).ok_or_else(|| {
+                format!("session: {{\"limit\": one of {}}}", LIMITS.map(|(n, _)| n).join(", "))
+            })?;
+            c.limit_session(*limit);
+            Ok(json!({ "ok": true, "limit": name }))
+        }),
+        "recenter" => with_user(|c| {
+            let stage = match &body["stage"] {
+                Value::Null => false,
+                v => v.as_bool().ok_or("recenter: {\"stage\"?: true|false}")?,
+            };
+            c.recenter(stage);
+            Ok(json!({ "ok": true, "head": pose_json(&c.user().head_pose()) }))
+        }),
+        "hands" => with_user(|c| {
             let on = body["on"].as_bool().ok_or("hands: {\"on\": true|false}")?;
             c.set_hands(on);
             Ok(json!({ "ok": true, "hands": on }))
         }),
         "device" => set_device(body),
         "views" | "window" => with_headset(|c| window(c, body)),
-        "keys" => with_headset(|c| keys(c, body)),
-        "active_hand" => with_headset(|c| {
+        "keys" => with_user(|c| keys(c, body)),
+        "active_hand" => with_user(|c| {
             let hand = hand_of(body["hand"].as_str().unwrap_or(""))?;
             c.set_active_hand(hand);
             Ok(json!({ "ok": true }))
@@ -245,13 +270,22 @@ pub fn call(op: &str, body: &Value) -> ApiResult {
         }
         "clock" => clock(body),
         "wait" => wait(body),
-        "user" => with_headset(|c| set_user(c, body)),
+        "user" => with_user(|c| set_user(c, body)),
         "script" => crate::script::run_request(body),
         "script/status" => Ok(crate::script::status()),
         "record" => crate::record::request(body),
         _ => Err(ApiError::new(404, format!("no operation {op:?}; see the list in control.rs"))),
     }
 }
+
+/// How far `POST /v1/session` lets a session go.
+const LIMITS: [(&str, SessionLimit); 5] = [
+    ("FOCUSED", SessionLimit::Focused),
+    ("VISIBLE", SessionLimit::Visible),
+    ("SYNCHRONIZED", SessionLimit::Synchronized),
+    ("IDLE", SessionLimit::Idle),
+    ("LOSS_PENDING", SessionLimit::LossPending),
+];
 
 /// "left" or "right" to a hand index.
 pub fn hand_of(name: &str) -> Result<usize, String> {
@@ -287,26 +321,43 @@ pub trait ControlledSession: Send + Sync {
     fn clock(&self) -> (bool, i64);
 }
 
-static SESSIONS: std::sync::Mutex<Vec<(u64, Arc<dyn ControlledSession>)>> = std::sync::Mutex::new(Vec::new());
+/// (key, session, the device it started on).
+static SESSIONS: crate::shared::Mutex<Vec<(u64, Arc<dyn ControlledSession>, DeviceProfile)>> = crate::shared::Mutex::new(Vec::new());
 
 /// Make a session the control API's newest.
 pub fn register(key: u64, session: Arc<dyn ControlledSession>) {
+    let device = headset::device();
     {
         let mut s = SESSIONS.lock().unwrap();
-        s.retain(|(k, _)| *k != key);
-        s.push((key, session));
+        s.retain(|(k, ..)| *k != key);
+        s.push((key, session, device));
     }
     // XRMIMIC_SCRIPT starts with the first session.
     crate::script::session_started();
 }
 
-pub fn unregister(key: u64) {
-    SESSIONS.lock().unwrap().retain(|(k, _)| *k != key);
+/// The last session that ended: its key (0: none yet) and the states it went through.
+static ENDED: crate::shared::Mutex<(u64, Vec<String>)> = crate::shared::Mutex::new((0, Vec::new()));
+
+/// A session is gone, having gone through `states`.
+pub fn unregister(key: u64, states: Vec<String>) {
+    let mut s = SESSIONS.lock().unwrap();
+    let before = s.len();
+    s.retain(|(k, ..)| *k != key);
+    if s.len() < before {
+        *ENDED.lock().unwrap() = (key, states);
+    }
+}
+
+/// The newest session's key and the states it went through so far.
+fn current_states() -> Option<(u64, Vec<String>)> {
+    let s = current()?;
+    Some((s.info()?.handle, s.control()?.states()))
 }
 
 /// The newest session.
 pub fn current() -> Option<Arc<dyn ControlledSession>> {
-    SESSIONS.lock().unwrap().last().map(|(_, s)| s.clone())
+    SESSIONS.lock().unwrap().last().map(|(_, s, _)| s.clone())
 }
 
 /// A session of this process's runtime (its OpenXR side and headset here).
@@ -360,6 +411,12 @@ fn no_session() -> ApiError {
     ApiError::new(409, "no session")
 }
 
+/// The user, also between two sessions of the app: the next one starts with them.
+fn with_user(f: impl FnOnce(&dyn HeadsetControl) -> Result<Value, String>) -> ApiResult {
+    let control = current_control().or_else(headset::last_control).ok_or_else(no_session)?;
+    f(control.as_ref()).map_err(ApiError::from)
+}
+
 fn with_headset(f: impl FnOnce(&dyn HeadsetControl) -> Result<Value, String>) -> ApiResult {
     let control = current_control().ok_or_else(no_session)?;
     f(control.as_ref()).map_err(ApiError::from)
@@ -384,7 +441,10 @@ pub fn pose_json(p: &Pose) -> Value {
 
 /// The gaze: yaw and pitch from the head's forward direction, and its pose in STAGE.
 fn gaze_json(user: &xrmimic_core::sim::SimState) -> Value {
-    json!({ "yaw": user.gaze_yaw, "pitch": user.gaze_pitch, "pose": pose_json(&user.gaze_pose()) })
+    json!({
+        "yaw": user.gaze_yaw, "pitch": user.gaze_pitch, "tracked": user.gaze_tracked,
+        "pose": pose_json(&user.gaze_pose()),
+    })
 }
 
 /// `{position: [x, y, z], orientation?: [x, y, z, w]}`.
@@ -413,7 +473,8 @@ pub fn input_json(c: &ControllerInput) -> Value {
         "trigger_touch": c.trigger_touch, "thumbstick_touch": c.thumbstick_touch,
         "button_lower_touch": c.button_lower_touch, "button_upper_touch": c.button_upper_touch,
         "thumbrest_touch": c.thumbrest_touch, "trackpad": c.trackpad, "trackpad_click": c.trackpad_click,
-        "trackpad_touch": c.trackpad_touch, "curls": c.curls, "hand_hidden": c.hand_hidden,
+        "trackpad_touch": c.trackpad_touch, "squeeze_force": c.squeeze_force, "trackpad_force": c.trackpad_force,
+        "curls": c.curls, "hand_hidden": c.hand_hidden, "disconnected": c.disconnected,
     })
 }
 
@@ -422,6 +483,8 @@ pub fn apply_input_json(c: &mut ControllerInput, v: &Value) -> Result<(), String
     let Some(map) = v.as_object() else { return Err("\"input\" must be an object".into()) };
     for (k, x) in map {
         let num = || f32_of(x).ok_or_else(|| format!("{k}: a number"));
+        // null: as the grip or the pad's click has it.
+        let force = || if x.is_null() { Ok(None) } else { num().map(|f| Some(f.clamp(0.0, 1.0))) };
         let flag = || x.as_bool().ok_or_else(|| format!("{k}: true or false"));
         let pair = || -> Result<[f32; 2], String> {
             let a = x.as_array().filter(|a| a.len() == 2).ok_or_else(|| format!("{k}: [x, y]"))?;
@@ -451,7 +514,10 @@ pub fn apply_input_json(c: &mut ControllerInput, v: &Value) -> Result<(), String
             "thumbrest_touch" => c.thumbrest_touch = flag()?,
             "trackpad_click" => c.trackpad_click = flag()?,
             "trackpad_touch" => c.trackpad_touch = flag()?,
+            "squeeze_force" => c.squeeze_force = force()?,
+            "trackpad_force" => c.trackpad_force = force()?,
             "hand_hidden" => c.hand_hidden = flag()?,
+            "disconnected" => c.disconnected = flag()?,
             "curls" => {
                 let a = x.as_array().filter(|a| a.len() == 5).ok_or("curls: five numbers, thumb to little finger")?;
                 for (i, v) in a.iter().enumerate() {
@@ -619,6 +685,13 @@ fn calls(body: &Value) -> Value {
     json!({ "calls": picked, "last": last })
 }
 
+/// What of the device `d` a session that `started` on another keeps as it
+/// was: only the next one gets it (GET /v1/state's names).
+fn next_session(started: &DeviceProfile, d: &DeviceProfile) -> Vec<&'static str> {
+    let differs = [("controllers", started.controllers != d.controllers), ("refresh_hz", started.default_refresh != d.default_refresh)];
+    differs.into_iter().filter(|(_, yes)| *yes).map(|(k, _)| k).collect()
+}
+
 fn set_device(body: &Value) -> ApiResult {
     let mut d = headset::device();
     let mut problems = Vec::new();
@@ -632,8 +705,9 @@ fn set_device(body: &Value) -> ApiResult {
         return Err(problems.join("; ").into());
     }
     let name = d.name.clone();
+    let waits = SESSIONS.lock().unwrap().last().map(|(_, _, started)| next_session(started, &d)).unwrap_or_default();
     match crate::devstore::set(d) {
-        Ok(_) => Ok(json!({ "ok": true, "device": name })),
+        Ok(_) => Ok(json!({ "ok": true, "device": name, "next_session": waits })),
         Err(e) => Err(ApiError::new(500, e)),
     }
 }
@@ -655,6 +729,9 @@ fn set_user(c: &dyn HeadsetControl, body: &Value) -> Result<Value, String> {
             return Err("eyes: [yaw, pitch]".into());
         };
         c.set_gaze(Some(y), Some(p));
+    }
+    if let Some(on) = body["eyes_tracked"].as_bool() {
+        c.set_gaze_tracked(on);
     }
     if let Some(on) = body["present"].as_bool() {
         c.set_present(on);
@@ -680,7 +757,14 @@ fn set_user(c: &dyn HeadsetControl, body: &Value) -> Result<Value, String> {
 }
 
 fn clock(body: &Value) -> ApiResult {
-    let session = current().ok_or_else(no_session)?;
+    let Some(session) = current() else {
+        // Between sessions: whether the next one's frames wait.
+        let (Some(gate), Some(p), true) = (headset::last_gate(), body["paused"].as_bool(), body["step"].is_null()) else {
+            return Err(no_session());
+        };
+        gate.set_paused(p);
+        return Ok(json!({ "ok": true, "paused": p, "allowed": 0, "frame": 0 }));
+    };
     let (Some(gate), Some(info)) = (session.gate(), session.info()) else { return Err(no_session()) };
     let frame_before = info.frame;
     if let Some(p) = body["paused"].as_bool() {
@@ -730,7 +814,11 @@ pub fn state() -> Value {
         "fov": [fov(d.fov(0)), fov(d.fov(1))], "vendor_id": d.vendor_id,
         "play_area": d.play_area, "controllers": d.controllers, "extensions": d.extensions,
     });
-    let none = json!({ "runtime": "XRMimic", "device": device, "session": null });
+    let last_session = match &*ENDED.lock().unwrap() {
+        (0, _) => Value::Null,
+        (handle, states) => json!({ "handle": handle, "states": states }),
+    };
+    let none = json!({ "runtime": "XRMimic", "device": device, "last_session": last_session, "session": null });
     let Some(session) = current() else { return none };
     let (Some(info), Some(control), Some(gate)) = (session.info(), session.control(), session.gate()) else {
         return none;
@@ -739,8 +827,8 @@ pub fn state() -> Value {
     let bound: Vec<Value> = info.bound.iter().map(|(p, a)| json!([p, a])).collect();
     let user = control.user();
     let held = control.held_inputs();
-    let now = crate::time::now_ns();
-    let haptics = control.haptics(now);
+    let now = control.now();
+    let haptics = control.haptics();
     let controllers: Vec<Value> = [LEFT, RIGHT]
         .iter()
         .map(|&i| {
@@ -756,9 +844,12 @@ pub fn state() -> Value {
         })
         .collect();
     let log = control.haptic_log();
-    let vibration = |v: &Option<xrmimic_core::haptics::Vibration>| match v {
-        Some(v) => json!({ "amplitude": v.amplitude, "frequency": v.frequency, "duration_ns": v.duration_ns }),
-        None => json!({ "stop": true }),
+    let event = |e: &crate::shared::HapticEvent| match e.vibration {
+        Some(v) => json!({
+            "seq": e.seq, "time_ns": e.at,
+            "amplitude": v.amplitude, "frequency": v.frequency, "duration_ns": v.duration_ns,
+        }),
+        None => json!({ "seq": e.seq, "time_ns": e.at, "stop": true }),
     };
     let dpad: Vec<Value> = control
         .dpad()
@@ -777,27 +868,32 @@ pub fn state() -> Value {
             json!({
                 "hand": if i == LEFT { "left" } else { "right" },
                 "amplitude": hs.amplitude(now),
-                "last": hs.last.map(|(v, _)| json!({
+                "last": hs.last.map(|(v, at)| json!({
                     "amplitude": v.amplitude, "frequency": v.frequency, "duration_ns": v.duration_ns,
+                    "time_ns": at, "played_ns": hs.played_ns(now),
                 })),
                 "count": hs.count,
-                "stops": log[i].iter().filter(|v| v.is_none()).count(),
-                "history": log[i].iter().map(vibration).collect::<Vec<_>>(),
+                "stops": hs.stops,
+                "history": log[i].iter().map(event).collect::<Vec<_>>(),
             })
         })
         .collect();
     let (paused, allowed) = gate.status();
+    let (upside_down, checked) = control.depth_flip();
     json!({
         "runtime": "XRMimic",
         "device": device,
+        "last_session": last_session,
         "session": {
             "handle": info.handle, "state": info.state, "running": info.running, "frame": info.frame,
             "frames_shown": info.shown, "app": info.app, "profile": info.profile, "bound": bound,
             "hands": control.hands(),
             "presence": user.user_present,
+            "limit": LIMITS.iter().find(|(_, l)| *l == user.session_limit).map(|(n, _)| n),
             "states": control.states(),
             "dpad": dpad,
             "window": control.window_state(),
+            "depth": { "upside_down": upside_down, "checked": checked },
             "clock": { "stepped": stepped, "period_ns": period, "paused": paused, "allowed": allowed },
             "user": {
                 "present": user.user_present,
@@ -814,18 +910,35 @@ pub fn state() -> Value {
 }
 
 /// `{frame?, state?, timeout_ms?}`: until the app has ended that frame and/or
-/// the session is in that state (408 with where it got to, on time-out).
+/// the session is in that state (408 with where it got to, on time-out). A
+/// state alone also counts when the session only went through it since the
+/// request, or, between sessions, when it is how the last one ended.
 fn wait(args: &Value) -> ApiResult {
     let frame: Option<u64> = args["frame"].as_f64().map(|f| f as u64);
     let want_state = args["state"].as_str().map(|s| s.to_ascii_uppercase());
     let timeout = Duration::from_millis(args["timeout_ms"].as_f64().map(|t| t as u64).unwrap_or(10_000));
     let deadline = Instant::now() + timeout;
+    // The states gone through before the request do not count: the newest
+    // session's, or, when it is gone, all but its end.
+    let (mark, seen) = current_states().map(|(k, s)| (k, s.len())).unwrap_or_else(|| {
+        let (k, s) = &*ENDED.lock().unwrap();
+        (*k, s.iter().position(|s| s == "EXITING" || s == "LOSS_PENDING").unwrap_or(s.len()))
+    });
+    let passed = |want: &str| {
+        // (In this order: a session that ends in between is in ENDED.)
+        let newest = current_states();
+        let ended = ENDED.lock().unwrap().clone();
+        newest.into_iter().chain([ended]).any(|(k, states)| {
+            k >= mark && states.iter().skip(if k == mark { seen } else { 0 }).any(|s| s == want)
+        })
+    };
     loop {
         let (now_frame, now_state) = match current().and_then(|s| s.info()) {
             Some(i) => (i.frame, i.state),
             None => (0, "NONE".to_string()),
         };
-        let ok = frame.is_none_or(|f| now_frame >= f) && want_state.as_deref().is_none_or(|w| w == now_state.as_str());
+        let ok = frame.is_none_or(|f| now_frame >= f)
+            && want_state.as_deref().is_none_or(|w| w == now_state.as_str() || (frame.is_none() && passed(w)));
         if ok {
             return Ok(json!({ "ok": true, "frame": now_frame, "state": now_state }));
         }
@@ -836,7 +949,8 @@ fn wait(args: &Value) -> ApiResult {
     }
 }
 
-/// The next frame's eyes side by side, or the headset window.
+/// The eyes side by side of a frame that starts after this call (while frames
+/// are held: of the last one ended), or the headset window drawn after it.
 pub fn capture(window: bool, timeout: Duration) -> Result<crate::shared::Image, ApiError> {
     let control = current_control().ok_or_else(no_session)?;
     let image = if window { control.capture_window(timeout) } else { control.capture_eyes(timeout) };
@@ -917,5 +1031,35 @@ pub(crate) fn pin_module() {
             // RTLD_NODELETE: dlclose never unloads it.
             libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_NODELETE);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_change_says_what_waits_for_the_next_session() {
+        let (quest, index) = (DeviceProfile::quest2(), DeviceProfile::preset_by_id("index").unwrap());
+        assert_eq!(next_session(&quest, &index), ["controllers"], "both presets run at 90 Hz");
+        let mut fast = index.clone();
+        fast.default_refresh = 144.0;
+        assert_eq!(next_session(&quest, &fast), ["controllers", "refresh_hz"]);
+        let started = fast.clone();
+        fast.ipd = 0.07;
+        assert!(next_session(&started, &fast).is_empty(), "the IPD applies at once");
+    }
+
+    #[test]
+    fn forces_can_be_set_and_handed_back() {
+        let mut c = ControllerInput::default();
+        apply_input_json(&mut c, &json!({ "squeeze": 0.5, "squeeze_force": 0.0, "trackpad_force": 1.5, "disconnected": true })).unwrap();
+        assert_eq!((c.squeeze_force, c.trackpad_force, c.disconnected), (Some(0.0), Some(1.0), true));
+        // What input_json writes reads back (recordings), null included.
+        let mut back = ControllerInput { squeeze_force: Some(0.9), ..Default::default() };
+        c.squeeze_force = None;
+        apply_input_json(&mut back, &input_json(&c)).unwrap();
+        assert_eq!(back, c);
+        assert!(apply_input_json(&mut c, &json!({ "squeeze_force": "hard" })).is_err());
     }
 }

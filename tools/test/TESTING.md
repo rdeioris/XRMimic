@@ -185,7 +185,7 @@ expect(p[0] > 200 && p[1] > 200, "the menu's white panel is in front of the user
 
 | Function | Does |
 | --- | --- |
-| `wait_state("FOCUSED", ms)` | lets frames through one at a time until the session is in that state; returns true, or false once the time is up. States: `IDLE READY SYNCHRONIZED VISIBLE FOCUSED STOPPING EXITING` |
+| `wait_state("FOCUSED", ms)` | lets frames through one at a time until the session is in that state; returns true, or false once the time is up. States: `IDLE READY SYNCHRONIZED VISIBLE FOCUSED STOPPING LOSS_PENDING EXITING` |
 | `frames(n)` | lets `n` frames through and waits until the app has ended them |
 | `frame()` | the frames the app has ended so far |
 | `states()` | every state the session went through |
@@ -201,20 +201,22 @@ expect(p[0] > 200 && p[1] > 200, "the menu's white panel is in front of the user
 | `head(#{position: [x, y, z], yaw: r, pitch: r})` | put the head there at once (any subset) |
 | `turn(#{yaw: r, pitch: r}, n)` | turn the head by that much, evenly over `n` frames |
 | `walk([dx, dy, dz], n)` | move the head by that much (STAGE metres), over `n` frames |
-| `eyes(#{yaw: r, pitch: r})` | where the eyes look, relative to the head (`XR_EXT_eye_gaze_interaction`) |
-| `presence(false)` | take the headset off: the session goes VISIBLE (WebXR: `visible-blurred`). `presence(true)` puts it back |
+| `eyes(#{yaw: r, pitch: r})` | where the eyes look, relative to the head (`XR_EXT_eye_gaze_interaction`); `eyes(#{tracked: false})` loses the gaze until `tracked: true` |
+| `presence(false)` | take the headset off: the session goes VISIBLE (WebXR: `visible-blurred`), actions read inactive and action spaces are not located. `presence(true)` puts it back |
+| `session("IDLE")` | hold the session at most at that state: `VISIBLE` (no focus), `SYNCHRONIZED` (hidden), `IDLE` (standby: it stops, and is READY again only when lifted), `LOSS_PENDING`. `session("FOCUSED")` lifts it |
+| `recenter()` | recenter as from the headset's menu: the app is told, and a frame later LOCAL starts under the head (`frames(2)` shows it); `recenter(#{stage: true})` moves STAGE too |
 | `set_user(#{...})` | set everything exactly (what recordings write) |
 
 **Controllers and hands**
 
 | Function | Does |
 | --- | --- |
-| `controller("right", #{trigger: 1.0})` | hold inputs. They add to what is held and stay until released. Inputs: `trigger`, `squeeze` (`grip`), `thumbstick: [x, y]` (`stick`; +y forward), `a`/`x` (`button_lower`), `b`/`y` (`button_upper`), `menu`, `trackpad: [x, y]`; touches and clicks `trigger_touch`, `thumbstick_touch`, `thumbstick_click`, `button_lower_touch`, `button_upper_touch`, `thumbrest_touch`, `trackpad_touch`, `trackpad_click`; tracked hands: `curls: [5 values 0..1]`, `hand_hidden` |
+| `controller("right", #{trigger: 1.0})` | hold inputs. They add to what is held and stay until released. Inputs: `trigger`, `squeeze` (`grip`), `thumbstick: [x, y]` (`stick`; +y forward), `a`/`x` (`button_lower`), `b`/`y` (`button_upper`), `menu`, `trackpad: [x, y]`; touches and clicks `trigger_touch`, `thumbstick_touch`, `thumbstick_click`, `button_lower_touch`, `button_upper_touch`, `thumbrest_touch`, `trackpad_touch`, `trackpad_click`; Index forces `squeeze_force`, `trackpad_force` (0..1; `()` hands them back to the grip and the pad's click); tracked hands: `curls: [5 values 0..1]`; tracking: `hand_hidden: true` (out of view: the poses are lost, a controller's buttons still work), `disconnected: true` (switched off: no poses, inputs, haptics or profile) |
 | `release("right")` | let go of everything held on that hand |
 | `put("right", #{position: [x, y, z], orientation: [x, y, z, w]})` | put the controller at that aim pose (STAGE) and hold it there, e.g. to point at a button |
 | `put("right", ())` | give it back to the head (it follows the head again) |
 | `hands(true)` | put the controllers down and use tracked hands (`XR_EXT_hand_tracking`); a pinch is the trigger. `hands(false)` picks them up again |
-| `haptics("right")` | that hand's vibrations: `count`, `amplitude` now, `last`, `history` (the last 64), `stops` |
+| `haptics("right")` | that hand's vibrations: `count` and `stops` (totals), `amplitude` now, `last` (`duration_ns` as sent, `played_ns`: how long it has played, `time_ns`), `history` (the last 512, stops included, each with `seq` and `time_ns` on the stepped clock) |
 | `profile()` | the interaction profile the app's bindings chose, e.g. `/interaction_profiles/oculus/touch_controller` |
 | `dpad("right")` | that hand's dpad bindings (`XR_EXT_dpad_binding`) |
 
@@ -222,7 +224,7 @@ expect(p[0] > 200 && p[1] > 200, "the menu's white panel is in front of the user
 
 | Function | Does |
 | --- | --- |
-| `device("index")` | switch to a headset preset (resolution, FOV, IPD, refresh, controllers) |
+| `device("index")` | switch to a headset preset. FOV and IPD change at once; the new resolution is reported at once, but an app usually reads it only at its next session; refresh rate and controllers change at the next session (the report's log says so). To test an app on another headset, start it with `--device preset=index` |
 | `device("ipd_mm=70")`, `device(#{eye_width: 1600})` | device settings (a bad key is an error that names it) |
 | `key("w", true)`, `press("h")`, `release_keys()` | the headset window's keys, as if typed on it |
 | `drag("look", dx, dy)`, `wheel(n)` | a mouse drag (`look`, `pan`, `hand`, `hand_turn`) or wheel notches on the window |
@@ -232,7 +234,7 @@ expect(p[0] > 200 && p[1] > 200, "the menu's white panel is in front of the user
 
 | Function | Does |
 | --- | --- |
-| `pixel(eye, x, y)` | `[r, g, b, a]` (0..255) of the app's last frame |
+| `pixel(eye, x, y)` | `[r, g, b, a]` (0..255) of the app's last frame; an error when that frame shows nothing (no projection layer) |
 | `eye_size()` | `[width, height]` of one eye |
 | `capture("name.png")` | both eyes side by side, into the output folder |
 | `capture_window("w.png")`, `window_pixel(x, y)`, `window_size()` | the headset window's picture (headless on Windows it still exists, hidden) |
@@ -260,7 +262,8 @@ still, wait for what you'll check: poll a pixel with a bound.
 ```rhai
 fn wait_for_pixel(eye, x, y, test, max_frames) {
     for i in 0..max_frames {
-        if test.call(pixel(eye, x, y)) { return true; }
+        // (No picture while the app shows nothing.)
+        try { if test.call(pixel(eye, x, y)) { return true; } } catch {}
         frames(1);
     }
     false

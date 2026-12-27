@@ -1,9 +1,9 @@
 //! The camera through Media Foundation's source reader (Windows).
 
 use super::{Choice, Frame, State};
+use crate::shared::Mutex;
 use crate::xlog;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use windows::core::{Interface, PWSTR};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED};

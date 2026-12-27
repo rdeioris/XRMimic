@@ -8,7 +8,7 @@ use crate::sim::ControllerInput;
 pub enum DpadOn {
     /// A thumbstick: four directions, the centre region is "none".
     Stick,
-    /// A trackpad beside a stick (Index, WMR): its own values; pressed by its click.
+    /// A trackpad beside a stick (Index, WMR): its own values and force.
     Pad,
     /// A Vive wand's trackpad, which drives the simulated stick's values.
     PadOnStick,
@@ -44,13 +44,13 @@ impl DpadOn {
         }
     }
 
-    /// A trackpad's click (every simulated trackpad has one, or a force
-    /// that is 0 or 1); None for a stick.
-    fn pressed(self, c: &ControllerInput) -> Option<bool> {
+    /// What the force thresholds are held against: a trackpad's force (1
+    /// while clicked, unless set), a stick's deflection.
+    fn force(self, c: &ControllerInput) -> f32 {
         match self {
-            DpadOn::Stick => None,
-            DpadOn::Pad => Some(c.trackpad_click),
-            DpadOn::PadOnStick => Some(c.thumbstick_click),
+            DpadOn::Stick => c.thumbstick[0].hypot(c.thumbstick[1]),
+            DpadOn::Pad => c.pad_force(),
+            DpadOn::PadOnStick => c.thumbstick_click as u8 as f32,
         }
     }
 }
@@ -111,7 +111,7 @@ impl DpadParams {
 /// One dpad's state between syncs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DpadState {
-    /// The input is engaged: a trackpad clicked, a stick pushed past the
+    /// The input is engaged: a trackpad pressed, a stick pushed past the
     /// force threshold (and not yet back under the release threshold).
     pub engaged: bool,
     /// Up, down, left, right, center.
@@ -146,21 +146,15 @@ pub fn regions(xy: [f32; 2], p: &DpadParams, pad: bool) -> [bool; 5] {
 
 /// The dpad after one sync, from the input now and the state before.
 ///
-/// A trackpad is engaged while clicked. A stick's deflection is its force:
-/// it engages at `force_threshold` or more and lets go under
-/// `force_threshold_released` (the hysteresis), and never within
+/// It engages at `force_threshold` or more and lets go under
+/// `force_threshold_released` (the hysteresis). A click is a trackpad's full
+/// force. A stick's deflection is its force, and never engages within
 /// `center_region`, where every direction is inactive. With `is_sticky` the
 /// regions first entered stay active until the input lets go.
 pub fn step(p: &DpadParams, on: DpadOn, c: &ControllerInput, prev: &DpadState) -> DpadState {
     let xy = on.xy(c);
-    let r = xy[0].hypot(xy[1]);
-    let engaged = match on.pressed(c) {
-        Some(click) => click,
-        None => {
-            let threshold = if prev.engaged { p.force_threshold_released } else { p.force_threshold };
-            r >= threshold && r >= p.center_region
-        }
-    };
+    let threshold = if prev.engaged { p.force_threshold_released } else { p.force_threshold };
+    let engaged = on.force(c) >= threshold && (on.is_pad() || xy[0].hypot(xy[1]) >= p.center_region);
     if !engaged {
         return DpadState::default();
     }
@@ -252,6 +246,15 @@ mod tests {
         assert!(step(&p, DpadOn::Pad, &click, &DpadState::default()).active[CENTER]);
         let left = ControllerInput { trackpad: [-0.8, 0.0], trackpad_click: true, ..Default::default() };
         assert!(step(&p, DpadOn::Pad, &left, &DpadState::default()).active[LEFT]);
+        // A force in place of the click: the thresholds hold it.
+        let pressed = |force| ControllerInput { trackpad: [0.0, 0.9], trackpad_force: Some(force), ..Default::default() };
+        let s = step(&p, DpadOn::Pad, &pressed(0.45), &DpadState::default());
+        assert!(!s.engaged, "too light");
+        let s = step(&p, DpadOn::Pad, &pressed(0.6), &s);
+        assert!(s.active[UP]);
+        let s = step(&p, DpadOn::Pad, &pressed(0.45), &s);
+        assert!(s.active[UP], "held above the release threshold");
+        assert!(!step(&p, DpadOn::Pad, &pressed(0.3), &s).engaged);
         // A Vive wand's pad is the stick's values and click.
         let vive = ControllerInput { thumbstick: [0.0, -0.8], thumbstick_click: true, ..Default::default() };
         assert!(step(&p, DpadOn::PadOnStick, &vive, &DpadState::default()).active[DOWN]);

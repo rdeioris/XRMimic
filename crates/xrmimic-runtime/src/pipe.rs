@@ -50,7 +50,7 @@ pub use unix::{connect, Stream};
 pub mod unix;
 
 /// Bumped when a message changes shape.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 5;
 
 /// What a connection is for: requests and their replies, or the server's pushes.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +78,8 @@ pub struct UserState {
     pub hands: bool,
     pub close_requested: bool,
     pub depth_flip: bool,
+    /// The frame-stepped clock is on (a script turns it on and off).
+    pub stepped: bool,
 }
 
 /// Requests from the runtime in an app to the server.
@@ -110,7 +112,7 @@ pub enum Request {
     /// XR_EXT_dpad_binding: the dpads the app reads (hand, on a trackpad,
     /// active directions), sent when they change.
     Dpad { session: u64, dpads: Vec<(usize, bool, [bool; 5])> },
-    Haptic { session: u64, hand: usize, vibration: Option<Vibration>, now: i64 },
+    Haptic { session: u64, hand: usize, vibration: Option<Vibration> },
     RequestClose { session: u64 },
     EndSession { session: u64 },
 }
@@ -118,11 +120,11 @@ pub enum Request {
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Reply {
     Device { device: DeviceProfile },
-    Started { session: u64, period_ns: i64, stepped: bool },
+    Started { session: u64, period_ns: i64 },
     /// When the frame starts, and the user as of then (on the frame-stepped
     /// clock the pushes alone could be a frame behind).
     Wake { wake: i64, user: UserState },
-    Haptic { was_playing: bool },
+    Haptic { stopped: bool },
     Ok,
     Error { message: String },
 }

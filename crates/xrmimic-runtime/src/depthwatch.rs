@@ -23,11 +23,13 @@ pub struct Watch {
     countdown: u32,
     /// Checks made (the first few are logged with their scores).
     checks: u32,
+    /// The app's frame (Slot::latest_value) last checked.
+    frame: u64,
 }
 
 impl Default for Watch {
     fn default() -> Watch {
-        Watch { decider: Decider::new(3), upright_in_a_row: 0, countdown: EVERY, checks: 0 }
+        Watch { decider: Decider::new(3), upright_in_a_row: 0, countdown: EVERY, checks: 0, frame: 0 }
     }
 }
 
@@ -35,12 +37,18 @@ impl Default for Watch {
 pub const GRID: u32 = G;
 
 impl Watch {
-    /// Once per window frame: is a check due now?
-    pub fn due(&mut self) -> bool {
+    /// Once per window frame, with the app's frame it shows: is a check due
+    /// now? A frame votes once (while frames are held the window keeps
+    /// drawing the same one).
+    pub fn due(&mut self, frame: u64) -> bool {
         if self.countdown > 0 {
             self.countdown -= 1;
             return false;
         }
+        if frame == self.frame {
+            return false;
+        }
+        self.frame = frame;
         let settled = self.upright_in_a_row >= 3;
         self.countdown = if settled { EVERY_SETTLED } else { EVERY };
         true
@@ -110,5 +118,17 @@ impl Watch {
             );
         }
         turn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_held_frame_votes_once() {
+        let mut w = Watch::default();
+        assert_eq!((0..100).filter(|_| w.due(7)).count(), 1, "one frame, held for 100 window frames");
+        assert!((0..100).filter(|i| w.due(8 + i)).count() > 1, "running frames vote again and again");
     }
 }

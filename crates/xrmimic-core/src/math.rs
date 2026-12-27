@@ -145,6 +145,18 @@ impl Pose {
         Pose { orientation: q, position: q.rotate(-self.position) }
     }
 
+    /// The linear (m/s) and angular (rad/s, about the common base's axes)
+    /// velocity of what went from `self` to `to` in `dt` seconds.
+    pub fn velocity(&self, to: &Pose, dt: f32) -> (Vec3, Vec3) {
+        let turn = to.orientation * self.orientation.conjugate();
+        // The shorter way round.
+        let s = if turn.w < 0.0 { -1.0 } else { 1.0 };
+        let axis = Vec3::new(turn.x * s, turn.y * s, turn.z * s);
+        let sin = axis.length();
+        let rate = if sin > 1e-6 { 2.0 * sin.atan2(turn.w * s) / sin } else { 2.0 };
+        ((to.position - self.position).scale(1.0 / dt), axis.scale(rate / dt))
+    }
+
     /// Pose of `target` (given in a common base) expressed in `base_space` (also in that base).
     pub fn relative(base_space: &Pose, target: &Pose) -> Pose {
         base_space.inverse().compose(target)
@@ -438,6 +450,17 @@ mod tests {
 
     fn close(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-5
+    }
+
+    #[test]
+    fn velocity_is_what_moved_over_the_time() {
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let a = Pose::new(Quat::from_axis_angle(up, 3.0), Vec3::new(1.0, 0.0, 0.0));
+        let b = Pose::new(Quat::from_axis_angle(up, 3.2), Vec3::new(1.0, 0.0, -0.5));
+        let (linear, angular) = a.velocity(&b, 0.1);
+        assert!(close(linear, Vec3::new(0.0, 0.0, -5.0)), "{linear:?}");
+        assert!((angular - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-3, "{angular:?}");
+        assert_eq!(a.velocity(&a, 0.1), (Vec3::ZERO, Vec3::ZERO));
     }
 
     #[test]

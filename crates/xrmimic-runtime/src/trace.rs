@@ -235,6 +235,17 @@ macro_rules! traced {
     };
 }
 
+/// Refuses a call (XR_ERROR_VALIDATION_FAILURE) whose app passed null for a
+/// pointer the entry point is about to use.
+#[macro_export]
+macro_rules! needs {
+    ($($pointer:expr),+ $(,)?) => {
+        if $($pointer.is_null())||+ {
+            return openxr_sys::Result::ERROR_VALIDATION_FAILURE;
+        }
+    };
+}
+
 // ---------------------------------------------------------------- helpers
 
 fn cstr_array(a: &[c_char]) -> String {
@@ -256,6 +267,15 @@ unsafe fn cstr_list(p: *const *const c_char, n: u32) -> String {
     }
     let v: Vec<String> = (0..n as usize).map(|i| cstr_ptr(*p.add(i))).collect();
     format!("[{}]", v.join(", "))
+}
+
+/// The app's array of `n` (none when null: the entry point refuses the call
+/// only after its arguments are written down).
+unsafe fn items<'a, T>(p: *const T, n: u32) -> &'a [T] {
+    if p.is_null() {
+        return &[];
+    }
+    std::slice::from_raw_parts(p, n as usize)
 }
 
 /// A path as its string, if the runtime knows it (never waits for the lock).
@@ -489,7 +509,7 @@ impl TraceArg for *const xr::ActionCreateInfo {
         unsafe {
             let i = &**self;
             let subs: Vec<String> =
-                (0..i.count_subaction_paths as usize).map(|k| path_name((*i.subaction_paths.add(k)).into_raw())).collect();
+                items(i.subaction_paths, i.count_subaction_paths).iter().map(|p| path_name(p.into_raw())).collect();
             format!(
                 "{{name={}, type={:?}, subactions=[{}], localized={}}}",
                 cstr_array(&i.action_name),
@@ -564,11 +584,9 @@ impl TraceArg for *const xr::InteractionProfileSuggestedBinding {
         }
         unsafe {
             let i = &**self;
-            let b: Vec<String> = (0..i.count_suggested_bindings as usize)
-                .map(|k| {
-                    let s = &*i.suggested_bindings.add(k);
-                    format!("{}={}", action_name(s.action), path_name(s.binding.into_raw()))
-                })
+            let b: Vec<String> = items(i.suggested_bindings, i.count_suggested_bindings)
+                .iter()
+                .map(|s| format!("{}={}", action_name(s.action), path_name(s.binding.into_raw())))
                 .collect();
             format!("{{profile={}, bindings=[{}]}}", path_name(i.interaction_profile.into_raw()), b.join(", "))
         }
@@ -582,7 +600,7 @@ impl TraceArg for *const xr::SessionActionSetsAttachInfo {
         }
         unsafe {
             let i = &**self;
-            let v: Vec<String> = (0..i.count_action_sets as usize).map(|k| action_set_name(*i.action_sets.add(k))).collect();
+            let v: Vec<String> = items(i.action_sets, i.count_action_sets).iter().map(|s| action_set_name(*s)).collect();
             format!("{{action_sets=[{}]}}", v.join(", "))
         }
     }
@@ -595,11 +613,9 @@ impl TraceArg for *const xr::ActionsSyncInfo {
         }
         unsafe {
             let i = &**self;
-            let v: Vec<String> = (0..i.count_active_action_sets as usize)
-                .map(|k| {
-                    let a = &*i.active_action_sets.add(k);
-                    format!("{}/{}", action_set_name(a.action_set), path_name(a.subaction_path.into_raw()))
-                })
+            let v: Vec<String> = items(i.active_action_sets, i.count_active_action_sets)
+                .iter()
+                .map(|a| format!("{}/{}", action_set_name(a.action_set), path_name(a.subaction_path.into_raw())))
                 .collect();
             format!("{{active=[{}]}}", v.join(", "))
         }
@@ -634,7 +650,7 @@ impl TraceArg for *const xr::SpacesLocateInfo {
         }
         unsafe {
             let i = &**self;
-            let v: Vec<String> = (0..i.space_count as usize).map(|k| format!("{:?}", *i.spaces.add(k))).collect();
+            let v: Vec<String> = items(i.spaces, i.space_count).iter().map(|s| format!("{s:?}")).collect();
             format!("{{base={:?}, time={} ns, spaces=[{}]}}", i.base_space, i.time.as_nanos(), v.join(", "))
         }
     }
@@ -648,17 +664,16 @@ impl TraceArg for *const xr::FrameEndInfo {
         unsafe {
             let i = &**self;
             let mut layers = Vec::new();
-            for k in 0..i.layer_count as usize {
-                let l = *i.layers.add(k);
+            for &l in items(i.layers, i.layer_count) {
                 if l.is_null() {
                     layers.push("null".to_string());
                     continue;
                 }
                 if (*l).ty == xr::StructureType::COMPOSITION_LAYER_PROJECTION {
                     let p = &*(l as *const xr::CompositionLayerProjection);
-                    let views: Vec<String> = (0..p.view_count as usize)
-                        .map(|v| {
-                            let view = &*p.views.add(v);
+                    let views: Vec<String> = items(p.views, p.view_count)
+                        .iter()
+                        .map(|view| {
                             let s = &view.sub_image;
                             let di = crate::api::find_in_chain(
                                 view.next,

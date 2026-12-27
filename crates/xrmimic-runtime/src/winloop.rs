@@ -15,16 +15,17 @@
 //! and closes each session's window when the session stops.
 
 use crate::canvas::{self, Canvas};
+use crate::gfx::Slot;
 use crate::glass::{self, host};
 use crate::passthrough::Passthrough;
 use crate::sceneinput::{self, Action, Scene};
-use crate::shared::Shared;
+use crate::shared::{Mutex, Picture, Shared};
 use crate::xlog;
 use compushady::utils::window::{App, Event, EventKind, Key as K, MouseButton, Theme, WindowDesc, WindowId};
 use compushady::Device;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{SimState, LEFT, RIGHT};
 
@@ -433,9 +434,25 @@ impl Round {
         (s.active_controller, s.user_present)
     }
 
-    /// After the frame is shown: the control API's view switches and window
-    /// pictures (`image`: the window's picture as it is now), the tests'
-    /// snapshot, the title.
+    /// The views and interface the control API asked for, in the frame about
+    /// to be drawn.
+    fn asked(&mut self, glass: &mut Option<glass::Glass>, shared: &Shared) {
+        let ask = std::mem::take(&mut *shared.window_request.lock().unwrap());
+        if let Some(g) = glass {
+            return g.request(ask);
+        }
+        let v = &mut self.views;
+        for (at, want) in [(&mut v.depth, ask.depth), (&mut v.centre, ask.centre), (&mut v.reproject, ask.reproject), (&mut v.mask, ask.mask)] {
+            if let Some(on) = want {
+                *at = on;
+            }
+        }
+    }
+
+    /// After the frame is shown: the window's state and pictures for the
+    /// control API (`image`: the window's picture as it is now, for those
+    /// asked for by `began`, when this frame did), the tests' snapshot, the
+    /// title.
     #[allow(clippy::too_many_arguments)]
     fn after(
         &mut self,
@@ -446,23 +463,15 @@ impl Round {
         snapshot: &Option<std::path::PathBuf>,
         frames: u64,
         active: usize,
-        image: impl Fn() -> Result<crate::shared::Image, String>,
+        began: i64,
+        image: impl Fn() -> Picture,
     ) {
-        let ask = std::mem::take(&mut *shared.window_request.lock().unwrap());
         self.passes += 1;
         let passes = self.passes;
         let state = match glass.as_mut() {
-            Some(g) => {
-                g.request(ask);
-                crate::shared::WindowState { picture: self.picture, blend: self.blend.clone(), passes, ..g.state(self.hidden) }
-            }
+            Some(g) => crate::shared::WindowState { picture: self.picture, blend: self.blend.clone(), passes, ..g.state(self.hidden) },
             None => {
-                let v = &mut self.views;
-                for (at, want) in [(&mut v.depth, ask.depth), (&mut v.centre, ask.centre), (&mut v.reproject, ask.reproject), (&mut v.mask, ask.mask)] {
-                    if let Some(on) = want {
-                        *at = on;
-                    }
-                }
+                let v = &self.views;
                 crate::shared::WindowState {
                     window: true,
                     hidden: self.hidden,
@@ -478,12 +487,8 @@ impl Round {
             }
         };
         *shared.window_state.lock().unwrap() = Some(state);
-        let waiting = std::mem::take(&mut *shared.window_requests.lock().unwrap());
-        if !waiting.is_empty() {
-            let image = image();
-            for tx in waiting {
-                let _ = tx.send(image.clone());
-            }
+        if shared.window_requests.any(began) {
+            shared.window_requests.answer(began, &image());
         }
         if let Some(path) = snapshot {
             // Shortly after the first frame arrives, once.
@@ -634,6 +639,7 @@ impl Open {
         drop(canvas);
         drop(glass);
         session.shared.window_up.store(false, Ordering::SeqCst);
+        session.shared.window_sees.store(false, Ordering::SeqCst);
         *session.shared.window_state.lock().unwrap() = None;
         drop(session);
         id
@@ -652,13 +658,22 @@ impl Open {
         round.events(app.events().iter().filter(|e| e.window == id), mouse, glass.is_some(), shared);
         let (active, present) = round.input(glass, focused, sim, shared);
         let Some(w) = app.window(id) else { return false };
+        // Captures asked for by now are answered from what comes next; the
+        // eyes' need a frame that started after they were asked for, unless
+        // frames are held: then the last one.
+        let began = crate::time::now_ns();
+        let held = shared.gate.held();
+        round.asked(glass, shared);
         let slot = shared.slot.lock().unwrap().clone();
+        unsafe { canvas.open(&slot) };
+        shared.window_sees.store(canvas.sees(&slot), Ordering::SeqCst);
+        answer_eyes(canvas, shared, &slot, if held { began } else { slot.started });
         let (ww, wh) = w.size();
         let swapchain = w.swapchain().filter(|_| ww > 0 && wh > 0);
         let Some(sc) = swapchain else {
             // Minimized: nothing to draw.
             std::thread::sleep(Duration::from_millis(16));
-            round.after(app, id, glass, shared, snapshot, slot.frames, active, || canvas.read_canvas());
+            round.after(app, id, glass, shared, snapshot, slot.frames, active, began, || Err("the window is minimized: it draws nothing".into()));
             return true;
         };
         // The swapchain follows the window's size when an image is taken:
@@ -696,8 +711,8 @@ impl Open {
                 host::feed(w.input());
             }
         }
-        unsafe { canvas.open(&slot) };
-        passthrough.tick(slot.blend, slot.frames);
+        // (Any frame keeps the camera: slot.frames counts only those with eyes.)
+        passthrough.tick(slot.blend, slot.started as u64);
         let shown = glass.as_ref().map_or(round.views, |g| g.views());
         let views = &slot.views;
         // Where: the place the interface leaves, or the whole window.
@@ -732,7 +747,7 @@ impl Open {
                 (s.head_pose().position, [s.eye_pose(0), s.eye_pose(1)])
             };
             let amps = {
-                let now = crate::time::now_ns();
+                let now = shared.now();
                 let h = shared.haptics.lock().unwrap();
                 [h[LEFT].shown(now), h[RIGHT].shown(now)]
             };
@@ -766,6 +781,7 @@ impl Open {
             Ok(turn)
         })();
         drop(image);
+        let failed = drawn.as_ref().err().map(|e| format!("the window's frame failed: {e}"));
         match drawn {
             // Is the app's depth upside down against its colour? Turn it
             // over (unless XRMIMIC_DEPTH_FLIP fixed it).
@@ -794,17 +810,10 @@ impl Open {
         if *hidden {
             std::thread::sleep(Duration::from_millis(8));
         }
-        round.after(app, id, glass, shared, snapshot, slot.frames, active, || canvas.read_canvas());
-        // Eye captures, from the frame as the window has it.
-        if slot.latest_value > 0 {
-            let waiting = std::mem::take(&mut *shared.eye_requests.lock().unwrap());
-            if !waiting.is_empty() {
-                let image = canvas.read_eyes(slot.latest);
-                for tx in waiting {
-                    let _ = tx.send(image.clone());
-                }
-            }
-        }
+        round.after(app, id, glass, shared, snapshot, slot.frames, active, began, || match &failed {
+            Some(e) => Err(e.clone()),
+            None => canvas.read_canvas(),
+        });
         // The clipboard: text the interface copied, text it asked for.
         if let Some(text) = host::take_copy() {
             if let Err(err) = app.set_clipboard_text(&text) {
@@ -818,12 +827,64 @@ impl Open {
     }
 }
 
+/// The window tells a capture why the newest frame has no picture (`why`).
+/// Not when only the hub's copy of it failed, on Linux in the app's process
+/// without the eyes open here (`sees`): the graphics backend answers those,
+/// from the app's own images. (On Windows it would give the same reason.)
+fn tells(why: &str, sees: bool, server: bool) -> bool {
+    cfg!(windows) || sees || server || why == crate::shared::NO_PROJECTION
+}
+
+/// The eye captures asked for by `time`, from the newest frame as the window
+/// has it (`slot`).
+fn answer_eyes(canvas: &mut Canvas, shared: &Shared, slot: &Slot, time: i64) {
+    if !shared.eye_requests.any(time) {
+        return;
+    }
+    let sees = canvas.sees(slot);
+    let server = crate::remote::IS_SERVER.load(Ordering::SeqCst);
+    let picture = match &slot.no_picture {
+        Some(why) if tells(why, sees, server) => Err(why.clone()),
+        Some(_) => return,
+        None if slot.latest_value == 0 || !sees => {
+            // Not open here: the app's graphics backend answers, unless it
+            // is in another process.
+            if slot.started == 0 || !server {
+                return;
+            }
+            Err("the window could not open the app's frame textures".into())
+        }
+        None => canvas.read_eyes(slot, shared),
+    };
+    match picture {
+        Ok(Some(image)) => shared.eye_requests.answer(time, &Ok(image)),
+        Err(why) => shared.eye_requests.answer(time, &Err(why)),
+        // The next pass tries again, up to 3 s after the request.
+        Ok(None) => {
+            let late = crate::time::now_ns() - 3_000_000_000;
+            let why = "the app's frames come too fast to read one back: pause them (POST /v1/clock) to capture";
+            shared.eye_requests.answer(time.min(late), &Err(why.into()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn event(kind: EventKind, flags: u32, code: u32, at: (f32, f32)) -> Event {
         Event { kind, flags, window: WindowId(1), code, extra: 0, x: at.0, y: at.1 }
+    }
+
+    /// A failed hub copy is no answer while the app's backend can read the
+    /// frame itself.
+    #[test]
+    #[cfg(not(windows))]
+    fn a_failed_copy_leaves_the_eyes_to_the_backend() {
+        assert!(!tells("quad layer 0 ring: no memory", false, false));
+        assert!(tells("quad layer 0 ring: no memory", true, false), "the window has the eyes: nobody else answers");
+        assert!(tells("quad layer 0 ring: no memory", false, true), "the app is in another process");
+        assert!(tells(crate::shared::NO_PROJECTION, false, false));
     }
 
     /// The window's events reach the simulated user: drags, the wheel, held

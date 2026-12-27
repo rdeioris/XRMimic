@@ -336,7 +336,8 @@ pub unsafe extern "system" fn requirements(
     req: *mut xr::GraphicsRequirementsOpenGLKHR,
 ) -> xr::Result {
     crate::traced!("xrGetOpenGLGraphicsRequirementsKHR", [instance, system, req], || {
-        if let Some(e) = crate::api::check_system(instance, system) {
+        crate::needs!(req);
+        if let Some(e) = crate::api::check_requirements(instance, system) {
             return e;
         }
         (*req).min_api_version_supported = xr::Version::new(4, 5, 0);
@@ -360,7 +361,6 @@ pub struct Bridge {
     programs: [u32; 4],
     max_color_samples: i32,
     max_depth_samples: i32,
-    warned: bool,
     checked: bool,
 }
 
@@ -400,6 +400,17 @@ unsafe fn gl_string(gl: &Gl, what: u32) -> String {
         return String::new();
     }
     std::ffi::CStr::from_ptr(p as *const std::ffi::c_char).to_string_lossy().into_owned()
+}
+
+/// Clear the errors the app left unread, so that the next glGetError is about
+/// our own calls. At most 16: a lost context can report an error for ever.
+unsafe fn clear_errors(gl: &Gl, call: &str) {
+    for _ in 0..16 {
+        match (gl.glGetError)() {
+            0 => break,
+            e => xlog!("{call}: the app left GL error {e:#x} unread"),
+        }
+    }
 }
 
 /// An OpenGL session: the app's context, a D3D11 device of the runtime's own
@@ -462,7 +473,6 @@ pub unsafe fn session(next: *const c_void, shared: Arc<Shared>) -> Result<Sessio
         programs: [0; 4],
         max_color_samples,
         max_depth_samples,
-        warned: false,
         checked: false,
     }));
     Ok(gfx)
@@ -722,6 +732,7 @@ impl Bridge {
         let ctx = self.ctx.clone();
         let made = unsafe {
             ctx.with_context(|gl| -> Result<Images, String> {
+                clear_errors(gl, "xrCreateSwapchain");
                 let mut app = vec![0u32; 3];
                 (gl.glCreateTextures)(target, 3, app.as_mut_ptr());
                 for &t in &app {
@@ -847,7 +858,7 @@ impl Bridge {
 
     /// Copy this frame's images into their proxies, in the app's context
     /// (it is current during xrEndFrame), the right way up.
-    pub fn copy(&mut self, sources: &[&EyeSource], context: &ID3D11DeviceContext) {
+    pub fn copy(&mut self, sources: &[&EyeSource], context: &ID3D11DeviceContext) -> Result<(), String> {
         let mut copies: Vec<GlCopy> = Vec::new();
         for c in sources.iter().filter_map(|s| s.gl.as_ref()) {
             if !copies.contains(c) {
@@ -855,17 +866,13 @@ impl Bridge {
             }
         }
         if copies.is_empty() {
-            return;
+            return Ok(());
         }
         let ctx = self.ctx.clone();
         let gl = &ctx.gl;
         unsafe {
             if (gl.wglGetCurrentContext)() != ctx.hglrc {
-                if !self.warned {
-                    xlog!("xrEndFrame: the session's GL context is not current; frames are not shown");
-                    self.warned = true;
-                }
-                return;
+                return Err("the session's GL context is not current at xrEndFrame".into());
             }
             let mut handles: Vec<isize> = Vec::new();
             for c in &copies {
@@ -874,11 +881,10 @@ impl Bridge {
                 }
             }
             if (gl.wglDXLockObjectsNV)(ctx.device, handles.len() as i32, handles.as_mut_ptr()) == 0 {
-                if !self.warned {
-                    xlog!("wglDXLockObjectsNV failed: {}", windows::core::Error::from_thread());
-                    self.warned = true;
-                }
-                return;
+                return Err(format!("wglDXLockObjectsNV failed: {}", windows::core::Error::from_thread()));
+            }
+            if !self.checked {
+                clear_errors(gl, "xrEndFrame");
             }
             let any_depth = copies.iter().any(|c| c.depth);
             let saved = Saved::take(gl, any_depth);
@@ -912,6 +918,7 @@ impl Bridge {
                 }
             }
         }
+        Ok(())
     }
 
     /// Attach the app's texture (its layer, mip 0) as the read framebuffer's colour.
