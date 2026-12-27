@@ -153,6 +153,20 @@ class Pages(http.server.ThreadingHTTPServer):
         return f'http://localhost:{self.server_address[1]}/{page}.html'
 
 
+def wait_server(srv, log, timeout=30):
+    """Until xrmimic-server is up (its log, new for this run, names its pipe),
+    has ended or the time is up. An app started then still tries for 2 s."""
+    deadline = time.monotonic() + timeout
+    while srv.poll() is None and time.monotonic() < deadline:
+        try:
+            with open(log, encoding='utf-8', errors='replace') as fh:
+                if 'xrmimic-server on ' in fh.read():
+                    return
+        except OSError:
+            pass  # not written yet
+        time.sleep(0.01)
+
+
 def grant_sandbox(work):
     """Chrome's XR process runs in an AppContainer: let it read the runtime
     and write its log in the work folder (and nowhere else)."""

@@ -381,7 +381,8 @@ struct Home {
     mine: Vec<bool>,
     /// The manifest picked.
     pick: Option<String>,
-    /// (name, manifest) of the runtime before, when it is not the active one.
+    /// (name, manifest) of the runtime before, when it is not the active one
+    /// (the manifest is "" when none was active).
     previous: Option<(String, String)>,
     page: Page,
     /// The runtime a switch to waits for Windows.
@@ -399,8 +400,7 @@ struct Home {
 }
 
 fn ours(item: &Item) -> bool {
-    let json = std::fs::read_to_string(&item.entry.manifest).ok();
-    runtimes::is_xrmimic(&item.entry.manifest, json.as_deref())
+    runtimes::is_ours(&item.entry.manifest)
 }
 
 impl Home {
@@ -460,12 +460,15 @@ impl Home {
         self.items = select::items();
         self.mine = self.items.iter().map(ours).collect();
         let active = self.items.iter().find(|i| i.entry.active).map(|i| i.entry.manifest.clone());
-        self.previous = runtimes::previous_runtime(&Root::from_env())
+        self.previous = select::previous()
             .filter(|p| !active.as_deref().is_some_and(|a| runtimes::same_path(a, p)))
             .map(|p| (self.name_of(&p), p));
     }
 
     fn name_of(&self, manifest: &str) -> String {
+        if manifest.is_empty() {
+            return "none".into();
+        }
         match self.items.iter().find(|i| runtimes::same_path(&i.entry.manifest, manifest)) {
             Some(i) => i.entry.name.clone(),
             None => {
@@ -480,7 +483,7 @@ impl Home {
         self.items.iter().position(|i| runtimes::same_path(&i.entry.manifest, p))
     }
 
-    /// Make a runtime the system's, on a thread of its own (the elevated run
+    /// Make a runtime the system's ("": none), on a thread of its own (the elevated run
     /// waits for the user's answer).
     fn switch_to(&mut self, name: String, manifest: String) {
         if self.busy.is_some() {
@@ -490,7 +493,7 @@ impl Home {
         self.details = false;
         self.busy = Some(name.clone());
         std::thread::spawn(move || {
-            let result = select::set(&manifest);
+            let result = select::restore(&manifest);
             finish(Finished::Switch { name, manifest, result });
         });
     }
@@ -503,6 +506,8 @@ impl Home {
                     self.refresh();
                     self.pick = Some(manifest);
                     match result {
+                        // Restored to none: the list says so.
+                        Ok(_) if self.pick.as_deref() == Some("") => self.page = Page::Choose,
                         Ok(_) => {
                             let ours = self.picked().is_some_and(|i| self.mine[i]);
                             self.trouble = None;

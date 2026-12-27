@@ -3,12 +3,18 @@
 //!
 //!   XRMIMIC_TEST_SNAPSHOT=<out.bmp> cargo run --release -p xrmimic-runtime --example vk_client
 //!   ... -- msaa       (4x MSAA eye swapchains, cleared to one colour each)
+//!   ... -- array      (one swapchain of two layers, an eye in each, as
+//!                      single-pass stereo has it)
 //!   ... -- depth      (D32_SFLOAT depth per eye; checks the window's depth view)
 //!   ... -- depth16    (the same with D16_UNORM)
 //!   ... -- depth32s8  (D32_SFLOAT_S8_UINT, the right eye with finite reversed Z
 //!                      as Godot sends it: 4000 m at depth 0, 0.05 m at 1)
 //!   ... -- v1 [mode]  (XR_KHR_vulkan_enable, as Unreal uses it: the client
 //!                      makes its own instance and device)
+//!   ... -- late [mode] (XR_KHR_vulkan_enable2 as Unity uses it when VR starts
+//!                      after its renderer: pfnGetInstanceProcAddr's
+//!                      vkCreateInstance and vkCreateDevice hand back the
+//!                      engine's own, made earlier with no extensions)
 //!   ... -- formatlist (XR_KHR_vulkan_swapchain_format_list: R8G8B8A8_UNORM eye
 //!                      swapchains that list UNORM and SRGB, rendered through
 //!                      SRGB views by a render pass; the window must show the
@@ -55,6 +61,45 @@ fn http(addr: &str, method: &str, path: &str, body: &str) -> std::io::Result<Vec
     Ok(out[split..].to_vec())
 }
 
+/// `late`: the instance and device made before OpenXR started, and a
+/// vkGetInstanceProcAddr whose create functions return them.
+mod late {
+    use ash::vk;
+    use std::ffi::{c_char, CStr};
+    use std::sync::OnceLock;
+
+    pub static REAL: OnceLock<vk::PFN_vkGetInstanceProcAddr> = OnceLock::new();
+    pub static INSTANCE: OnceLock<vk::Instance> = OnceLock::new();
+    pub static DEVICE: OnceLock<vk::Device> = OnceLock::new();
+
+    unsafe extern "system" fn create_instance(
+        _: *const vk::InstanceCreateInfo,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::Instance,
+    ) -> vk::Result {
+        *out = *INSTANCE.get().unwrap();
+        vk::Result::SUCCESS
+    }
+
+    unsafe extern "system" fn create_device(
+        _: vk::PhysicalDevice,
+        _: *const vk::DeviceCreateInfo,
+        _: *const vk::AllocationCallbacks,
+        out: *mut vk::Device,
+    ) -> vk::Result {
+        *out = *DEVICE.get().unwrap();
+        vk::Result::SUCCESS
+    }
+
+    pub unsafe extern "system" fn gipa(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction {
+        match CStr::from_ptr(name).to_bytes() {
+            b"vkCreateInstance" => std::mem::transmute::<vk::PFN_vkCreateInstance, vk::PFN_vkVoidFunction>(create_instance),
+            b"vkCreateDevice" => std::mem::transmute::<vk::PFN_vkCreateDevice, vk::PFN_vkVoidFunction>(create_device),
+            _ => REAL.get().unwrap()(instance, name),
+        }
+    }
+}
+
 unsafe fn run() -> i32 {
     use ash::vk;
     use ash::vk::Handle as _;
@@ -65,17 +110,19 @@ unsafe fn run() -> i32 {
 
     let args: Vec<String> = std::env::args().collect();
     let v1 = args.iter().any(|a| a == "v1");
+    let late = args.iter().any(|a| a == "late");
     let msaa = args.iter().any(|a| a == "msaa");
     let depth16 = args.iter().any(|a| a == "depth16");
     let d32s8 = args.iter().any(|a| a == "depth32s8");
     let d24 = args.iter().any(|a| a == "depth24");
     let format_list = args.iter().any(|a| a == "formatlist");
+    let array = !format_list && args.iter().any(|a| a == "array");
     let depth_mode = depth16 || d32s8 || d24 || args.iter().any(|a| a == "depth");
     // Linux: the picture comes from the control API; it is the window's (with
     // its layers) when the runtime opens one (a display, not hidden).
     let via_api = cfg!(not(windows));
     let set = |v: &str| std::env::var_os(v).is_some_and(|d| !d.is_empty() && d != "0");
-    let windowed = !via_api || ((set("WAYLAND_DISPLAY") || set("DISPLAY")) && !set("XRMIMIC_HIDDEN") && std::env::var("XRMIMIC_HUB").as_deref() != Ok("0"));
+    let windowed = !via_api || ((set("WAYLAND_DISPLAY") || set("DISPLAY")) && !set("XRMIMIC_HIDDEN") && !std::env::var("XRMIMIC_WINDOW").is_ok_and(|v| v.eq_ignore_ascii_case("off")) && std::env::var("XRMIMIC_HUB").as_deref() != Ok("0"));
     if depth_mode {
         std::env::set_var("XRMIMIC_TEST_DEPTH_VIEW", "1");
     }
@@ -192,7 +239,9 @@ unsafe fn run() -> i32 {
 
     // ------------------------------------------------ Vulkan instance and device
     let entry = ash::Entry::load().expect("vulkan-1.dll");
-    let vk_gipa: xr::platform::VkGetInstanceProcAddr = std::mem::transmute(entry.static_fn().get_instance_proc_addr);
+    let real_gipa = entry.static_fn().get_instance_proc_addr;
+    let _ = late::REAL.set(real_gipa);
+    let vk_gipa: xr::platform::VkGetInstanceProcAddr = std::mem::transmute(if late { late::gipa } else { real_gipa });
     let app_info = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 1, 0));
     let graphics_family = |instance: &ash::Instance, physical: vk::PhysicalDevice| {
         instance
@@ -242,6 +291,9 @@ unsafe fn run() -> i32 {
         let get_vk_device = func!(inst, "xrGetVulkanGraphicsDevice2KHR", xr::pfn::GetVulkanGraphicsDevice2KHR);
         let create_vk_device = func!(inst, "xrCreateVulkanDeviceKHR", xr::pfn::CreateVulkanDeviceKHR);
         let vk_ici = vk::InstanceCreateInfo::default().application_info(&app_info);
+        if late {
+            let _ = late::INSTANCE.set(entry.create_instance(&vk_ici, None).expect("vkCreateInstance").handle());
+        }
         let xr_ici = xr::VulkanInstanceCreateInfoKHR {
             ty: xr::VulkanInstanceCreateInfoKHR::TYPE,
             next: std::ptr::null(),
@@ -267,6 +319,10 @@ unsafe fn run() -> i32 {
         let family = graphics_family(&instance, vk::PhysicalDevice::from_raw(raw_physical as u64));
         let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priorities)];
         let vk_dci = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+        if late {
+            let device = instance.create_device(vk::PhysicalDevice::from_raw(raw_physical as u64), &vk_dci, None);
+            let _ = late::DEVICE.set(device.expect("vkCreateDevice").handle());
+        }
         let xr_dci = xr::VulkanDeviceCreateInfoKHR {
             ty: xr::VulkanDeviceCreateInfoKHR::TYPE,
             next: std::ptr::null(),
@@ -384,7 +440,7 @@ unsafe fn run() -> i32 {
         view_format_count: view_formats.len() as u32,
         view_formats: view_formats.as_ptr(),
     };
-    let make_swapchain = |format: vk::Format, w: u32, samples: u32, usage: xr::SwapchainUsageFlags, listed: bool| {
+    let make_swapchain = |format: vk::Format, w: u32, samples: u32, layers: u32, usage: xr::SwapchainUsageFlags, listed: bool| {
         let ci = xr::SwapchainCreateInfo {
             ty: xr::SwapchainCreateInfo::TYPE,
             next: if listed { &list as *const _ as *const c_void } else { std::ptr::null() },
@@ -395,7 +451,7 @@ unsafe fn run() -> i32 {
             width: w,
             height: w,
             face_count: 1,
-            array_size: 1,
+            array_size: layers,
             mip_count: 1,
         };
         let mut sc = xr::Swapchain::NULL;
@@ -410,14 +466,17 @@ unsafe fn run() -> i32 {
         (sc, imgs.iter().map(|i| vk::Image::from_raw(i.image)).collect::<Vec<_>>())
     };
     let samples = if msaa { 4 } else { 1 };
+    let (chains, layers) = if array { (1, 2) } else { (2, 1) };
     let eyes: Vec<_> =
-        (0..2).map(|_| make_swapchain(colour, EYE, samples, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, format_list)).collect();
+        (0..chains).map(|_| make_swapchain(colour, EYE, samples, layers, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, format_list)).collect();
+    // Where eye e is: (its swapchain in `eyes`, the array layer).
+    let eye_at = |e: usize| if array { (0, e as u32) } else { (e, 0) };
     let depths: Vec<_> = if depth_mode {
-        (0..2).map(|_| make_swapchain(depth_format, EYE, 1, xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT, false)).collect()
+        (0..2).map(|_| make_swapchain(depth_format, EYE, 1, 1, xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT, false)).collect()
     } else {
         Vec::new()
     };
-    let quad = make_swapchain(colour, QUAD, 1, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, false);
+    let quad = make_swapchain(colour, QUAD, 1, 1, xr::SwapchainUsageFlags::COLOR_ATTACHMENT, false);
 
     // `formatlist`: an SRGB view of every eye image, and a render pass that
     // clears through it (values are written sRGB-encoded).
@@ -595,10 +654,10 @@ unsafe fn run() -> i32 {
         check!(wait_image(sc, &wi));
         idx as usize
     };
-    let sub_image = |sc: xr::Swapchain, w: u32| xr::SwapchainSubImage {
+    let sub_image = |sc: xr::Swapchain, w: u32, layer: u32| xr::SwapchainSubImage {
         swapchain: sc,
         image_rect: xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 }, extent: xr::Extent2Di { width: w as i32, height: w as i32 } },
-        image_array_index: 0,
+        image_array_index: layer,
     };
 
     // ------------------------------------------------ frames
@@ -641,7 +700,9 @@ unsafe fn run() -> i32 {
         device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).unwrap();
         device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default()).unwrap();
         for e in 0..2 {
-            let img = eyes[e].1[eye_idx[e]];
+            let (chain, layer) = eye_at(e);
+            let img = eyes[chain].1[eye_idx[chain]];
+            let eye_range = vk::ImageSubresourceRange { base_array_layer: layer, ..colour_range };
             if let Some(pass) = srgb_pass {
                 // Top half cleared by the pass, bottom half by a clear inside it.
                 let (top, bottom) = linear_patterns[e];
@@ -675,11 +736,11 @@ unsafe fn run() -> i32 {
                 device.cmd_end_render_pass(cmd);
                 continue;
             }
-            barrier(to(img, colour_range, attach, dst));
+            barrier(to(img, eye_range, attach, dst));
             if msaa {
                 let (top, _) = patterns[e];
                 let c = vk::ClearColorValue { float32: [top[0] as f32 / 255.0, top[1] as f32 / 255.0, top[2] as f32 / 255.0, 1.0] };
-                device.cmd_clear_color_image(cmd, img, dst, &c, &[colour_range]);
+                device.cmd_clear_color_image(cmd, img, dst, &c, &[eye_range]);
             } else {
                 let region = vk::BufferImageCopy {
                     buffer_offset: 0,
@@ -688,7 +749,7 @@ unsafe fn run() -> i32 {
                     image_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         mip_level: 0,
-                        base_array_layer: 0,
+                        base_array_layer: layer,
                         layer_count: 1,
                     },
                     image_offset: vk::Offset3D::default(),
@@ -696,7 +757,7 @@ unsafe fn run() -> i32 {
                 };
                 device.cmd_copy_buffer_to_image(cmd, pictures[e], img, dst, &[region]);
             }
-            barrier(to(img, colour_range, dst, attach));
+            barrier(to(img, eye_range, dst, attach));
         }
         for (e, (_, imgs)) in depths.iter().enumerate() {
             let img = imgs[depth_idx[e]];
@@ -737,7 +798,7 @@ unsafe fn run() -> i32 {
             .map(|(e, (sc, _))| xr::CompositionLayerDepthInfoKHR {
                 ty: xr::CompositionLayerDepthInfoKHR::TYPE,
                 next: std::ptr::null(),
-                sub_image: sub_image(*sc, EYE),
+                sub_image: sub_image(*sc, EYE, 0),
                 min_depth: 0.0,
                 max_depth: 1.0,
                 near_z: depth_eyes[e].0,
@@ -745,12 +806,15 @@ unsafe fn run() -> i32 {
             })
             .collect();
         let proj_views: Vec<xr::CompositionLayerProjectionView> = (0..2)
-            .map(|e| xr::CompositionLayerProjectionView {
-                ty: xr::CompositionLayerProjectionView::TYPE,
-                next: depth_infos.get(e).map_or(std::ptr::null(), |d| d as *const _ as *const c_void),
-                pose: views[e].pose,
-                fov: views[e].fov,
-                sub_image: sub_image(eyes[e].0, EYE),
+            .map(|e| {
+                let (chain, layer) = eye_at(e);
+                xr::CompositionLayerProjectionView {
+                    ty: xr::CompositionLayerProjectionView::TYPE,
+                    next: depth_infos.get(e).map_or(std::ptr::null(), |d| d as *const _ as *const c_void),
+                    pose: views[e].pose,
+                    fov: views[e].fov,
+                    sub_image: sub_image(eyes[chain].0, EYE, layer),
+                }
             })
             .collect();
         let proj = xr::CompositionLayerProjection {
@@ -767,7 +831,7 @@ unsafe fn run() -> i32 {
             layer_flags: xr::CompositionLayerFlags::EMPTY,
             space,
             eye_visibility: xr::EyeVisibility::BOTH,
-            sub_image: sub_image(quad.0, QUAD),
+            sub_image: sub_image(quad.0, QUAD, 0),
             pose: xr::Posef { orientation: xr::Quaternionf::IDENTITY, position: xr::Vector3f { x: 0.0, y: 0.0, z: -1.5 } },
             size: xr::Extent2Df { width: 0.6, height: 0.6 },
         };
@@ -814,17 +878,15 @@ unsafe fn run() -> i32 {
         let o = 54 + ((y * w + x) * 4) as usize;
         [b[o + 2], b[o + 1], b[o]]
     };
-    // The view sits under the 34 px toolbar, letterboxed to the frame's aspect
-    // (the control API's Linux picture has no toolbar).
-    let top = if via_api { 0 } else { 34 };
-    let (vw0, vh0) = (w as f32, (h - top) as f32);
+    // The view fills the window, letterboxed to the frame's aspect.
+    let (vw0, vh0) = (w as f32, h as f32);
     let aspect = 2.0f32;
     let (mut vw, mut vh) = (vw0, vw0 / aspect);
     if vh > vh0 {
         vh = vh0;
         vw = vh0 * aspect;
     }
-    let (x0, y0) = ((vw0 - vw) * 0.5, top as f32 + (vh0 - vh) * 0.5);
+    let (x0, y0) = ((vw0 - vw) * 0.5, (vh0 - vh) * 0.5);
     let at = |e: usize, fx: f32, fy: f32| {
         ((x0 + e as f32 * vw * 0.5 + fx * vw * 0.5).round() as i32, (y0 + fy * vh).round() as i32)
     };

@@ -12,4 +12,4 @@ for f in target/release/xrmimic_runtime.dll target/release/xrmimic-launch.exe \
     fi
 done
 rm -f target/release/*.locked-* target/release/deps/*.locked-* 2>/dev/null || true
-cargo build --release -p xrmimic-runtime -p xrmimic-launch "$@"
+cargo build --release --locked -p xrmimic-runtime -p xrmimic-launch "$@"

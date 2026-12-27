@@ -4,7 +4,8 @@
 //!   xrmimic-select                       the window: pick a runtime, click Use
 //!   xrmimic-select --list                print the runtimes, the active one marked
 //!   xrmimic-select --set <manifest>      make it active (Windows asks for approval)
-//!   xrmimic-select --restore             make the previous runtime active again
+//!   xrmimic-select --restore             make the previous runtime (or none) active again
+//!   xrmimic-select --unset               take XRMimic off the system, the runtime before it (or none) active
 //!   xrmimic-select --snapshot <out.png> [--row <n>]
 //!                                        open the window (row <n> selected), save a
 //!                                        picture of it, exit
@@ -19,7 +20,7 @@ mod gui;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: xrmimic-select [--list | --set <manifest> | --restore | --snapshot <out.png> [--row <n>]]";
+const USAGE: &str = "usage: xrmimic-select [--list | --set <manifest> | --restore | --unset | --snapshot <out.png> [--row <n>]]";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,20 +50,21 @@ fn cli(args: &[String]) -> i32 {
             let Some(m) = value("--set") else { return select::code::USAGE };
             select::run_elevated_set(&m, value("--log").map(PathBuf::from).as_deref())
         }
+        Some("--unset") if args.iter().any(|a| a == "--elevated") => {
+            select::run_elevated_unset(value("--back").as_deref(), value("--log").map(PathBuf::from).as_deref())
+        }
         Some("--set") => match value("--set") {
-            Some(m) => set(&m),
+            Some(m) => report(select::set(&m)),
             None => usage(),
         },
-        Some("--restore") => {
-            let root = xrmimic_runtime::runtimes::Root::from_env();
-            match xrmimic_runtime::runtimes::previous_runtime(&root) {
-                Some(p) => set(&p),
-                None => {
-                    eprintln!("no previous runtime saved");
-                    1
-                }
+        Some("--unset") => report(select::unset()),
+        Some("--restore") => match select::previous() {
+            Some(p) => report(select::restore(&p)),
+            None => {
+                eprintln!("no previous runtime saved");
+                1
             }
-        }
+        },
         #[cfg(any(windows, target_os = "linux"))]
         Some("--snapshot") => match value("--snapshot") {
             Some(out) => gui::run(Some((PathBuf::from(out), value("--row").and_then(|r| r.parse().ok())))),
@@ -72,8 +74,8 @@ fn cli(args: &[String]) -> i32 {
     }
 }
 
-fn set(manifest: &str) -> i32 {
-    match select::set(manifest) {
+fn report(result: Result<select::Outcome, (i32, String)>) -> i32 {
+    match result {
         Ok(o) => {
             for l in &o.log {
                 println!("{l}");

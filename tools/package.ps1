@@ -5,7 +5,8 @@
 # The package is a flat folder that works where it is unzipped: the runtime and
 # its manifest, the runtime selector, the helper and the server, the two launch
 # scripts, the WebXR test page, a small native demo, the test runner and its
-# guide (TESTING.md), the README and the licences.
+# guide (TESTING.md), the README and the licences, those of the crates it
+# contains included (tools\notices.py: needs Python and cargo, also with -NoBuild).
 param([switch]$NoBuild)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -13,9 +14,9 @@ Push-Location $root
 try {
     $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
     if (-not $NoBuild) {
-        cargo build --release
+        cargo build --release --locked
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-        cargo build --release -p xrmimic-runtime --example scene
+        cargo build --release --locked -p xrmimic-runtime --example scene
         if ($LASTEXITCODE -ne 0) { throw "cargo build of the demo failed" }
     }
     $name = "XRMimic-$version-windows-x64"
@@ -32,6 +33,8 @@ try {
     Copy-Item (Join-Path $rel "xrmimic-server.exe") $stage
     Copy-Item (Join-Path $rel "examples\scene.exe") (Join-Path $stage "xrmimic-demo.exe")
     Copy-Item xrmimic-chrome.ps1, xrmimic-run.ps1, README.md, LICENSE-MIT, LICENSE-APACHE $stage
+    python tools\notices.py x86_64-pc-windows-msvc (Join-Path $stage "THIRD-PARTY-LICENSES.txt")
+    if ($LASTEXITCODE -ne 0) { throw "tools\notices.py failed" }
     New-Item -ItemType Directory -Force (Join-Path $stage "tools") | Out-Null
     Copy-Item -Recurse tools\testpage (Join-Path $stage "tools\testpage")
     Copy-Item -Recurse tools\webxr-minimal (Join-Path $stage "tools\webxr-minimal")

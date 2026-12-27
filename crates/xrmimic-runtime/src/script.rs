@@ -16,6 +16,7 @@
 //! - the user: `head(#{position, yaw, pitch})`, `eyes(#{yaw, pitch})`,
 //!   `presence(bool)`, `controller("right", #{trigger: 0.7, a: true})`,
 //!   `release("right")`, `put("left", #{position, orientation} | ())`,
+//!   `session("IDLE")` (how far the session may go), `recenter()`,
 //!   `hands(bool)`, `device("index" | "ipd_mm=70" | #{...})`, `set_user(#{...})`
 //!   (exact values, as recordings write them); over frames: `turn(#{yaw,
 //!   pitch}, frames)`, `walk([dx, dy, dz], frames)`;
@@ -37,9 +38,10 @@
 //! XRMIMIC_SCRIPT), returned by `/v1/script`. XRMIMIC_SCRIPT_EXIT=1 then asks
 //! the app to quit; a failed script ends the process with exit code 1 once
 //! the session is gone, and a process still there after a grace period ends
-//! with 0 (passed) or 1.
+//! with 4 (passed, but the app did not quit) or 1.
 
 use crate::control::{self, ApiError};
+use crate::shared::Mutex;
 use crate::xlog;
 use rhai::{Array, Dynamic, Engine, EvalAltResult, FnPtr, Map, NativeCallContext, FLOAT, INT};
 use serde_json::{json, Value};
@@ -47,7 +49,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 use xrmimic_core::sim::{LEFT, RIGHT};
 
@@ -57,15 +59,38 @@ type R<T> = Result<T, Box<EvalAltResult>>;
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 /// A script runs (one at a time).
 static RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Held by the script's thread: however the thread ends, no script runs then,
+/// and one that panicked lets go of the clock (run() did not get to it).
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            release_clock();
+        }
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The running script is asked to stop (crate::script::cancel).
 static CANCEL: AtomicBool = AtomicBool::new(false);
+/// The script is in wait_state with no session, for longer than END_GRACE yet.
+/// A wait with less than that left still holds up xrDestroySession, and so
+/// never sees the next session: that one needs a longer timeout.
+static AWAITS_SESSION: AtomicBool = AtomicBool::new(false);
 static LAST_REPORT: Mutex<Option<Value>> = Mutex::new(None);
 static ENV_SCRIPT: Once = Once::new();
 
 /// How long frames(n) waits for the app without it ending a frame.
 const STALL: Duration = Duration::from_secs(60);
+/// How long xrDestroySession gives a running script to end.
+const END_GRACE: Duration = Duration::from_secs(5);
 /// How long a quitting app has before XRMIMIC_SCRIPT_EXIT ends the process.
 const EXIT_GRACE: Duration = Duration::from_secs(15);
+/// The exit code of a process ended after that though its script passed (3 is
+/// what abort() gives on Windows).
+const NOT_QUIT: i32 = 4;
 
 fn env_script() -> Option<PathBuf> {
     std::env::var_os("XRMIMIC_SCRIPT").filter(|v| !v.is_empty()).map(PathBuf::from)
@@ -86,16 +111,20 @@ pub fn session_started() {
         control::pin_module();
         let _ = std::thread::Builder::new().name("xrmimic-script".into()).spawn(move || {
             RUNNING.store(true, Ordering::SeqCst);
+            CANCEL.store(false, Ordering::SeqCst);
+            let running = Running;
             let source = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()));
             let report = run(&path.display().to_string(), source, path.parent().map(Path::to_path_buf));
             finish(&report);
             if let Some(out) = std::env::var_os("XRMIMIC_SCRIPT_REPORT").filter(|v| !v.is_empty()) {
                 let text = serde_json::to_string_pretty(&report).unwrap_or_default();
-                if let Err(e) = std::fs::write(&out, text) {
+                // Runners take the file's appearance as the end: it appears whole.
+                let part = Path::new(&out).with_extension("part");
+                if let Err(e) = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &out)) {
                     xlog!("script: cannot write the report to {}: {e}", Path::new(&out).display());
                 }
             }
-            RUNNING.store(false, Ordering::SeqCst);
+            drop(running);
             if std::env::var("XRMIMIC_SCRIPT_EXIT").is_ok_and(|v| !v.is_empty() && v != "0") {
                 exit_after(report["passed"].as_bool().unwrap_or(false));
             }
@@ -105,16 +134,19 @@ pub fn session_started() {
 
 /// A session was destroyed: a running script notices at its next step or
 /// wait; give it a moment to end and write its report, so an app that exits
-/// next does not cut it short.
+/// next does not cut it short. One that waits longer than that for the next
+/// session is not waited for: that session comes only after this returns.
 pub fn session_destroyed() {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while RUNNING.load(Ordering::SeqCst) && Instant::now() < deadline {
+    let deadline = Instant::now() + END_GRACE;
+    while RUNNING.load(Ordering::SeqCst) && !AWAITS_SESSION.load(Ordering::SeqCst) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
 /// XRMIMIC_SCRIPT_EXIT: ask the app to quit (as closing the window does);
-/// end the process if it fails (once the session is gone) or lingers.
+/// end the process if it fails (once the session is gone) or lingers. An app
+/// that has not quit in time gets an exit code of its own: its script passed,
+/// its shutdown did not.
 fn exit_after(passed: bool) {
     xlog!("script: asking the app to quit (XRMIMIC_SCRIPT_EXIT)");
     if let Some(c) = control::current_control() {
@@ -124,20 +156,26 @@ fn exit_after(passed: bool) {
     // In xrmimic-server the app is in another process: once its session is
     // gone there is nothing to wait for.
     let server = crate::remote::IS_SERVER.load(Ordering::SeqCst);
+    let mut code = if passed { NOT_QUIT } else { 1 };
     while Instant::now() < deadline {
         if (!passed || server) && control::current().and_then(|s| s.info()).is_none() {
+            code = if passed { 0 } else { 1 };
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let code = if passed { 0 } else { 1 };
+    if code == NOT_QUIT {
+        xlog!("script: the app did not quit within {} s", EXIT_GRACE.as_secs());
+    }
     xlog!("script: ending the process with exit code {code}");
     std::process::exit(code);
 }
 
 /// `POST /v1/script {source | path, async?}`.
 pub fn run_request(body: &Value) -> Result<Value, ApiError> {
-    let (name, source, base) = match (body["source"].as_str(), body["path"].as_str()) {
+    control::known(body, &["source", "path", "async"])?;
+    let background = control::flag(body, "async")?.unwrap_or(false);
+    let (name, source, base) = match (control::text(body, "source")?, control::text(body, "path")?) {
         (Some(s), _) => ("<source>".to_string(), Ok(s.to_string()), None),
         (None, Some(p)) => {
             let p = PathBuf::from(p);
@@ -152,18 +190,21 @@ pub fn run_request(body: &Value) -> Result<Value, ApiError> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err(ApiError::new(409, "a script is running"));
     }
+    // Here, not in run(): a stop sent once this has answered must hold.
+    CANCEL.store(false, Ordering::SeqCst);
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("xrmimic-script".into()).spawn(move || {
+        let running = Running;
         let report = run(&name, Ok(source), base);
         finish(&report);
-        RUNNING.store(false, Ordering::SeqCst);
+        drop(running);
         let _ = tx.send(report);
     });
     if let Err(e) = spawned {
         RUNNING.store(false, Ordering::SeqCst);
         return Err(ApiError::new(500, e.to_string()));
     }
-    if body["async"].as_bool().unwrap_or(false) {
+    if background {
         return Ok(json!({ "ok": true, "running": true }));
     }
     rx.recv().map_err(|_| ApiError::new(500, "the script's thread ended without a report"))
@@ -245,6 +286,16 @@ fn err(msg: impl Into<String>) -> Box<EvalAltResult> {
     msg.into().into()
 }
 
+/// Change the device; what this session does not get goes in the report.
+fn set_device(ctx: &Rc<RefCell<Ctx>>, body: Value) -> R<()> {
+    let reply = api("device", body)?;
+    let waits: Vec<&str> = reply["next_session"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    if !waits.is_empty() {
+        log_line(ctx, format!("device: {} at the next session, not in this one", waits.join(" and ")));
+    }
+    Ok(())
+}
+
 fn api(op: &str, body: Value) -> R<Value> {
     control::call(op, &body).map_err(|e| err(format!("{op}: {}", e.message())))
 }
@@ -308,20 +359,19 @@ fn settle() {
 }
 
 fn release_clock() {
-    if let Some(s) = control::current() {
-        if let Some(g) = s.gate() {
-            g.set_paused(false);
-        }
-        if let Some(c) = s.control() {
-            c.set_stepped(env_stepped());
-        }
+    let session = control::current();
+    // Between sessions: the clock the next one starts with.
+    if let Some(g) = session.as_ref().and_then(|s| s.gate()).or_else(crate::headset::last_gate) {
+        g.set_paused(false);
+    }
+    if let Some(c) = session.and_then(|s| s.control()).or_else(crate::headset::last_control) {
+        c.set_stepped(env_stepped());
     }
 }
 
 /// Run a script to its end; the report.
 fn run(name: &str, source: Result<String, String>, base: Option<PathBuf>) -> Value {
     let started = Instant::now();
-    CANCEL.store(false, Ordering::SeqCst);
     *LAST_CONTROL.lock().unwrap() = None;
     hold_clock();
     settle();
@@ -372,7 +422,7 @@ fn run(name: &str, source: Result<String, String>, base: Option<PathBuf>) -> Val
 }
 
 fn haptic_counts() -> [u64; 2] {
-    control::current_control().map(|c| c.haptics(crate::time::now_ns()).map(|h| h.count)).unwrap_or([0, 0])
+    control::current_control().map(|c| c.haptics().map(|h| h.count)).unwrap_or([0, 0])
 }
 
 /// Call the hooks for what changed since they were last called (and, for a
@@ -453,34 +503,7 @@ fn advance(nc: &NativeCallContext, ctx: &Rc<RefCell<Ctx>>, n: u64) -> R<()> {
 fn step_held(k: u64) -> R<()> {
     hold_clock();
     let session = control::current().ok_or_else(|| err("frames: no session"))?;
-    let gate = session.gate().ok_or_else(|| err("frames: no session"))?;
-    let ended = |s: &Arc<dyn control::ControlledSession>| s.info().map(|i| i.frame);
-    let start = ended(&session).ok_or_else(|| err("frames: the session ended"))?;
-    let target_pass = gate.passed() + k;
-    gate.step(k);
-    let mut last = (start, gate.passed(), Instant::now());
-    loop {
-        going()?;
-        let passed = gate.passed();
-        let Some(now) = ended(&session) else { return Err(err("frames: the session ended")) };
-        if passed >= target_pass && now >= passed {
-            return Ok(());
-        }
-        // A frame the app waited for but threw away (no xrEndFrame) never
-        // ends: enough frames ended and nothing moved for half a second.
-        if passed >= target_pass && now >= start + k && last.2.elapsed() > Duration::from_millis(500) {
-            return Ok(());
-        }
-        if (now, passed) != (last.0, last.1) {
-            last = (now, passed, Instant::now());
-        } else if last.2.elapsed() > STALL {
-            return Err(err(format!(
-                "frames({k}): the app ended frame {now} and stopped ({} s without a frame)",
-                STALL.as_secs()
-            )));
-        }
-        std::thread::sleep(Duration::from_micros(200));
-    }
+    control::step_frames(&*session, k, STALL, || !CANCEL.load(Ordering::SeqCst)).map_err(|e| err(format!("frames({k}): {e}")))
 }
 
 /// The real-time clock: wait until the app has ended `k` more frames.
@@ -536,9 +559,11 @@ fn near(a: &Dynamic, b: &Dynamic, tol: f64) -> R<bool> {
 /// the last frame it ended while the clock is held, else of the next frame.
 fn picture(ctx: &Rc<RefCell<Ctx>>, window: bool) -> R<Arc<crate::shared::Image>> {
     let held = ctx.borrow().held;
-    // No frame ended yet (a session just FOCUSED): with the clock held none
-    // ever would, so let the first one through.
-    if held && frame_now() == 0 && control::current().is_some() {
+    // No picture yet (a session's first frame is not shown): with the clock held
+    // none ever would come, so let its first two frames through. One in standby
+    // makes none, and an app that draws nothing is not stepped again and again.
+    let first = |i: control::SessionInfo| i.state != "IDLE" && i.shown == 0 && i.frame < 2;
+    while held && control::current().and_then(|s| s.info()).is_some_and(first) {
         step_held(1)?;
     }
     let frame = frame_now();
@@ -553,13 +578,7 @@ fn picture(ctx: &Rc<RefCell<Ctx>>, window: bool) -> R<Arc<crate::shared::Image>>
     let timeout = Duration::from_secs(10);
     let what = if window { "capture_window" } else { "capture" };
     let take = || control::capture(window, timeout).map_err(|e| err(format!("{what}: {}", e.message())));
-    let mut img = take()?;
-    if held {
-        // The first answer may come from a window pass that began before the
-        // last frame ended; the second is from a later pass, so of that frame.
-        img = take()?;
-    }
-    let img = Arc::new(img);
+    let img = Arc::new(take()?);
     ctx.borrow_mut().capture[which] = Some((frame, img.clone()));
     Ok(img)
 }
@@ -697,6 +716,9 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
     e.register_fn("head", |m: Map| -> R<()> { api("head", to_json(&Dynamic::from_map(m))?).map(|_| ()) });
     e.register_fn("eyes", |m: Map| -> R<()> { api("eyes", to_json(&Dynamic::from_map(m))?).map(|_| ()) });
     e.register_fn("presence", |on: bool| -> R<()> { api("presence", json!({ "present": on })).map(|_| ()) });
+    e.register_fn("session", |limit: &str| -> R<()> { api("session", json!({ "limit": limit })).map(|_| ()) });
+    e.register_fn("recenter", || -> R<()> { api("recenter", json!({})).map(|_| ()) });
+    e.register_fn("recenter", |m: Map| -> R<()> { api("recenter", to_json(&Dynamic::from_map(m))?).map(|_| ()) });
     e.register_fn("controller", |hand: &str, m: Map| -> R<()> {
         let input = to_json(&Dynamic::from_map(m))?;
         api(&format!("controller/{}", hand_name(hand)?), json!({ "input": input })).map(|_| ())
@@ -709,18 +731,20 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
         api(&format!("controller/{}", hand_name(hand)?), json!({ "put": put })).map(|_| ())
     });
     e.register_fn("hands", |on: bool| -> R<()> { api("hands", json!({ "on": on })).map(|_| ()) });
-    e.register_fn("device", |preset: &str| -> R<()> {
+    let c = ctx.clone();
+    e.register_fn("device", move |preset: &str| -> R<()> {
         // Settings lines, as the Device tab saves them.
         if preset.contains('=') {
-            return api("device", json!({ "settings": preset })).map(|_| ());
+            return set_device(&c, json!({ "settings": preset }));
         }
         // Already that device: leave its settings as they are.
         if crate::headset::device().preset.eq_ignore_ascii_case(preset) {
             return Ok(());
         }
-        api("device", json!({ "preset": preset })).map(|_| ())
+        set_device(&c, json!({ "preset": preset }))
     });
-    e.register_fn("device", |m: Map| -> R<()> { api("device", json!({ "settings": device_lines(&m) })).map(|_| ()) });
+    let c = ctx.clone();
+    e.register_fn("device", move |m: Map| -> R<()> { set_device(&c, json!({ "settings": device_lines(&m) })) });
 
     // ------------------------------------------------ the window's user and the window
     e.register_fn("key", |name: &str, down: bool| -> R<()> {
@@ -772,10 +796,13 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
     {
         let c = ctx.clone();
         e.register_fn("turn", move |nc: NativeCallContext, m: Map, frames: INT| -> R<()> {
+            let by = to_json(&Dynamic::from_map(m))?;
+            let get = |k: &str| control::number(&by, k).map(|v| v.unwrap_or(0.0));
+            let (dy, dp) = control::known(&by, &["yaw", "pitch"])
+                .and_then(|()| Ok((get("yaw")?, get("pitch")?)))
+                .map_err(|e| err(format!("turn: {e}")))?;
             let control = control::current_control().ok_or_else(|| err("turn: no session"))?;
             let user = control.user();
-            let get = |k: &str| m.get(k).and_then(num).unwrap_or(0.0) as f32;
-            let (dy, dp) = (get("yaw"), get("pitch"));
             let n = frames.max(0) as u64;
             if n == 0 {
                 control.set_head(None, Some(user.yaw + dy), Some(user.pitch + dp));
@@ -793,8 +820,8 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
         let c = ctx.clone();
         e.register_fn("walk", move |nc: NativeCallContext, d: Array, frames: INT| -> R<()> {
             let control = control::current_control().ok_or_else(|| err("walk: no session"))?;
-            let v: Vec<f32> = d.iter().filter_map(num).map(|x| x as f32).collect();
-            if v.len() != 3 {
+            let v: Vec<f32> = d.iter().filter_map(num).map(|x| x as f32).filter(|x| x.is_finite()).collect();
+            if v.len() != 3 || d.len() != 3 {
                 return Err(err("walk: [dx, dy, dz] (metres, STAGE)"));
             }
             let p0 = control.user().head_position;
@@ -835,7 +862,9 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
                     control = session_control();
                 }
                 // A session already gone (the app ended it at once): its last state.
-                let state = match control::current().and_then(|s| s.info()) {
+                let info = control::current().and_then(|s| s.info());
+                let between = info.is_none() && deadline > Instant::now() + END_GRACE;
+                let state = match info {
                     Some(i) => i.state,
                     None => session_control().and_then(|c| c.states().last().cloned()).unwrap_or_default(),
                 };
@@ -858,7 +887,9 @@ fn engine(ctx: &Rc<RefCell<Ctx>>) -> Engine {
                         }
                     }
                 }
+                AWAITS_SESSION.store(between, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(1));
+                AWAITS_SESSION.store(false, Ordering::SeqCst);
             }
         };
         let w2 = wait_state.clone();
@@ -1064,12 +1095,59 @@ mod tests {
 
     #[test]
     fn checks_and_numbers() {
+        // CANCEL is shared with the tests that stop a script.
+        let _one = control::tests::session();
+        CANCEL.store(false, Ordering::SeqCst);
         assert!(eval("near(1.0, 1.05, 0.1)").unwrap().as_bool().unwrap());
         assert!(!eval("near([1.0, 2], [1.0, 2.5], 0.1)").unwrap().as_bool().unwrap());
         assert!(eval("expect(1 < 2, \"x\")").unwrap().as_bool().unwrap());
         assert!(eval("require(false, \"stop\")").unwrap_err().to_string().contains("require failed: stop"));
         assert!(eval("on(\"nope\", |x| x)").is_err());
+        for wrong in ["turn(#{yw: 0.5}, 0)", "turn(#{yaw: \"0.5\"}, 0)"] {
+            assert!(eval(wrong).unwrap_err().to_string().contains("turn: "), "{wrong}");
+        }
         // Script numbers are f32: a recording's literals read back exactly.
         assert_eq!(eval("0.3").unwrap().as_float().unwrap(), 0.3f32);
+    }
+
+    /// Start a script without waiting for it.
+    fn start(source: &str) {
+        run_request(&json!({ "source": source, "async": true })).unwrap();
+    }
+
+    fn report() -> Value {
+        while running() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        status()["report"].clone()
+    }
+
+    #[test]
+    fn a_stop_right_after_the_start_is_kept() {
+        let (_one, _s) = control::tests::session();
+        for _ in 0..20 {
+            start("sleep(200)");
+            cancel();
+            assert_eq!(report()["error"], STOPPED);
+        }
+    }
+
+    #[test]
+    fn a_destroyed_session_does_not_wait_for_a_script_that_waits_for_the_next() {
+        let (_one, s) = control::tests::session();
+        start("wait_state(\"READY\", 20000)");
+        std::thread::sleep(Duration::from_millis(50));
+        control::unregister(1, Vec::new());
+        let t = Instant::now();
+        session_destroyed();
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        cancel();
+        report();
+        // One about to end is waited for: its report is written before the app goes on.
+        control::register(1, s);
+        start("wait_state(\"READY\", 300)");
+        control::unregister(1, Vec::new());
+        session_destroyed();
+        assert!(!running());
     }
 }

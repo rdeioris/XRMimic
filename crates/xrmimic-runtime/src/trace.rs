@@ -9,7 +9,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 use xr::Handle as _;
 
@@ -62,11 +62,58 @@ impl Entry {
     }
 }
 
-pub struct Ring {
-    pub entries: VecDeque<Arc<Entry>>,
-    pub seq: u64,
+#[derive(Default)]
+struct Ring {
+    /// Every call, the last [`CAPACITY`].
+    entries: VecDeque<Arc<Entry>>,
+    /// Older ones that are not per-frame, up to as many again: the frame loop
+    /// must not push out what happens once.
+    kept: VecDeque<Arc<Entry>>,
+    /// By call: the number of the last one that is in neither.
+    dropped: HashMap<&'static str, u64>,
+    seq: u64,
     file: Option<std::io::LineWriter<std::fs::File>>,
     habits: Habits,
+}
+
+impl Ring {
+    /// Records a call and gives it the next number.
+    fn push(&mut self, mut e: Entry) {
+        self.seq += 1;
+        e.seq = self.seq;
+        if let Some(f) = self.file.as_mut() {
+            let _ = writeln!(f, "{}", e.line());
+        }
+        self.entries.push_back(Arc::new(e));
+        if self.entries.len() <= CAPACITY {
+            return;
+        }
+        let mut gone = self.entries.pop_front();
+        if gone.as_ref().is_some_and(|e| !e.per_frame()) {
+            self.kept.extend(gone.take());
+            gone = if self.kept.len() > CAPACITY { self.kept.pop_front() } else { None };
+        }
+        if let Some(e) = gone {
+            self.dropped.insert(e.name, e.seq);
+        }
+    }
+
+    fn since(&self, seq: u64) -> Vec<Arc<Entry>> {
+        let newest_first = self.entries.iter().rev().chain(self.kept.iter().rev());
+        let mut new: Vec<_> = newest_first.take_while(|e| e.seq > seq).cloned().collect();
+        new.reverse();
+        new
+    }
+
+    fn dropped(&self, name: Option<&str>, seq: u64) -> bool {
+        self.dropped.iter().any(|(n, last)| *last > seq && name.is_none_or(|name| name == *n))
+    }
+
+    fn clear(&mut self) {
+        for e in self.kept.drain(..).chain(self.entries.drain(..)) {
+            self.dropped.insert(e.name, e.seq);
+        }
+    }
 }
 
 /// What an app calls frame after frame, whatever it is.
@@ -93,11 +140,11 @@ impl Habits {
     }
 }
 
-pub static RING: LazyLock<Mutex<Ring>> = LazyLock::new(|| {
+static RING: LazyLock<Mutex<Ring>> = LazyLock::new(|| {
     let file = std::env::var_os("XRMIMIC_TRACE_FILE")
         .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok())
         .map(std::io::LineWriter::new);
-    Mutex::new(Ring { entries: VecDeque::with_capacity(4096), seq: 0, file, habits: Habits::default() })
+    Mutex::new(Ring { file, ..Default::default() })
 });
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -109,22 +156,22 @@ fn thread_number() -> u32 {
     N.with(|n| *n)
 }
 
-/// The entries after number `seq`, oldest first.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn since(seq: u64) -> Vec<Arc<Entry>> {
-    let ring = RING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut new: Vec<_> = ring.entries.iter().rev().take_while(|e| e.seq > seq).cloned().collect();
-    new.reverse();
-    new
+fn ring() -> MutexGuard<'static, Ring> {
+    RING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The entries from `after` (exclusive) on, oldest first.
-pub fn snapshot() -> Vec<Arc<Entry>> {
-    RING.lock().unwrap_or_else(|e| e.into_inner()).entries.iter().cloned().collect()
+/// The entries after number `seq`, oldest first.
+pub fn since(seq: u64) -> Vec<Arc<Entry>> {
+    ring().since(seq)
+}
+
+/// Whether a call after number `seq` (to `name`, if given) is no longer kept.
+pub fn dropped(name: Option<&str>, seq: u64) -> bool {
+    ring().dropped(name, seq)
 }
 
 pub fn clear() {
-    RING.lock().unwrap_or_else(|e| e.into_inner()).entries.clear();
+    ring().clear();
 }
 
 /// How an argument shows up in the trace: `before` describes what the app
@@ -141,21 +188,32 @@ pub fn call(name: &'static str, args: &[(&'static str, &dyn TraceArg)], f: impl 
     if !*ENABLED {
         return crate::guard(name, f);
     }
+    // Before the arguments: naming an action or a path may wait for the
+    // runtime's lock, as the call itself would.
+    let t0 = Instant::now();
     let mut a = String::new();
+    // A call that only asks for the size leaves its buffer as it was.
+    let mut unfilled = false;
     for (i, (n, v)) in args.iter().enumerate() {
         if i > 0 {
             a.push_str(", ");
         }
-        let _ = write!(a, "{n}={}", clip(v.before()));
+        let v = clip(v.before());
+        unfilled |= *n == "capacity" && v == "0";
+        let _ = write!(a, "{n}={v}");
     }
-    let t0 = Instant::now();
     let r = crate::guard(name, f);
     let dur = t0.elapsed();
     let mut outs = String::new();
     // Outputs are only written on plain success (not e.g. XR_EVENT_UNAVAILABLE).
     if r == xr::Result::SUCCESS {
         for (n, v) in args {
+            if unfilled && *n != "count" {
+                continue;
+            }
             if let Some(o) = v.after() {
+                // Nothing to list leaves it as it was too.
+                unfilled |= *n == "count" && o == "0";
                 if !outs.is_empty() {
                     outs.push_str(", ");
                 }
@@ -164,12 +222,11 @@ pub fn call(name: &'static str, args: &[(&'static str, &dyn TraceArg)], f: impl 
         }
     }
     let t_ms = t0.duration_since(*START).as_secs_f64() * 1e3;
-    let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
-    ring.seq += 1;
+    let mut ring = ring();
     // Events and failures are news however often they come.
     let often = ring.habits.seen(name) && name != "xrPollEvent" && r.into_raw() >= 0;
-    let e = Arc::new(Entry {
-        seq: ring.seq,
+    ring.push(Entry {
+        seq: 0,
         t_ms,
         thread: thread_number(),
         name,
@@ -179,13 +236,6 @@ pub fn call(name: &'static str, args: &[(&'static str, &dyn TraceArg)], f: impl 
         dur_us: dur.as_micros().min(u32::MAX as u128) as u32,
         often,
     });
-    if let Some(f) = ring.file.as_mut() {
-        let _ = writeln!(f, "{}", e.line());
-    }
-    if ring.entries.len() >= CAPACITY {
-        ring.entries.pop_front();
-    }
-    ring.entries.push_back(e);
     r
 }
 
@@ -193,10 +243,8 @@ pub fn call(name: &'static str, args: &[(&'static str, &dyn TraceArg)], f: impl 
 /// tab): `name` stands where a call's name would, `text` for its arguments.
 pub fn note(name: &'static str, text: String) {
     let t_ms = Instant::now().duration_since(*START).as_secs_f64() * 1e3;
-    let mut ring = RING.lock().unwrap_or_else(|e| e.into_inner());
-    ring.seq += 1;
-    let e = Arc::new(Entry {
-        seq: ring.seq,
+    ring().push(Entry {
+        seq: 0,
         t_ms,
         thread: thread_number(),
         name,
@@ -206,13 +254,6 @@ pub fn note(name: &'static str, text: String) {
         dur_us: 0,
         often: false,
     });
-    if let Some(f) = ring.file.as_mut() {
-        let _ = writeln!(f, "{}", e.line());
-    }
-    if ring.entries.len() >= CAPACITY {
-        ring.entries.pop_front();
-    }
-    ring.entries.push_back(e);
 }
 
 fn clip(mut s: String) -> String {
@@ -235,6 +276,17 @@ macro_rules! traced {
     };
 }
 
+/// Refuses a call (XR_ERROR_VALIDATION_FAILURE) whose app passed null for a
+/// pointer the entry point is about to use.
+#[macro_export]
+macro_rules! needs {
+    ($($pointer:expr),+ $(,)?) => {
+        if $($pointer.is_null())||+ {
+            return openxr_sys::Result::ERROR_VALIDATION_FAILURE;
+        }
+    };
+}
+
 // ---------------------------------------------------------------- helpers
 
 fn cstr_array(a: &[c_char]) -> String {
@@ -251,23 +303,26 @@ unsafe fn cstr_ptr(p: *const c_char) -> String {
 }
 
 unsafe fn cstr_list(p: *const *const c_char, n: u32) -> String {
-    if p.is_null() {
-        return "[]".into();
-    }
-    let v: Vec<String> = (0..n as usize).map(|i| cstr_ptr(*p.add(i))).collect();
+    let v: Vec<String> = items(p, n).iter().map(|s| cstr_ptr(*s)).collect();
     format!("[{}]", v.join(", "))
 }
 
-/// A path as its string, if the runtime knows it (never waits for the lock).
+/// The app's array of `n` (none when null: the entry point refuses the call
+/// only after its arguments are written down).
+unsafe fn items<'a, T>(p: *const T, n: u32) -> &'a [T] {
+    if p.is_null() {
+        return &[];
+    }
+    std::slice::from_raw_parts(p, n as usize)
+}
+
+/// A path as its string, if the runtime knows it.
 pub fn path_name(p: u64) -> String {
     if p == 0 {
         return "NULL".into();
     }
-    match crate::state::try_rt() {
-        Some(rt) => match rt.path_str(p) {
-            Some(s) => format!("{s:?}"),
-            None => format!("Path({p})"),
-        },
+    match crate::state::rt().path_str(p) {
+        Some(s) => format!("{s:?}"),
         None => format!("Path({p})"),
     }
 }
@@ -321,7 +376,8 @@ by_debug!(
 /// An action handle with the name the app gave it.
 pub fn action_name(a: xr::Action) -> String {
     let id = a.into_raw();
-    match crate::state::try_rt().and_then(|rt| rt.actions.get(&id).map(|x| x.name.clone())) {
+    let name = crate::state::rt().actions.get(&id).map(|x| x.name.clone());
+    match name {
         Some(n) => format!("Action({id} {n:?})"),
         None => format!("Action({id})"),
     }
@@ -329,7 +385,8 @@ pub fn action_name(a: xr::Action) -> String {
 
 pub fn action_set_name(a: xr::ActionSet) -> String {
     let id = a.into_raw();
-    match crate::state::try_rt().and_then(|rt| rt.action_sets.get(&id).map(|x| x.name.clone())) {
+    let name = crate::state::rt().action_sets.get(&id).map(|x| x.name.clone());
+    match name {
         Some(n) => format!("ActionSet({id} {n:?})"),
         None => format!("ActionSet({id})"),
     }
@@ -489,7 +546,7 @@ impl TraceArg for *const xr::ActionCreateInfo {
         unsafe {
             let i = &**self;
             let subs: Vec<String> =
-                (0..i.count_subaction_paths as usize).map(|k| path_name((*i.subaction_paths.add(k)).into_raw())).collect();
+                items(i.subaction_paths, i.count_subaction_paths).iter().map(|p| path_name(p.into_raw())).collect();
             format!(
                 "{{name={}, type={:?}, subactions=[{}], localized={}}}",
                 cstr_array(&i.action_name),
@@ -564,11 +621,9 @@ impl TraceArg for *const xr::InteractionProfileSuggestedBinding {
         }
         unsafe {
             let i = &**self;
-            let b: Vec<String> = (0..i.count_suggested_bindings as usize)
-                .map(|k| {
-                    let s = &*i.suggested_bindings.add(k);
-                    format!("{}={}", action_name(s.action), path_name(s.binding.into_raw()))
-                })
+            let b: Vec<String> = items(i.suggested_bindings, i.count_suggested_bindings)
+                .iter()
+                .map(|s| format!("{}={}", action_name(s.action), path_name(s.binding.into_raw())))
                 .collect();
             format!("{{profile={}, bindings=[{}]}}", path_name(i.interaction_profile.into_raw()), b.join(", "))
         }
@@ -582,7 +637,7 @@ impl TraceArg for *const xr::SessionActionSetsAttachInfo {
         }
         unsafe {
             let i = &**self;
-            let v: Vec<String> = (0..i.count_action_sets as usize).map(|k| action_set_name(*i.action_sets.add(k))).collect();
+            let v: Vec<String> = items(i.action_sets, i.count_action_sets).iter().map(|s| action_set_name(*s)).collect();
             format!("{{action_sets=[{}]}}", v.join(", "))
         }
     }
@@ -595,11 +650,9 @@ impl TraceArg for *const xr::ActionsSyncInfo {
         }
         unsafe {
             let i = &**self;
-            let v: Vec<String> = (0..i.count_active_action_sets as usize)
-                .map(|k| {
-                    let a = &*i.active_action_sets.add(k);
-                    format!("{}/{}", action_set_name(a.action_set), path_name(a.subaction_path.into_raw()))
-                })
+            let v: Vec<String> = items(i.active_action_sets, i.count_active_action_sets)
+                .iter()
+                .map(|a| format!("{}/{}", action_set_name(a.action_set), path_name(a.subaction_path.into_raw())))
                 .collect();
             format!("{{active=[{}]}}", v.join(", "))
         }
@@ -634,7 +687,7 @@ impl TraceArg for *const xr::SpacesLocateInfo {
         }
         unsafe {
             let i = &**self;
-            let v: Vec<String> = (0..i.space_count as usize).map(|k| format!("{:?}", *i.spaces.add(k))).collect();
+            let v: Vec<String> = items(i.spaces, i.space_count).iter().map(|s| format!("{s:?}")).collect();
             format!("{{base={:?}, time={} ns, spaces=[{}]}}", i.base_space, i.time.as_nanos(), v.join(", "))
         }
     }
@@ -648,17 +701,16 @@ impl TraceArg for *const xr::FrameEndInfo {
         unsafe {
             let i = &**self;
             let mut layers = Vec::new();
-            for k in 0..i.layer_count as usize {
-                let l = *i.layers.add(k);
+            for &l in items(i.layers, i.layer_count) {
                 if l.is_null() {
                     layers.push("null".to_string());
                     continue;
                 }
                 if (*l).ty == xr::StructureType::COMPOSITION_LAYER_PROJECTION {
                     let p = &*(l as *const xr::CompositionLayerProjection);
-                    let views: Vec<String> = (0..p.view_count as usize)
-                        .map(|v| {
-                            let view = &*p.views.add(v);
+                    let views: Vec<String> = items(p.views, p.view_count)
+                        .iter()
+                        .map(|view| {
                             let s = &view.sub_image;
                             let di = crate::api::find_in_chain(
                                 view.next,
@@ -875,13 +927,10 @@ impl TraceArg for *mut xr::ExtensionProperties {
             return None;
         }
         unsafe {
-            // Filled only when capacity covered every extension; the count comes back too.
-            let n = crate::api::extensions().len();
-            let v: Vec<String> = (0..n)
-                .map(|k| {
-                    let e = &*self.add(k);
-                    format!("{} v{}", cstr_array(&e.extension_name), e.extension_version)
-                })
+            // Every extension: with less room the call fails.
+            let v: Vec<String> = items(*self, crate::api::extensions().len() as u32)
+                .iter()
+                .map(|e| format!("{} v{}", cstr_array(&e.extension_name), e.extension_version))
                 .collect();
             Some(format!("[{}]", v.join(", ")))
         }
@@ -1005,5 +1054,73 @@ mod tests {
         // A gap, and it is news again.
         h.seen("xrEndFrame");
         assert!(!h.seen("xrPathToString"));
+    }
+
+    #[test]
+    fn the_frame_loop_does_not_push_out_what_happens_once() {
+        let entry = |name| Entry {
+            seq: 0,
+            t_ms: 0.0,
+            thread: 1,
+            name,
+            args: String::new(),
+            result: xr::Result::SUCCESS,
+            outs: String::new(),
+            dur_us: 0,
+            often: false,
+        };
+        let mut r = Ring::default();
+        r.push(entry("xrDestroySwapchain"));
+        for _ in 0..CAPACITY + 1 {
+            r.push(entry("xrWaitFrame"));
+        }
+        let all = r.since(0);
+        assert_eq!((all[0].seq, all[0].name, all.len()), (1, "xrDestroySwapchain", CAPACITY + 1));
+        assert!(!r.dropped(Some("xrDestroySwapchain"), 0), "it is here");
+        assert!(r.dropped(Some("xrWaitFrame"), 0) && r.dropped(None, 0), "the first xrWaitFrame is not");
+        assert!(!r.dropped(None, 2), "nothing after it is missing");
+        // The other one goes only after as many like it, and then it is said.
+        for _ in 0..2 * CAPACITY {
+            r.push(entry("xrCreateSwapchain"));
+        }
+        assert!(r.dropped(Some("xrDestroySwapchain"), 0));
+        assert!(!r.dropped(Some("xrCreateSwapchain"), 0));
+        r.clear();
+        assert!(r.since(0).is_empty() && r.dropped(Some("xrCreateSwapchain"), 0));
+    }
+
+    #[test]
+    fn a_name_is_found_while_another_thread_holds_the_runtime() {
+        let path = crate::state::rt().intern("/user/hand/left");
+        let (held, wait) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let _rt = crate::state::rt();
+            held.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        });
+        wait.recv().unwrap();
+        assert_eq!(path_name(path), "\"/user/hand/left\"");
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn an_array_without_a_pointer_is_empty() {
+        let mut info: xr::SessionActionSetsAttachInfo = unsafe { std::mem::zeroed() };
+        info.count_action_sets = 3;
+        assert_eq!((&info as *const xr::SessionActionSetsAttachInfo).before(), "{action_sets=[]}");
+    }
+
+    #[test]
+    fn a_buffer_the_runtime_did_not_fill_is_not_read() {
+        // Asked only for the size, and told there is nothing.
+        for (name, capacity, n) in [("xrTestSize", 0u32, 7u32), ("xrTestNone", 10, 0)] {
+            let mut text = *b"unwritten\0";
+            let buf = text.as_mut_ptr() as *mut c_char;
+            let mut n = n;
+            let count = &mut n as *mut u32;
+            call(name, &[("capacity", &capacity), ("count", &count), ("buf", &buf)], || xr::Result::SUCCESS);
+            let e = since(0).into_iter().rev().find(|e| e.name == name).unwrap();
+            assert_eq!(e.outs, format!("count={n}"));
+        }
     }
 }

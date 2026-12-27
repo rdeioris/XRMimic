@@ -1,0 +1,35 @@
+# What runs without a GPU. The picture checks (tests/xrmimic_test.py,
+# tests/clients.py, the Chrome scripts, tools/smoke) need one: python tests/all.py.
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y libudev-dev mesa-vulkan-drivers
+      - run: cargo test --workspace --locked
+      - run: python3 tests/runner_test.py
+      - run: cargo build --release --locked --lib --bins --examples
+      # On Mesa's software Vulkan.
+      - run: python3 tests/scripts.py -j 2 -v
+        env:
+          CHROME: none
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test --workspace --locked
+      - run: python tests/runner_test.py
+      - run: .\tools\package.ps1
+        shell: powershell
+  windows-from-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t xrmimic-build -f tools/linux/Containerfile tools/linux
+      - run: docker run --rm -v "$PWD:/src" -w /src xrmimic-build sh tools/linux/package-windows.sh

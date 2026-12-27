@@ -118,6 +118,15 @@ fn answer(stream: TcpStream, root: &Path) -> std::io::Result<()> {
 
 // ---------------------------------------------------------------- Windows
 
+/// The runtime a request may switch to: one of `known`, those the headset
+/// window lists. The request's folder is writable from every app container,
+/// so nothing else in it is trusted.
+#[cfg(any(windows, test))]
+fn offered(request: &str, known: &[xrmimic_runtime::runtimes::RuntimeEntry]) -> Result<String, String> {
+    let found = known.iter().find(|e| xrmimic_runtime::runtimes::same_path(&e.manifest, request));
+    found.map(|e| e.manifest.clone()).ok_or_else(|| format!("{request}: not a runtime of this machine; not switched"))
+}
+
 #[cfg(windows)]
 mod win {
     use std::path::Path;
@@ -134,16 +143,15 @@ mod win {
                 let _ = std::fs::remove_file(&request);
                 let manifest = manifest.trim().to_string();
                 println!("switching the system OpenXR runtime to {manifest}");
-                let answer = if std::env::var_os("XRMIMIC_SWITCH_DRYRUN").is_some() {
-                    // Tests: answer without elevating or touching the registry.
-                    println!("dry run: not changed");
-                    "ok".to_string()
-                } else {
-                    match runtimes::set_active_elevated(&manifest) {
-                        Ok(()) => "ok".to_string(),
-                        Err(e) => e,
+                let switched = super::offered(&manifest, &runtimes::list()).and_then(|m| {
+                    if std::env::var_os("XRMIMIC_SWITCH_DRYRUN").is_some() {
+                        // Tests: answer without elevating or touching the registry.
+                        println!("dry run: not changed");
+                        return Ok(());
                     }
-                };
+                    runtimes::set_active_elevated(&m)
+                });
+                let answer = switched.err().unwrap_or_else(|| "ok".to_string());
                 let tmp = dir.join("switch-result.tmp");
                 if std::fs::write(&tmp, &answer).is_ok() {
                     let _ = std::fs::rename(&tmp, &result);
@@ -184,6 +192,15 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_listed_runtimes_are_switched_to() {
+        let known = xrmimic_runtime::runtimes::build_list(&[r"C:\SteamVR\steamxr_win64.json".into()], None, |_| None);
+        assert_eq!(offered(r"c:/steamvr/STEAMXR_win64.json", &known).as_deref(), Ok(r"C:\SteamVR\steamxr_win64.json"));
+        for bad in [r"C:\Users\x\AppData\Local\xrmimic\runtime\1\evil.json", r#"x" /f & calc "#, ""] {
+            assert!(offered(bad, &known).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn resolve_stays_inside_the_folder() {

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, Once};
 use std::time::Instant;
 
 struct Logger {
@@ -43,7 +43,7 @@ static LOGGER: LazyLock<Mutex<Logger>> = LazyLock::new(|| {
 /// The file this code was loaded from: the runtime DLL in an app, the exe
 /// in xrmimic-server.
 #[cfg(windows)]
-fn module_path() -> Option<String> {
+pub(crate) fn module_path() -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::System::LibraryLoader::{
@@ -130,6 +130,18 @@ pub fn hit(name: &'static str) -> bool {
 pub fn line(s: &str) {
     let mut l = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
     l.write(s);
+}
+
+/// From now on every panic, on any thread, is in the log.
+pub fn panics() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            line(&format!("PANIC on thread {:?}: {info}", std::thread::current().name().unwrap_or("?")));
+            before(info);
+        }));
+    });
 }
 
 /// Totals per entry point, sorted by name.

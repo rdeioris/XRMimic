@@ -1,0 +1,8 @@
+# The Windows cross-build tools for tools/linux/package-windows.sh (Fedora has
+# Rust's windows-gnu target and MinGW-w64 as packages).
+FROM registry.fedoraproject.org/fedora:44
+RUN dnf -y install rust cargo rust-std-static-x86_64-pc-windows-gnu mingw64-gcc mingw64-gcc-c++ \
+    mingw64-winpthreads-static gcc gcc-c++ clang lld cmake git systemd-devel vulkan-headers curl python3 tar gzip \
+    && dnf clean all
+# As root in a rootless container, tar cannot give files their archived owners (compushady's DXC download).
+ENV TAR_OPTIONS=--no-same-owner

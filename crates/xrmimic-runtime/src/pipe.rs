@@ -4,11 +4,11 @@
 //!
 //! Windows: a pipe is the one channel that leaves Chrome's sandbox (its XR
 //! process runs in an AppContainer, which cannot reach localhost over TCP):
-//! the server's pipe admits app containers and low-integrity processes. The
-//! server also takes the app's shared texture and fence handles out of the
-//! app's process (`DuplicateHandle`), so frames are never copied. Linux: the
-//! file descriptors of the shared images and semaphore go along with the
-//! frames that first name them (SCM_RIGHTS).
+//! the server's pipe admits its user's app containers and low-integrity
+//! processes. The server also takes the app's shared texture and fence handles
+//! out of the app's process (`DuplicateHandle`), so frames are never copied.
+//! Linux: the file descriptors of the shared images and semaphore go along
+//! with the frames that first name them (SCM_RIGHTS).
 //!
 //! Messages are bincode, each preceded by its length (u32, little-endian).
 
@@ -50,13 +50,15 @@ pub use unix::{connect, Stream};
 pub mod unix;
 
 /// Bumped when a message changes shape.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 6;
 
-/// What a connection is for: requests and their replies, or the server's pushes.
+/// What a connection is for: requests and their replies, the server's pushes,
+/// or a session's waits for a frame (requests too, but held ones hold up no other).
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Requests,
     Pushes,
+    Gate,
 }
 
 /// The first message on each connection.
@@ -65,7 +67,7 @@ pub struct Hello {
     pub protocol: u32,
     pub pid: u32,
     pub role: Role,
-    /// Ties a process's two connections together.
+    /// Ties a process's connections together.
     pub client: u64,
 }
 
@@ -78,6 +80,8 @@ pub struct UserState {
     pub hands: bool,
     pub close_requested: bool,
     pub depth_flip: bool,
+    /// The frame-stepped clock is on (a script turns it on and off).
+    pub stepped: bool,
 }
 
 /// Requests from the runtime in an app to the server.
@@ -99,7 +103,9 @@ pub enum Request {
         /// The app's XRMIMIC_TEST_* variables: the window's test hooks.
         test_env: Vec<(String, String)>,
     },
-    /// The next frame's start: waits while the server holds frames back.
+    /// Waits while the server holds frames back (on the session's Gate connection).
+    PassGate { session: u64 },
+    /// The next frame's start, once it is let through.
     WaitFrame { session: u64, last_wake: i64, now: i64, on_grid: bool },
     /// A frame was copied into the shared textures (handle values in the
     /// app's process; Linux: the descriptors not sent before come with it).
@@ -110,7 +116,7 @@ pub enum Request {
     /// XR_EXT_dpad_binding: the dpads the app reads (hand, on a trackpad,
     /// active directions), sent when they change.
     Dpad { session: u64, dpads: Vec<(usize, bool, [bool; 5])> },
-    Haptic { session: u64, hand: usize, vibration: Option<Vibration>, now: i64 },
+    Haptic { session: u64, hand: usize, vibration: Option<Vibration> },
     RequestClose { session: u64 },
     EndSession { session: u64 },
 }
@@ -118,11 +124,11 @@ pub enum Request {
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Reply {
     Device { device: DeviceProfile },
-    Started { session: u64, period_ns: i64, stepped: bool },
+    Started { session: u64, period_ns: i64 },
     /// When the frame starts, and the user as of then (on the frame-stepped
     /// clock the pushes alone could be a frame behind).
     Wake { wake: i64, user: UserState },
-    Haptic { was_playing: bool },
+    Haptic { stopped: bool },
     Ok,
     Error { message: String },
 }
@@ -185,41 +191,93 @@ pub mod server {
     //! The server's end: pipe instances that admit sandboxed apps, and
     //! handles taken out of a client's process.
 
+    use std::cell::Cell;
     use std::os::windows::io::FromRawHandle;
-    use windows::core::{HSTRING, PCWSTR};
+    use windows::core::{HSTRING, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, HLOCAL, LocalFree};
-    use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
-    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-    use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
         PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE};
 
     /// The server's pipe: each client gets an instance of its own.
-    pub struct Listener(String);
+    pub struct Listener {
+        path: String,
+        /// The first instance, made by `bind`: it holds the pipe's name.
+        first: Cell<Option<HANDLE>>,
+    }
 
     impl Listener {
+        /// Take the pipe's name; an error when another server has it.
         pub fn bind(path: &str) -> std::io::Result<Listener> {
-            Ok(Listener(path.to_string()))
+            let first = instance(path, FILE_FLAG_FIRST_PIPE_INSTANCE).map_err(|e| match e.raw_os_error() {
+                // ERROR_ACCESS_DENIED: the name is taken, until every handle to it is closed.
+                Some(5) => std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    "another xrmimic-server is listening there, or an app still holds a connection to one that ended (close the app)",
+                ),
+                _ => e,
+            })?;
+            Ok(Listener { path: path.to_string(), first: Cell::new(Some(first)) })
         }
 
         /// The next client, and its process id.
         pub fn accept(&self) -> std::io::Result<(std::fs::File, u32)> {
-            accept(&self.0)
+            let h = match self.first.take() {
+                Some(h) => h,
+                None => instance(&self.path, FILE_FLAGS_AND_ATTRIBUTES(0))?,
+            };
+            unsafe {
+                // ERROR_PIPE_CONNECTED (535): the client was quicker than us; fine.
+                // ERROR_NO_DATA (232): it has left already, as its first read says.
+                if let Err(e) = ConnectNamedPipe(h, None) {
+                    if !matches!(e.code().0 as u32, 0x8007_0217 | 0x8007_00e8) {
+                        let _ = CloseHandle(h);
+                        return Err(std::io::Error::other(e));
+                    }
+                }
+                let mut pid = 0u32;
+                let _ = GetNamedPipeClientProcessId(h, &mut pid);
+                Ok((std::fs::File::from_raw_handle(h.0), pid))
+            }
         }
     }
 
-    /// Everyone and every app container may connect; low integrity may write.
-    const SDDL: &str = "D:(A;;GA;;;WD)(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)";
-
-    /// Wait for a client on a new instance of the pipe; returns the
-    /// connection and the client's process id.
-    pub fn accept(path: &str) -> std::io::Result<(std::fs::File, u32)> {
+    /// Who may connect: this user, their app containers too (Chrome's
+    /// sandboxed XR process), and low integrity may write.
+    fn sddl() -> windows::core::Result<String> {
         unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+            // A TOKEN_USER and the SID it points at (16 and 68 bytes at most), aligned.
+            let mut buf = [0u64; 16];
+            let got = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as _), std::mem::size_of_val(&buf) as u32, &mut 0);
+            let _ = CloseHandle(token);
+            got?;
+            let mut raw = PWSTR::null();
+            ConvertSidToStringSidW((*(buf.as_ptr() as *const TOKEN_USER)).User.Sid, &mut raw)?;
+            let user = raw.to_string().unwrap_or_default();
+            let _ = LocalFree(Some(HLOCAL(raw.0 as _)));
+            Ok(format!("D:(A;;GA;;;{user})(A;;GA;;;AC)(A;;GA;;;S-1-15-2-2)S:(ML;;NW;;;LW)"))
+        }
+    }
+
+    /// A new instance of the pipe (`flags`: besides duplex).
+    fn instance(path: &str, flags: FILE_FLAGS_AND_ATTRIBUTES) -> std::io::Result<HANDLE> {
+        unsafe {
+            let sddl = sddl().map_err(std::io::Error::other)?;
             let mut sd = PSECURITY_DESCRIPTOR::default();
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(SDDL), SDDL_REVISION_1, &mut sd, None)
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(&HSTRING::from(sddl), SDDL_REVISION_1, &mut sd, None)
                 .map_err(std::io::Error::other)?;
             let sa = SECURITY_ATTRIBUTES {
                 nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -229,7 +287,7 @@ pub mod server {
             let name = HSTRING::from(path);
             let h = CreateNamedPipeW(
                 PCWSTR(name.as_ptr()),
-                FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX.0),
+                PIPE_ACCESS_DUPLEX | flags,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 PIPE_UNLIMITED_INSTANCES,
                 1 << 16,
@@ -237,20 +295,10 @@ pub mod server {
                 0,
                 Some(&sa),
             );
+            // (Read before LocalFree can change it.)
+            let made = if h.is_invalid() { Err(std::io::Error::last_os_error()) } else { Ok(h) };
             let _ = LocalFree(Some(HLOCAL(sd.0)));
-            if h.is_invalid() {
-                return Err(std::io::Error::last_os_error());
-            }
-            // ERROR_PIPE_CONNECTED (535): the client was quicker than us; fine.
-            if let Err(e) = ConnectNamedPipe(h, None) {
-                if e.code().0 as u32 != 0x8007_0217 {
-                    let _ = CloseHandle(h);
-                    return Err(std::io::Error::other(e));
-                }
-            }
-            let mut pid = 0u32;
-            let _ = GetNamedPipeClientProcessId(h, &mut pid);
-            Ok((std::fs::File::from_raw_handle(h.0), pid))
+            made
         }
     }
 

@@ -634,16 +634,15 @@ unsafe fn run() -> i32 {
         let o = 54 + ((y * w + x) * 4) as usize;
         [b[o + 2], b[o + 1], b[o]]
     };
-    // The view sits under the 34 px toolbar, letterboxed to the frame's aspect.
-    let top = 34;
-    let (vw0, vh0) = (w as f32, (h - top) as f32);
+    // The view fills the window, letterboxed to the frame's aspect.
+    let (vw0, vh0) = (w as f32, h as f32);
     let aspect = 2.0f32;
     let (mut vw, mut vh) = (vw0, vw0 / aspect);
     if vh > vh0 {
         vh = vh0;
         vw = vh0 * aspect;
     }
-    let (x0, y0) = ((vw0 - vw) * 0.5, top as f32 + (vh0 - vh) * 0.5);
+    let (x0, y0) = ((vw0 - vw) * 0.5, (vh0 - vh) * 0.5);
     let at = |e: usize, fx: f32, fy: f32| {
         ((x0 + e as f32 * vw * 0.5 + fx * vw * 0.5).round() as i32, (y0 + fy * vh).round() as i32)
     };

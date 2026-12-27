@@ -14,6 +14,7 @@ let s = probe::cell("left", "session");
 expect(s[0] == 0 && s[1] == 250, "the app reads VISIBLE: " + s);
 expect(probe::cell("left", "presence")[1] == 100, "a second presence event: " + probe::cell("left", "presence"));
 expect(probe::cell("left", "presence")[0] == 0, "the app reads the user away");
+expect(probe::cell("right", "palm")[0] == 0, "no palm pose without the focus");
 presence(true);
 frames(3);
 expect(state().session.state == "FOCUSED", "back on: FOCUSED");

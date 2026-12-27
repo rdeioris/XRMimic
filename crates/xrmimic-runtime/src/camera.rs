@@ -2,15 +2,17 @@
 //! a thread of its own, keeping the newest frame (BGRA, rows top down) for
 //! the headset window to upload.
 //!
-//! XRMIMIC_PASSTHROUGH_CAMERA picks the camera: unset = the first one, a
-//! number = that index, `off` = none (the simulated room only), any other
-//! text = the first camera whose name contains it (ignoring case).
+//! XRMIMIC_PASSTHROUGH_CAMERA picks the camera: unset = the first one (none
+//! in automation, see `settings::automated`), a number = that index, `off` =
+//! none (the simulated room only), any other text = the first camera whose name
+//! contains it (ignoring case).
 //! XRMIMIC_PASSTHROUGH_VIDEO=<file> plays a video file instead, in a loop at
 //! its own speed (any format Media Foundation reads: MP4, MOV, WMV, ...).
 
+use crate::shared::Mutex;
 use crate::xlog;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 // Where pictures come from: Media Foundation on Windows; Linux has no
 // camera yet (the simulated room only).
@@ -21,8 +23,8 @@ use mf as platform;
 #[cfg(not(windows))]
 mod platform {
     use super::{Choice, State};
+    use crate::shared::Mutex;
     use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
 
     pub fn run(_choice: &Choice, _stop: &AtomicBool, _state: &Mutex<State>) -> Result<(), String> {
         Err("passthrough cameras are not supported on this platform".into())
@@ -44,20 +46,24 @@ pub fn choice() -> Choice {
     if let Some(v) = std::env::var_os("XRMIMIC_PASSTHROUGH_VIDEO").filter(|v| !v.is_empty()) {
         return Choice::Video(v.into());
     }
-    match std::env::var("XRMIMIC_PASSTHROUGH_CAMERA") {
-        Err(_) => Choice::First,
-        Ok(v) => {
-            let v = v.trim().to_string();
-            if v.is_empty() {
-                Choice::First
-            } else if v.eq_ignore_ascii_case("off") {
-                Choice::Off
-            } else if let Ok(i) = v.parse() {
-                Choice::Index(i)
-            } else {
-                Choice::Name(v)
-            }
+    camera(&std::env::var("XRMIMIC_PASSTHROUGH_CAMERA").unwrap_or_default(), crate::settings::automated())
+}
+
+fn camera(v: &str, automated: bool) -> Choice {
+    let v = v.trim();
+    if v.is_empty() {
+        // A test's pictures must not depend on what is in front of this PC.
+        if automated {
+            Choice::Off
+        } else {
+            Choice::First
         }
+    } else if v.eq_ignore_ascii_case("off") {
+        Choice::Off
+    } else if let Ok(i) = v.parse() {
+        Choice::Index(i)
+    } else {
+        Choice::Name(v.to_string())
     }
 }
 
@@ -158,3 +164,16 @@ impl Drop for Camera {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automation_opens_only_a_camera_it_names() {
+        assert_eq!(camera("", false), Choice::First);
+        assert_eq!(camera("", true), Choice::Off);
+        assert_eq!(camera("0", true), Choice::Index(0));
+        assert_eq!(camera("OFF", false), Choice::Off);
+        assert_eq!(camera("Brio", true), Choice::Name("Brio".into()));
+    }
+}

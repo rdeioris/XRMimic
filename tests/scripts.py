@@ -3,7 +3,7 @@
 
 Standard library only; Windows and Linux.
 
-    python tests/scripts.py              every script (after cargo build --release --examples)
+    python tests/scripts.py              every script (after cargo build --release --lib --bins --examples)
     python tests/scripts.py -k haptics   the scripts whose name has "haptics"
     python tests/scripts.py --server     the headset in xrmimic-server (the scripts run there)
     python tests/scripts.py -j 1 -v      one at a time, with each failure's report
@@ -84,6 +84,7 @@ APPS = {
     'probe': release('examples', 'probe_client' + EXE),
     'scene': release('examples', 'scene' + EXE),
 }
+BUILD = 'cargo build --release --lib --bins --examples'
 SERVER = release('xrmimic-server' + EXE)
 RUNTIME = release('xrmimic_runtime.dll' if WINDOWS else 'libxrmimic_runtime.so')
 
@@ -136,8 +137,10 @@ def run_once(name, meta, server, work):
     app = None if chrome else APPS[dict(meta).get('app', 'probe')]
     script = os.path.join(work, name + '.rhai')
     report = os.path.join(work, 'report.json')
-    if os.path.exists(report):
-        os.remove(report)
+    # The last round's (// repeat): both are waited for below.
+    for f in (report, os.path.join(work, 'server.log')):
+        if os.path.exists(f):
+            os.remove(f)
     env = {k: v for k, v in os.environ.items() if not k.startswith('XRMIMIC_') and k != 'XR_RUNTIME_JSON'}
     env.update({
         'XR_RUNTIME_JSON': manifest(work),
@@ -173,7 +176,7 @@ def run_once(name, meta, server, work):
         app_env.update({'XRMIMIC_SERVER': 'local', 'XRMIMIC_SERVER_PIPE': pipe})
         srv_env = dict(app_env, XRMIMIC_LOG=os.path.join(work, 'server.log'), **scripting)
         srv = subprocess.Popen([SERVER], env=srv_env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.3)
+        webxr_chrome.wait_server(srv, srv_env['XRMIMIC_LOG'])
     else:
         app_env.update(scripting)
     why = ''
@@ -198,8 +201,10 @@ def run_once(name, meta, server, work):
         return None, why or f'no report (exit code {code}; see {work})', ms
     with open(report, encoding='utf-8') as fh:
         rep = json.load(fh)
-    if not why and code not in (0, 1) and not server:
-        why = f'the app ended with exit code {code}'
+    # After a script that passed the app quits by itself; 1 is a failed one's.
+    for what, c in [('app', code)] + ([('server', srv.returncode)] if srv is not None else []):
+        if not why and c not in ((0,) if rep.get('passed') else (0, 1)):
+            why = 'the app did not quit after the script' if c == 4 else f'the {what} ended with exit code {c}'
     return rep, why, ms
 
 
@@ -229,7 +234,7 @@ def run_chrome(name, meta, work, env, scripting, timeout):
     browser = None
     why = ''
     try:
-        time.sleep(0.3)
+        webxr_chrome.wait_server(srv, srv_env['XRMIMIC_LOG'])
         url = pages.url(d.get('page', 'probe'))
         browser = webxr_chrome.Chrome(CHROME, work, url, app_env, headless=os.environ.get('XRMIMIC_CHROME_WINDOW') != '1',
                                       extra=d.get('chrome-args', '').split())
@@ -260,7 +265,6 @@ def run_chrome(name, meta, work, env, scripting, timeout):
             time.sleep(0.1)
         if srv.poll() is not None and not why:
             why = f'the server ended (exit code {srv.returncode}) without a report'
-        time.sleep(0.2)  # the report is written whole
         for k, v in meta:
             # The page's events may come a moment after the script's end.
             if k == 'page-expect' and not why and not browser.wait_for(v, 5):
@@ -300,12 +304,12 @@ def run(name, server):
         if not CHROME:
             return Result(name, 'SKIP', 'Chrome not found (CHROME= its path)')
         if not os.path.exists(SERVER):
-            return Result(name, 'FAIL', f'{SERVER} not built')
+            return Result(name, 'FAIL', f'{SERVER} not built: {BUILD}')
     if d.get('app', 'probe') not in (*APPS, 'chrome'):
         return Result(name, 'FAIL', f"// app: {d['app']} is not one of {', '.join((*APPS, 'chrome'))}")
     app = APPS.get(d.get('app', 'probe'), SERVER)
     if not os.path.exists(app):
-        return Result(name, 'SKIP' if d.get('app') == 'scene' and not WINDOWS else 'FAIL', f'{app} not built')
+        return Result(name, 'SKIP' if d.get('app') == 'scene' and not WINDOWS else 'FAIL', f'{app} not built: {BUILD}')
     if server and d.get('server') == 'skip':
         return Result(name, 'SKIP', 'not with --server')
     work = tempfile.mkdtemp(prefix=f'xrmimic-script-{name}-')
@@ -364,10 +368,10 @@ def main():
     ap.add_argument('--keep', action='store_true', help="keep the work folders of scripts that passed")
     args = ap.parse_args()
     if not os.path.exists(RUNTIME):
-        print(f'{RUNTIME} not built: cargo build --release --examples')
+        print(f'{RUNTIME} not built: {BUILD}')
         return 2
     if args.server and not os.path.exists(SERVER):
-        print(f'{SERVER} not built')
+        print(f'{SERVER} not built: {BUILD}')
         return 2
     names = sorted(f[:-5] for f in os.listdir(SCRIPTS) if f.endswith('.rhai'))
     if args.pattern:
@@ -395,6 +399,10 @@ def main():
         return 130
     pool.shutdown()
     left = webxr_chrome.wait_closed()
+    for r in results:
+        # A Chrome still exiting above held files in its folder.
+        if r.status == 'PASS' and not args.keep and r.work:
+            shutil.rmtree(r.work, ignore_errors=True)
     if left:
         print(f'Chrome processes ended but still exiting 3 minutes later (browser PIDs {left})')
     by = {s: sum(1 for r in results if r.status == s) for s in ('PASS', 'FAIL', 'SKIP')}

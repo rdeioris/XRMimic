@@ -62,7 +62,12 @@ pub fn open(w: &Window, o: Opening) {
             let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         } else if !o.hidden {
             // Not taking the focus: it may start behind the window in use.
+            // (Maximizing always takes it: given back.)
+            let before = GetForegroundWindow();
             let _ = ShowWindow(h, if o.maximized { SW_SHOWMAXIMIZED } else { SW_SHOWNOACTIVATE });
+            if o.maximized && !before.is_invalid() {
+                let _ = SetForegroundWindow(before);
+            }
             // XRMIMIC_TOPMOST=1: keep the window above the others.
             if std::env::var_os("XRMIMIC_TOPMOST").is_some_and(|v| v != "0") {
                 let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);

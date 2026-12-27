@@ -18,10 +18,10 @@ swash = "0.2"
 zeno = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["d3d12"] }
+compushady = { git = "https://github.com/rdeioris/compushady", rev = "3beafec16205e4703700a9c7a6ef8eff34fc3c5c", default-features = false, features = ["d3d12"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["vulkan"] }
+compushady = { git = "https://github.com/rdeioris/compushady", rev = "3beafec16205e4703700a9c7a6ef8eff34fc3c5c", default-features = false, features = ["vulkan"] }
 fontdb = "0.23"
 
 [target.'cfg(windows)'.dependencies.windows]
@@ -36,7 +36,7 @@ features = [
 # The shaders are compiled here, at build time, and embedded (DXIL and
 # SPIR-V): the runtime runs inside browser sandboxes, where no compiler loads.
 [build-dependencies]
-compushady = { git = "https://github.com/rdeioris/compushady", branch = "main", default-features = false, features = ["dxc", "dxc-download"] }
+compushady = { git = "https://github.com/rdeioris/compushady", rev = "3beafec16205e4703700a9c7a6ef8eff34fc3c5c", default-features = false, features = ["dxc", "dxc-download"] }
 
 [dev-dependencies]
 png = "0.17"
