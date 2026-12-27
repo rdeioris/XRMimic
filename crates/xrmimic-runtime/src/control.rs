@@ -11,7 +11,7 @@
 //!
 //! | Request | Does |
 //! | --- | --- |
-//! | `GET /v1/state` | device, session state and frame, app, interaction profile and bindings, the user (presence, head, eyes, gaze, controllers: aim, grip and palm poses, inputs), haptics, the clock |
+//! | `GET /v1/state` | device, session state and frame, app, interaction profile and bindings, the user (presence, head, eyes, gaze, controllers: aim, grip and palm poses, inputs), haptics, the clock, the depth (`upside_down`: read that way; `checked`: the window may turn it over) |
 //! | `POST /v1/head` `{position?, yaw?, pitch?}` | move and turn the head (STAGE, metres and radians) |
 //! | `POST /v1/eyes` `{yaw?, pitch?}` | where the eyes look, relative to the head (radians; XR_EXT_eye_gaze_interaction) |
 //! | `POST /v1/presence` `{present}` | put the headset on or take it off (XR_EXT_user_presence; off: FOCUSED becomes VISIBLE) |
@@ -26,8 +26,8 @@
 //! | `POST /v1/close` | close the headset, as closing its window does: the app is asked to quit |
 //! | `POST /v1/clock` `{paused?, step?, wait?}` | hold frames back, allow `step` more, `wait` until they have ended |
 //! | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=` | until the app has ended frame N and/or the session is in that state |
-//! | `GET /v1/capture/eyes?format=png\|bmp` | the next frame's eyes side by side, as the app drew them |
-//! | `GET /v1/capture/window?format=png\|bmp` | the headset window (Windows) |
+//! | `GET /v1/capture/eyes?format=png\|bmp` | the eyes side by side, as the app drew them, of a frame that starts after the request (while frames are held: of the last one ended); 504 with the reason when there is no such picture, never an older one |
+//! | `GET /v1/capture/window?format=png\|bmp` | the headset window, drawn after the request (Linux without a window: the eyes, or their depth in the Depth view); 504 likewise |
 //! | `POST /v1/user` `{head?, yaw?, pitch?, eyes?, present?, hands?, left?, right?}` | set the user exactly (what a recording's `set_user` lines do): head position, yaw and pitch, the eyes' `[yaw, pitch]`, worn, hands; per hand `{put?: pose\|null, input?}` |
 //! | `POST /v1/script` `{source? \| path?, async?}` | run a test script (crate::script); the report when it ends, or `{running}` at once with `async` |
 //! | `POST /v1/script/stop` | stop the running script (it ends failed, "stopped") |
@@ -787,6 +787,7 @@ pub fn state() -> Value {
         })
         .collect();
     let (paused, allowed) = gate.status();
+    let (upside_down, checked) = control.depth_flip();
     json!({
         "runtime": "XRMimic",
         "device": device,
@@ -798,6 +799,7 @@ pub fn state() -> Value {
             "states": control.states(),
             "dpad": dpad,
             "window": control.window_state(),
+            "depth": { "upside_down": upside_down, "checked": checked },
             "clock": { "stepped": stepped, "period_ns": period, "paused": paused, "allowed": allowed },
             "user": {
                 "present": user.user_present,
@@ -836,7 +838,8 @@ fn wait(args: &Value) -> ApiResult {
     }
 }
 
-/// The next frame's eyes side by side, or the headset window.
+/// The eyes side by side of a frame that starts after this call (while frames
+/// are held: of the last one ended), or the headset window drawn after it.
 pub fn capture(window: bool, timeout: Duration) -> Result<crate::shared::Image, ApiError> {
     let control = current_control().ok_or_else(no_session)?;
     let image = if window { control.capture_window(timeout) } else { control.capture_eyes(timeout) };

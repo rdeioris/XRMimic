@@ -227,10 +227,14 @@ object's outline) is to be stronger than where the depth is quiet. The right
 way up scores well above 0.5, the wrong way about 0.5, even with busy
 textures; three clear votes in a row turn the depth over, and the Depth,
 Centre and Reproject views and depth-tested layers line up from the next
-frame. Flat pictures (a wall, an empty sky) give no verdict and change
+frame. Each of the app's frames votes once, so a frame held back does not
+vote again. Flat pictures (a wall, an empty sky) give no verdict and change
 nothing. Apps whose engine is "Unity" start upside down, others upright;
-the log shows the scores and any turn. `XRMIMIC_DEPTH_FLIP=1` or `0` fixes it
-for an app (no checking), `detect` starts upright and checks.
+the log shows the scores and any turn, and `GET /v1/state` whether the depth is
+turned over (`session.depth`: `upside_down`, and `checked` while the window may
+change it). `XRMIMIC_DEPTH_FLIP=1` or `0` fixes it for an app (no checking),
+`detect` starts upright and checks. A test of the depth an app submits wants
+`XRMIMIC_DEPTH_FLIP=0`: the views then show it as it came.
 `XRMIMIC_DEPTH_CHECK_DUMP=<file>` saves the first check's grids (per eye:
 64 x 64 luminance, then 64 x 64 log distance, f32), for study.
 
@@ -773,7 +777,7 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 
 | Request | Does |
 | --- | --- |
-| `GET /v1/state` | the device (preset, name, eye size, refresh rates, eye height, field of view per eye, vendor id, the extensions offered); the newest session's state and the `states` it went through, frame number, app, interaction profile and bindings, `dpad` (each dpad binding's directions), `presence` (the headset is worn), the user (`present`, head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim, grip and palm poses, inputs, whether it is put down, the keyboard's `active_hand`), haptics (with the last 64 vibrations and stops), the clock, the `window` (its views, panel, tab, help, where the app's picture is) |
+| `GET /v1/state` | the device (preset, name, eye size, refresh rates, eye height, field of view per eye, vendor id, the extensions offered); the newest session's state and the `states` it went through, frame number, app, interaction profile and bindings, `dpad` (each dpad binding's directions), `presence` (the headset is worn), the user (`present`, head, eyes, `gaze` as yaw/pitch and its STAGE pose, each controller's aim, grip and palm poses, inputs, whether it is put down, the keyboard's `active_hand`), haptics (with the last 64 vibrations and stops), the clock, the `depth` (`upside_down`: read that way, `checked`: the window may turn it over), the `window` (its views, panel, tab, help, where the app's picture is) |
 | `POST /v1/head` `{"position": [x, y, z], "yaw": r, "pitch": r}` | move and turn the head (STAGE, metres, radians; any subset) |
 | `POST /v1/eyes` `{"yaw": r, "pitch": r}` | where the eyes look, relative to the head (radians, either or both; 0/0 is straight ahead; `XR_EXT_eye_gaze_interaction`) |
 | `POST /v1/presence` `{"present": false}` | take the headset off (`true`: put it back on); the session goes VISIBLE while it is off (`XR_EXT_user_presence`) |
@@ -787,8 +791,8 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 | `POST /v1/close` | close the headset window (the session goes STOPPING, then EXITING) |
 | `POST /v1/clock` `{"paused": true}`, `{"step": 10, "wait": true}`, `{"paused": false}` | hold frames back, let a number through (and wait until the app has ended them), resume |
 | `GET /v1/wait?frame=N&state=FOCUSED&timeout_ms=5000` | until the app has ended frame N and/or the session is in that state (408 on timeout) |
-| `GET /v1/capture/eyes?format=png` (or `bmp`) | the next frame's eyes side by side, as the app drew them |
-| `GET /v1/capture/window?format=png` | the headset window |
+| `GET /v1/capture/eyes?format=png` (or `bmp`) | the eyes side by side, as the app drew them: of a frame that starts after the request, or, while frames are held back, of the last one the app ended |
+| `GET /v1/capture/window?format=png` | the headset window, drawn after the request |
 | `POST /v1/user` `{"head": [x, y, z], "yaw": r, "pitch": r, "eyes": [yaw, pitch], "present": true, "hands": false, "right": {"put": {...} or null, "input": {...}}}` | set the user exactly (any subset; what a recording's `set_user` lines do) |
 | `POST /v1/script` `{"source": "..."}` or `{"path": "test.rhai"}`, `"async": true` | run a test script; answers with its report when it ends (or at once with `async`) |
 | `GET /v1/script` | whether a script runs, and the last report |
@@ -800,6 +804,15 @@ $env:XRMIMIC_CLOCK = "step"                  # optional: the frame-stepped clock
 the keyboard, the gamepad and the Input tab like those do with each other.
 Inputs also take the short names `a` / `x` (`button_lower`), `b` / `y`
 (`button_upper`), `grip` (`squeeze`) and `stick` (`thumbstick`).
+
+A capture never falls back to an older picture. When its frame has no
+projection layer (or could not be copied), `/v1/capture/eyes` answers 504 with
+the reason, and the window shows black under the frame's other layers. Without
+a window, pictures are read back only while a capture waits or frames are held
+back: after a pause that fell between two frames, let one more through (`step`)
+before the first capture. With a window, on Linux or with `xrmimic-server`, an
+app whose frames come faster than one can be copied (a stepped clock running
+free) gets a 504 that says so: pause it first.
 
 **Frame-stepped clock** (`XRMIMIC_CLOCK=step`): `xrWaitFrame` does not wait
 for real time; display times advance exactly one period per frame, and the
@@ -896,7 +909,9 @@ window, so `views(#{depth})` is the only view (window captures are then the
 eyes, or their depth), and `centre`, `reproject`, `mask`, `panel`, `tab` and
 `help` fail with a message saying so; a headless `xrmimic-server` on Linux
 gets only the eyes, so not even the Depth view. While a script holds the
-clock, captures and pixels are of the last frame the app ended.
+clock, captures and pixels are of the last frame the app ended; when that frame
+has no projection layer, `capture()`, `pixel()` and `eye_size()` fail with a
+message saying so (`try` / `catch` it while an app loads).
 
 ### The script suite
 
@@ -1109,6 +1124,11 @@ Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
   list (external memory and semaphores, dedicated allocation). Its device
   has no timeline semaphores, so the copies below are synchronised on the
   CPU instead of through the shared fence.
+- Either one with a device that lacks those extensions: Unity (v2), when VR
+  starts after its renderer, answers `vkCreateDevice` with the device it already has. The
+  D3D11 textures cannot be imported there, so each frame is read back into
+  memory and uploaded, with CPU waits. The log's `Vulkan session` line says
+  which way is used.
 - Either way the physical device (`xrGetVulkanGraphicsDevice2KHR` or
   `xrGetVulkanGraphicsDeviceKHR`) is the GPU that D3D11 apps are told to use.
 - The app renders into ordinary Vulkan swapchain images. At `xrEndFrame`,
@@ -1132,7 +1152,8 @@ Godot 4, LÖVR (v2) and Unreal Engine (v1) can run against it.
   picture: `-- msaa`, `-- depth`, `-- depth16` and `-- depth32s8` (finite
   reversed Z, as Godot sends it) cover MSAA eyes and the
   Depth view. `-- v1` (alone or with any of those) makes the client create its
-  own instance and device through `XR_KHR_vulkan_enable`. `-- formatlist`
+  own instance and device through `XR_KHR_vulkan_enable`. `-- late` (likewise)
+  hands back a device made earlier without extensions, as Unity does. `-- formatlist`
   makes R8G8B8A8_UNORM eye swapchains that list UNORM and SRGB, clears them
   through SRGB views in a render pass, and checks the window shows the
   sRGB-encoded values (188 for 0.5, where a UNORM view would give 128).
@@ -1191,17 +1212,18 @@ node tools\smoke\smoke.mjs
 `tests/xrmimic_test.py` checks every feature from Python with nothing but the
 standard library: `ctypes` loads `xrmimic_runtime.dll` the way the OpenXR
 loader does, makes a D3D11 device through `d3d11.dll`, and renders with plain
-clears and texture uploads; `unittest` runs 35 tests (about a minute and a half), each
+clears and texture uploads; `unittest` runs 36 tests (about a minute and a half), each
 in its own process because XRMimic reads some settings once per process. They
-cover the API (extensions, properties, strings and paths, the session's
-states, reference spaces and STAGE bounds, swapchain formats and the errors a
-runtime must give, frame pacing, time conversion, actions, bound sources,
-haptics, the visibility mask's three meshes per eye and its change event,
-the EPIC field of view), the simulated head motion, a controller put down by itself, the
-Input tab, hands, a device preset and a play-area change, and in the window's
-snapshots: projection, quad (both eyes, one eye), cylinder, equirect and cube
-layers, MSAA colour and depth, the Depth and Centre views, reprojection with
-and without depth, depth-tested layers, the boundary and the haptics bar.
+cover the API (extensions, properties, strings and paths, the session's states,
+reference spaces and STAGE bounds, swapchain formats and the errors a runtime
+must give, what `xrEndFrame` refuses, captures of the newest frame only, frame
+pacing, time conversion, actions, bound sources, haptics, the visibility mask's
+three meshes per eye and its change event, the EPIC field of view), the
+simulated head motion, a controller put down by itself, the Input tab, hands, a
+device preset and a play-area change, and in the window's snapshots:
+projection, quad (both eyes, one eye), cylinder, equirect and cube layers, MSAA
+colour and depth, the Depth and Centre views, reprojection with and without
+depth, depth-tested layers, the boundary and the haptics bar.
 Test scripts are covered over `/v1/script` (`script_api`: checks, errors,
 hooks, pixels, `/v1/user`, a recording replayed) and on the native demo
 (`DemoScriptTest`, which needs `cargo build --release --examples`): a passing
@@ -1347,6 +1369,9 @@ action refused), STAGE's bounds, and that a controller put down by itself
   layers do not alias; an app's own lower mips are not used, and cube layers
   are sampled from their top mip only. A headless Linux headset draws no
   layers (cube swapchains are accepted).
+- `xrEndFrame` refuses what the specification says it must: an image rectangle
+  or array index outside its swapchain, a pose that is no unit quaternion, a
+  space of another session, a display time of 0, more than 16 layers.
 - Depth buffers (`XR_KHR_composition_layer_depth`) are validated, traced and
   used by the Depth, Centre and Reproject views and depth-tested layers (D16,
   D24S8, D32, D32S8 formats; MSAA ones through their first sample).

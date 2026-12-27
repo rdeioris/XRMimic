@@ -267,12 +267,15 @@ fn handle(req: Request, client: &Client, fds: Received) -> Reply {
         Request::Frame { session: id, mut slot, frame, shown } => {
             let Some(s) = session(client, id) else { return no_session(id) };
             #[cfg(windows)]
-            if let Err(e) = take_handles(&s, client, &mut slot) {
-                return Reply::Error { message: format!("frame handles: {e}") };
-            }
+            let taken = take_handles(&s, client, &mut slot).map_err(|e| format!("frame handles: {e}"));
             #[cfg(unix)]
-            if let Err(e) = s.fds.lock().unwrap().take(&mut slot, fds) {
-                return Reply::Error { message: e };
+            let taken = s.fds.lock().unwrap().take(&mut slot, fds);
+            if let Err(message) = taken {
+                // Not shown: captures say so, instead of the frame before.
+                s.target.slot.lock().unwrap().blank(slot.started, &message);
+                #[cfg(target_os = "linux")]
+                answer_pictures(&s);
+                return Reply::Error { message };
             }
             *s.target.slot.lock().unwrap() = slot;
             #[cfg(target_os = "linux")]
@@ -433,16 +436,20 @@ fn answer_pictures(s: &ServerSession) {
     *shared.window_request.lock().unwrap() = Default::default();
     *shared.window_state.lock().unwrap() =
         Some(crate::shared::WindowState { window: false, hidden: true, no_depth: true, ..Default::default() });
-    let eyes = std::mem::take(&mut *shared.eye_requests.lock().unwrap());
-    let window = std::mem::take(&mut *shared.window_requests.lock().unwrap());
-    // A script holding the frames asks for pictures between them: keep
-    // this frame's (crate::headset answers from them while frames wait).
-    let keep = crate::script::running();
-    if eyes.is_empty() && window.is_empty() && !keep {
+    // Captures while frames are held come between frames: keep this frame's
+    // pictures (crate::headset answers from them).
+    let keep = shared.may_hold();
+    let slot = shared.slot.lock().unwrap().clone();
+    let until = shared.answers_until(slot.started);
+    let due = shared.eye_requests.any(until) || shared.window_requests.any(until);
+    if !due && !keep {
+        shared.frame_ended(slot.started, None, true, true);
         return;
     }
-    let slot = shared.slot.lock().unwrap().clone();
-    let picture = (|| -> Result<crate::shared::Image, String> {
+    let picture = (|| -> crate::shared::Picture {
+        if let Some(why) = &slot.no_picture {
+            return Err(why.clone());
+        }
         if slot.generation == 0 {
             return Err("the app sends no frames to the server (no frame hub)".into());
         }
@@ -454,13 +461,49 @@ fn answer_pictures(s: &ServerSession) {
         }
         let r = reader.as_mut().unwrap();
         unsafe { r.canvas.open(&slot) };
-        r.canvas.wait_eyes(slot.latest_value, Duration::from_secs(2))?;
-        r.canvas.read_eyes(slot.latest)
+        // (The app waits for this frame's reply: it overwrites nothing.)
+        r.canvas.read_eyes(&slot, shared)?.ok_or_else(|| "the frame was overwritten".to_string())
     })();
-    if let (true, Ok(p)) = (keep, &picture) {
-        *shared.last_pictures.lock().unwrap() = Some((p.clone(), p.clone()));
-    }
-    for tx in eyes.into_iter().chain(window) {
-        let _ = tx.send(picture.clone());
+    shared.frame_ended(slot.started, Some((picture.clone(), picture)), true, true);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A frame whose descriptors do not come: a held capture gives the
+    /// reason, not the frame before.
+    #[test]
+    fn a_frame_not_taken_is_not_the_one_before() {
+        if ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty())) {
+            return eprintln!("a display: skipped (it would open the headset window)");
+        }
+        let client = Client { sessions: Default::default(), gone: AtomicBool::new(false) };
+        let start = Request::StartSession {
+            app_name: "test".into(),
+            hands: false,
+            depth_flip: false,
+            depth_flip_auto: false,
+            luid: (0, 0),
+            uuid: [0; 16],
+            test_env: Vec::new(),
+        };
+        let Reply::Started { session: id, .. } = handle(start, &client, Vec::new()) else { panic!("not started") };
+        let s = session(&client, id).unwrap();
+        for _ in 0..5000 {
+            if !s.target.window_coming.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = Ok(crate::shared::Image { width: 1, height: 1, bgra: vec![0; 4] });
+        s.target.frame_ended(1, Some((before.clone(), before)), true, true);
+        s.gate.set_paused(true);
+        let slot = crate::gfx::Slot { generation: 1, started: 2, handles: vec![crate::vk::Handle { fd: 9, ..Default::default() }], ..Default::default() };
+        let reply = handle(Request::Frame { session: id, slot, frame: 1, shown: 1 }, &client, Vec::new());
+        assert!(matches!(reply, Reply::Error { .. }));
+        let eyes = s.control.capture_eyes(Duration::from_millis(1));
+        handle(Request::EndSession { session: id }, &client, Vec::new());
+        assert!(eyes.as_ref().is_err_and(|e| e.contains("missing")), "{:?}", eyes.err());
     }
 }

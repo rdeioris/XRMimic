@@ -60,7 +60,8 @@ XR = dict(
     SUCCESS=0, TIMEOUT_EXPIRED=1, EVENT_UNAVAILABLE=4, SPACE_BOUNDS_UNAVAILABLE=7, SESSION_NOT_FOCUSED=8,
     ERROR_VALIDATION_FAILURE=-1, ERROR_FEATURE_UNSUPPORTED=-8, ERROR_EXTENSION_NOT_PRESENT=-9,
     ERROR_SIZE_INSUFFICIENT=-11, ERROR_HANDLE_INVALID=-12, ERROR_SESSION_NOT_RUNNING=-16,
-    ERROR_PATH_FORMAT_INVALID=-21, ERROR_PATH_UNSUPPORTED=-22, ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED=-26,
+    ERROR_PATH_FORMAT_INVALID=-21, ERROR_PATH_UNSUPPORTED=-22, ERROR_LAYER_INVALID=-23, ERROR_LAYER_LIMIT_EXCEEDED=-24,
+    ERROR_SWAPCHAIN_RECT_INVALID=-25, ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED=-26, ERROR_TIME_INVALID=-30, ERROR_POSE_INVALID=-39,
     ERROR_ACTION_TYPE_MISMATCH=-27, ERROR_SESSION_NOT_STOPPING=-29, ERROR_REFERENCE_SPACE_UNSUPPORTED=-31,
     ERROR_CALL_ORDER_INVALID=-37, ERROR_ACTIONSET_NOT_ATTACHED=-46, ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED=-41,
 )
@@ -2027,6 +2028,94 @@ def s_stepped():
     app.stop()
     return c
 
+@scenario
+def s_frames():
+    """What xrEndFrame refuses, and captures: always of a frame that came after
+    they were asked for, never an old picture of an app that shows nothing."""
+    import types
+    c = Checks()
+    app = App()
+    app.start()
+    ctl = Control()
+    eyes = eye_swapchains(app)
+    colours = [RED, GREEN]
+
+    def render(i, views, fs):
+        paint_eyes(app, eyes, colours)
+        return [app.projection(eyes, views)]
+
+    def end(change=lambda layer: None, layers=1, when=None):
+        """A frame whose projection layer `change` altered; xrEndFrame's result."""
+        fs = FrameState()
+        check(app.f('xrWaitFrame')(app.session, None, byref(fs)), 'xrWaitFrame')
+        check(app.f('xrBeginFrame')(app.session, None), 'xrBeginFrame')
+        paint_eyes(app, eyes, colours)
+        layer = app.projection(eyes, [types.SimpleNamespace(pose=p, fov=f) for p, f in app.last_views])
+        change(layer)
+        ptrs = (c_void_p * layers)(*[ctypes.addressof(layer)] * layers)
+        fei = FrameEndInfo(displayTime=fs.predictedDisplayTime if when is None else when, environmentBlendMode=1, layerCount=layers, layers=ptrs)
+        r = app.f('xrEndFrame')(app.session, byref(fei))
+        return RESULT_NAME.get(r, r)
+
+    def sub(**kw):
+        return lambda layer: [setattr(layer._keep[0][1], 'subImage', SwapchainSubImage(eyes[1].handle.value, Rect2Di(kw.get('x', 0), 0, eyes[1].width, eyes[1].height), kw.get('index', 0)))]
+
+    def turned(layer):
+        layer._keep[0][0].pose = pose(q=(0, 0, 0, 0))
+
+    app.run(render, frames=20)
+    c.eq('a good frame', end(), 'SUCCESS')
+    c.eq('a rectangle outside the image', end(sub(x=1)), 'ERROR_SWAPCHAIN_RECT_INVALID')
+    c.eq('an array index past the image', end(sub(index=1)), 'ERROR_VALIDATION_FAILURE')
+    c.eq('no rotation', end(turned), 'ERROR_POSE_INVALID')
+    c.eq('no space', end(lambda layer: setattr(layer, 'space', 0)), 'ERROR_HANDLE_INVALID')
+    c.eq('17 layers', end(layers=17), 'ERROR_LAYER_LIMIT_EXCEEDED')
+    c.eq('no display time', end(when=0), 'ERROR_TIME_INVALID')
+    # Stepped by hand: a capture after the step shows that step's frame.
+    import threading
+    stop = threading.Event()
+    blank = []
+
+    def loop():
+        while not stop.is_set():
+            app.frame(lambda v, fs: [] if blank else render(0, v, fs))
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    ctl.post('/v1/clock', {'paused': True})
+    st, _ = ctl.get('/v1/capture/eyes?format=bmp', raw=True)
+    c.eq('paused and captured at once', st, 200)
+    time.sleep(0.1)
+    ctl.post('/v1/clock', {'step': 1, 'wait': True})
+    path = os.path.join(os.getcwd(), 'step.bmp')
+    wrong = []
+    for i in range(20):
+        colours[0] = [BLUE, RED][i % 2]
+        ctl.post('/v1/clock', {'step': 1, 'wait': True})
+        for what in ('eyes', 'window'):
+            st, bmp = ctl.get(f'/v1/capture/{what}?format=bmp', raw=True)
+            if what == 'eyes' and st == 200:
+                open(path, 'wb').write(bmp)
+                w, h, px = read_bmp(path)
+                if max(abs(a - b) for a, b in zip(px(w // 4, h // 2), rgb(colours[0]))) > 3:
+                    wrong.append(i)
+            elif st != 200:
+                wrong.append((i, what, st))
+    c.eq('each stepped frame captured as itself', wrong, [])
+    blank.append(1)
+    ctl.post('/v1/clock', {'step': 1, 'wait': True})
+    st, r = ctl.get('/v1/capture/eyes?format=bmp')
+    c.ok('no projection layer: said so', st == 504 and 'no projection layer' in str(r), (st, r))
+    ctl.post('/v1/clock', {'paused': False})
+    st, r = ctl.get('/v1/capture/eyes?format=bmp')
+    c.ok('the same while frames run', st == 504 and 'no projection layer' in str(r), (st, r))
+    blank.clear()
+    st, _ = ctl.get('/v1/capture/eyes?format=bmp', raw=True)
+    c.eq('it draws again', st, 200)
+    stop.set()
+    t.join(10)
+    app.stop()
+    return c
+
 # ---------------------------------------------------------------- input extensions
 
 
@@ -2522,6 +2611,7 @@ TESTS = {
     'boundary_without_play_area': ('boundary', {'XRMIMIC_PY_PLAY_AREA': '0', 'XRMIMIC_PY_NO_PLAY_AREA': '1'}, True),
     'haptics_bar': ('haptics_bar', {}, True),
     'control': ('control', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, True),
+    'frames': ('frames', {'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'eye_gaze': ('eye_gaze', {'XRMIMIC_DEVICE': 'questpro', 'XRMIMIC_CONTROL': '127.0.0.1:0'}, False),
     'control_token': ('control_token', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CONTROL_TOKEN': 's3cret'}, False),
     'stepped_clock': ('stepped', {'XRMIMIC_CONTROL': '127.0.0.1:0', 'XRMIMIC_CLOCK': 'step', 'XRMIMIC_TEST_MOVE': '1'}, False),

@@ -232,7 +232,7 @@ expect(p[0] > 200 && p[1] > 200, "the menu's white panel is in front of the user
 
 | Function | Does |
 | --- | --- |
-| `pixel(eye, x, y)` | `[r, g, b, a]` (0..255) of the app's last frame |
+| `pixel(eye, x, y)` | `[r, g, b, a]` (0..255) of the app's last frame; an error when that frame shows nothing (no projection layer) |
 | `eye_size()` | `[width, height]` of one eye |
 | `capture("name.png")` | both eyes side by side, into the output folder |
 | `capture_window("w.png")`, `window_pixel(x, y)`, `window_size()` | the headset window's picture (headless on Windows it still exists, hidden) |
@@ -260,7 +260,8 @@ still, wait for what you'll check: poll a pixel with a bound.
 ```rhai
 fn wait_for_pixel(eye, x, y, test, max_frames) {
     for i in 0..max_frames {
-        if test.call(pixel(eye, x, y)) { return true; }
+        // (No picture while the app shows nothing.)
+        try { if test.call(pixel(eye, x, y)) { return true; } } catch {}
         frames(1);
     }
     false

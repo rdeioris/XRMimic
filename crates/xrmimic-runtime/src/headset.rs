@@ -19,9 +19,10 @@
 //! every time and as fast as the app renders. The control API can hold
 //! frames back and hand them out one by one ([`FrameGate`]).
 
-use crate::shared::{Image, Shared, WindowRequest, WindowState};
+use crate::shared::{Image, Picture, Shared, WindowRequest, WindowState};
 use crate::xlog;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use xrmimic_core::device::DeviceProfile;
@@ -176,6 +177,12 @@ impl FrameGate {
         (s.paused, s.allowed)
     }
 
+    /// Frames are held back: none may start, so the last one ended stays
+    /// the newest (once those under way have ended).
+    pub fn held(&self) -> bool {
+        self.status() == (true, 0)
+    }
+
     /// The app waits at the gate for a frame (so everything it did before
     /// asking for that frame, its session's state among it, is known).
     pub fn waiting(&self) -> bool {
@@ -226,10 +233,13 @@ pub trait HeadsetControl: Send + Sync {
     fn scene(&self, f: &mut dyn FnMut(&mut crate::sceneinput::Scene) -> Vec<crate::sceneinput::Action>) -> Vec<crate::sceneinput::Action>;
     /// The hand the keyboard drives.
     fn set_active_hand(&self, hand: usize);
-    /// The next frame's eyes side by side, as the app drew them.
+    /// The eyes side by side, as the app drew them: of a frame that starts
+    /// after this call, or of the last one ended while frames are held.
     fn capture_eyes(&self, timeout: Duration) -> Result<Image, String>;
-    /// The headset window as shown (Windows).
+    /// The headset window, drawn after this call.
     fn capture_window(&self, timeout: Duration) -> Result<Image, String>;
+    /// The app's depth is read upside down, and the window may turn it over.
+    fn depth_flip(&self) -> (bool, bool);
     /// Switch the frame-stepped clock on or off while the session runs.
     fn set_stepped(&self, on: bool);
     fn stepped(&self) -> bool;
@@ -439,10 +449,15 @@ struct LocalControl {
 }
 
 impl LocalControl {
-    /// No window to draw pictures between frames, and the frames are held
-    /// (a script steps them): the last frame's pictures (crate::vk keeps them).
-    fn held_pictures(&self) -> Option<(Image, Image)> {
-        if self.shared.window_up.load(Ordering::SeqCst) || self.shared.gate.status() != (true, 0) {
+    /// The headset window is up, or still opening.
+    fn window(&self) -> bool {
+        self.shared.window_up.load(Ordering::SeqCst) || self.shared.window_coming.load(Ordering::SeqCst)
+    }
+
+    /// The frames are held and no window reads them: the last frame's
+    /// pictures (the graphics backend keeps them).
+    fn held_pictures(&self) -> Option<(Picture, Picture)> {
+        if self.shared.window_sees.load(Ordering::SeqCst) || !self.shared.gate.held() {
             return None;
         }
         self.shared.last_pictures.lock().unwrap().clone()
@@ -450,14 +465,8 @@ impl LocalControl {
 }
 
 /// Wait for a picture someone else makes, up to `timeout`.
-fn request_picture(
-    queue: &Mutex<Vec<std::sync::mpsc::Sender<Result<Image, String>>>>,
-    timeout: Duration,
-    what: &str,
-) -> Result<Image, String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    queue.lock().unwrap().push(tx);
-    rx.recv_timeout(timeout).map_err(|_| format!("no {what} within {} ms", timeout.as_millis()))?
+fn wait_picture(asked: Receiver<Picture>, timeout: Duration, what: &str) -> Picture {
+    asked.recv_timeout(timeout).map_err(|_| format!("no {what} within {} ms", timeout.as_millis()))?
 }
 
 impl HeadsetControl for LocalControl {
@@ -576,19 +585,29 @@ impl HeadsetControl for LocalControl {
     }
 
     fn capture_eyes(&self, timeout: Duration) -> Result<Image, String> {
+        // (Queued before looking: see Shared::frame_ended.)
+        let asked = self.shared.eye_requests.ask();
         if let Some((eyes, _)) = self.held_pictures() {
-            return Ok(eyes);
+            return eyes;
         }
-        request_picture(&self.shared.eye_requests, timeout, "frame")
+        wait_picture(asked, timeout, "frame")
     }
 
     // On Linux there is no window: the Vulkan side answers with the eyes, or
     // their depth while the Depth view is on.
     fn capture_window(&self, timeout: Duration) -> Result<Image, String> {
-        if let Some((_, window)) = self.held_pictures() {
-            return Ok(window);
+        let window = self.window();
+        let asked = self.shared.window_requests.ask();
+        if let Some((eyes, picture)) = self.held_pictures().filter(|_| !window) {
+            return picture.or(eyes); // a Depth view without depth: the eyes
         }
-        request_picture(&self.shared.window_requests, timeout, "window picture")
+        wait_picture(asked, timeout, "window picture")
+    }
+
+    fn depth_flip(&self) -> (bool, bool) {
+        // (The check is the window's: without one nothing turns it over.)
+        let checked = self.shared.depth_flip_auto.load(Ordering::Relaxed) && self.window();
+        (self.shared.depth_flip.load(Ordering::Relaxed), checked)
     }
 
     fn set_stepped(&self, on: bool) {
@@ -607,6 +626,70 @@ impl HeadsetControl for LocalControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captures_of_held_frames_are_of_the_last_one() {
+        let shared = Arc::new(Shared::default());
+        let control = LocalControl { sim: Arc::new(Mutex::new(SimState::new(&device()))), shared: shared.clone() };
+        let now = Duration::from_millis(1);
+        // The last frame had no projection layer: said so, no older picture.
+        let none: Picture = Err(crate::shared::NO_PROJECTION.into());
+        *shared.last_pictures.lock().unwrap() = Some((none.clone(), none.clone()));
+        shared.gate.set_paused(true);
+        assert_eq!(control.capture_eyes(now), none);
+        assert_eq!(control.capture_window(now), none);
+        // A window up draws its own picture; one that has the eyes open answers for them too.
+        shared.window_up.store(true, Ordering::SeqCst);
+        assert_eq!(control.capture_eyes(now), none);
+        assert!(control.capture_window(now).unwrap_err().starts_with("no window picture"));
+        shared.window_sees.store(true, Ordering::SeqCst);
+        assert!(control.capture_eyes(now).unwrap_err().starts_with("no frame"));
+        // Frames run: a capture is of a frame to come.
+        shared.window_sees.store(false, Ordering::SeqCst);
+        shared.gate.set_paused(false);
+        assert!(control.capture_eyes(now).unwrap_err().starts_with("no frame"));
+    }
+
+    /// Paused while a frame is under way: a capture that comes at any moment
+    /// of its end (its pictures are being read back, kept, given out) gets it.
+    #[test]
+    fn captures_while_the_last_frame_ends_get_it() {
+        let shared = Arc::new(Shared::default());
+        let image = |n: u32| Picture::Ok(Image { width: n, height: 1, bgra: vec![0; 1 << 20] });
+        for n in 0..200u32 {
+            let started = crate::time::now_ns();
+            shared.gate.set_paused(true);
+            shared.frame_ended(0, None, true, true); // the frame before was not read back
+            let control = LocalControl { sim: Arc::new(Mutex::new(SimState::new(&device()))), shared: shared.clone() };
+            let captures = std::thread::spawn(move || {
+                let wait = Duration::from_millis(500);
+                (control.capture_eyes(wait), control.capture_window(wait))
+            });
+            std::thread::sleep(Duration::from_micros((n % 50) as u64 * 10));
+            shared.frame_ended(started, Some((image(n), image(n + 1))), true, true);
+            let (eyes, window) = captures.join().unwrap();
+            assert!(eyes == image(n) && window == image(n + 1), "capture {n}: {:?} {:?}", eyes.err(), window.err());
+            shared.gate.set_paused(false);
+        }
+    }
+
+    #[test]
+    fn the_depth_flag_and_whether_the_window_may_change_it() {
+        let shared = Arc::new(Shared::default());
+        let control = LocalControl { sim: Arc::new(Mutex::new(SimState::new(&device()))), shared: shared.clone() };
+        shared.window_up.store(true, Ordering::SeqCst);
+        shared.depth_flip.store(true, Ordering::Relaxed);
+        shared.depth_flip_auto.store(false, Ordering::Relaxed);
+        assert_eq!(control.depth_flip(), (true, false));
+        shared.depth_flip.store(false, Ordering::Relaxed);
+        shared.depth_flip_auto.store(true, Ordering::Relaxed);
+        assert_eq!(control.depth_flip(), (false, true));
+        // No window, nothing to check it; one still opening will.
+        shared.window_up.store(false, Ordering::SeqCst);
+        assert_eq!(control.depth_flip(), (false, false));
+        shared.window_coming.store(true, Ordering::SeqCst);
+        assert_eq!(control.depth_flip(), (false, true));
+    }
 
     #[test]
     fn a_paused_gate_lets_through_only_the_frames_allowed() {

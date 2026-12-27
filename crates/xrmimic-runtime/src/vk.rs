@@ -157,6 +157,10 @@ pub struct Slot {
     pub blend: crate::shared::FrameBlend,
     /// XR_VARJO_quad_views: the newest frame's focus views, if it sent them.
     pub focus: Option<FocusSlot>,
+    /// When the newest frame started (its xrWaitFrame, crate::time), and why
+    /// it has no eyes to capture, if it has none.
+    pub started: i64,
+    pub no_picture: Option<String>,
     /// The app's GPU (VkPhysicalDeviceIDProperties::deviceUUID): the window
     /// opens its own device on it.
     pub uuid: [u8; 16],
@@ -248,8 +252,9 @@ struct Globals {
 static GLOBALS: Mutex<Globals> =
     Mutex::new(Globals { gipa: None, instance: vk::Instance::null(), device: vk::Device::null(), timeline: false });
 
-/// The runtime created `device` (xrCreateVulkanDeviceKHR), so on Windows it
-/// has timeline semaphores; a v1 app's own device may not.
+/// `device` came from xrCreateVulkanDeviceKHR. It has the extensions added
+/// there only if the app's vkCreateDevice used the create info (Unity's may
+/// not): crate::vkd3d asks the device.
 #[cfg(windows)]
 pub fn runtime_created(device: vk::Device) -> bool {
     let g = GLOBALS.lock().unwrap();
@@ -327,7 +332,7 @@ unsafe extern "system" fn requirements(
     req: *mut xr::GraphicsRequirementsVulkanKHR,
 ) -> xr::Result {
     crate::traced!("xrGetVulkanGraphicsRequirements2KHR", [instance, system, req], || {
-        if let Some(e) = crate::api::check_system(instance, system) {
+        if let Some(e) = crate::api::check_requirements(instance, system) {
             return e;
         }
         // XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR (v1) and ..._VULKAN2_KHR are one value.
@@ -743,6 +748,7 @@ pub struct SwapchainData {
     memories: Vec<vk::DeviceMemory>,
     pub width: u32,
     pub height: u32,
+    pub array_size: u32,
     /// 1, or 6 for a cube map (array layers face-major: layer = index * 6 + face).
     pub faces: u32,
     pub mip_count: u32,
@@ -1099,6 +1105,7 @@ impl SessionGfx {
             memories,
             width: ci.width,
             height: ci.height,
+            array_size: ci.array_size.max(1),
             faces: ci.face_count,
             mip_count: mips,
             sample_count: ci.sample_count.max(1),
@@ -1113,7 +1120,10 @@ impl SessionGfx {
     /// frame is counted, read back once for `XRMIMIC_CAPTURE`, and read back
     /// for the control API's pictures (`/v1/capture/eyes`; `/v1/capture/window`
     /// gives the same eyes, or their depth as greys while the Depth view is on).
+    /// `started`: when the frame did (xrWaitFrame); it answers the captures
+    /// asked for before that, or all of them while frames are held.
     #[cfg(not(windows))]
+    #[allow(clippy::too_many_arguments)]
     pub fn submit(
         &mut self,
         eyes: &[EyeSource],
@@ -1122,22 +1132,24 @@ impl SessionGfx {
         depths: &[(usize, EyeSource, crate::shared::DepthInfo)],
         _blend: crate::shared::FrameBlend,
         frame: u64,
+        started: i64,
     ) {
         #[cfg(target_os = "linux")]
         if let Some(hub) = self.hub.as_mut() {
             let flipped = self.shared.depth_flip.load(std::sync::atomic::Ordering::Relaxed);
-            hub.submit(eyes, _views, _quads, depths, _blend, flipped);
+            hub.submit(eyes, _views, _quads, depths, _blend, flipped, started);
         }
-        self.shared.slot.lock().unwrap().frames += 1;
+        {
+            let mut slot = self.shared.slot.lock().unwrap();
+            slot.frames += 1;
+            slot.started = started; // also without a hub
+        }
         // The headset window, when it is up, answers the control API (the
-        // eyes only if it has them, through the hub).
+        // eyes only once it has them open).
         // (One still opening counts: the pictures wait for it.)
         let window = self.shared.window_up.load(std::sync::atomic::Ordering::SeqCst)
             || self.shared.window_coming.load(std::sync::atomic::Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
-        let eyes_shown = window && self.hub.is_some();
-        #[cfg(not(target_os = "linux"))]
-        let eyes_shown = false;
+        let eyes_shown = self.shared.window_sees.load(std::sync::atomic::Ordering::SeqCst);
         if !window {
             // No window: the Depth view is the only one, for window pictures.
             let ask = std::mem::take(&mut *self.shared.window_request.lock().unwrap());
@@ -1147,29 +1159,18 @@ impl SessionGfx {
             *self.shared.window_state.lock().unwrap() =
                 Some(crate::shared::WindowState { window: false, hidden: true, depth: self.depth_view, ..Default::default() });
         }
-        let eye_waiting = if eyes_shown { Vec::new() } else { std::mem::take(&mut *self.shared.eye_requests.lock().unwrap()) };
-        let window_waiting = if window { Vec::new() } else { std::mem::take(&mut *self.shared.window_requests.lock().unwrap()) };
-        // A script holding the frames asks for pictures between them: keep
-        // this frame's (crate::headset answers from them while frames wait).
-        let keep = !window && crate::script::running();
-        if !eye_waiting.is_empty() || !window_waiting.is_empty() || keep {
+        let until = self.shared.answers_until(started);
+        let eyes_due = !eyes_shown && self.shared.eye_requests.any(until);
+        let window_due = !window && self.shared.window_requests.any(until);
+        // Captures while frames are held come between frames: keep this
+        // frame's pictures (crate::headset answers from them).
+        let keep = !eyes_shown && self.shared.may_hold();
+        let pictures = (eyes_due || window_due || keep).then(|| {
             let colour = unsafe { self.read_eyes(eyes) };
-            if keep {
-                if let Ok(c) = &colour {
-                    let picture = if self.depth_view { unsafe { self.read_depth_view(depths) }.unwrap_or_else(|_| c.clone()) } else { c.clone() };
-                    *self.shared.last_pictures.lock().unwrap() = Some((c.clone(), picture));
-                }
-            }
-            for tx in eye_waiting {
-                let _ = tx.send(colour.clone());
-            }
-            if !window_waiting.is_empty() {
-                let picture = if self.depth_view { unsafe { self.read_depth_view(depths) } } else { colour };
-                for tx in window_waiting {
-                    let _ = tx.send(picture.clone());
-                }
-            }
-        }
+            let picture = if self.depth_view { unsafe { self.read_depth_view(depths) } } else { colour.clone() };
+            (colour, picture)
+        });
+        self.shared.frame_ended(started, pictures, !eyes_shown, !window);
         let Some((path, at)) = &self.capture else { return };
         static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if frame != *at || eyes.is_empty() || TAKEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1299,7 +1300,7 @@ impl SessionGfx {
     /// The projection layer's eyes side by side (BGRA, top row first).
     unsafe fn read_eyes(&self, eyes: &[EyeSource]) -> Result<crate::shared::Image, String> {
         if eyes.is_empty() {
-            return Err("the frame has no projection layer".into());
+            return Err(crate::shared::NO_PROJECTION.into());
         }
         // Quad views: only the context views (the first two) are pictured.
         let eyes = &eyes[..eyes.len().min(2)];
